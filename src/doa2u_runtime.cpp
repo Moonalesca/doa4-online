@@ -1,6 +1,8 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa2u_runtime.h"
+#include "retail/rpo_rollback_runtime.h"
+#include "rollback/rb_announce.h"
 #include "doa2u_bridge.h"
 #include "doa2u_surface.h"
 #include "doa2u_arm_roll.h"
@@ -12,6 +14,7 @@
 #include "doa4_sha256.h"
 #include "doa4_doa2u_eyes.h"
 #include "doa4_doa2u_neck.h"
+#include "doa4_doa2u_arms.h"
 #include "doa4_doa2u_portrait.h"
 #include <rex/logging/log_category.h>
 #if defined(_WIN32)
@@ -30,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -61,7 +65,11 @@ struct Instance {
   std::array<d2::Matrix,6> wing_frames{};
   bool wings_ready=false;
   d2::ArmRollFrame arm_roll_frame;
+  d2::BoneBank arm_roll_source{};
   uint32_t arm_roll_frame_number=UINT32_MAX;
+  uint32_t sec4_checked_ptr=0;
+  uint8_t sec4_kind=0;  // 0=unchecked, 1=valid_proxy, 2=extruded_prism, 3=empty
+  std::vector<uint32_t> paired_hair_infos;  // Relocated ObjInfo addresses of paired two-layer hair (MAIN + ALT)
 };
 struct Package {
   std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
@@ -77,10 +85,17 @@ struct Package {
   std::vector<MaterialRule> materials;
   std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
   std::optional<doa2u_neck::Row> neck;  // DOA2U fix 4: the `neck` role (D2NECK1), when the entry has one
+  std::optional<doa2u_arms::ArmPivots> arms;  // DOA2U/DOA3 draw-time 2-bone arm pivots derived from D2SURF w=16
 };
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
 std::map<uint32_t,std::shared_ptr<Instance>> registry;
+struct BoundPropSidecar {
+  uint32_t resource = 0;
+  bool ready = false;
+};
+std::vector<doa2u::PropSidecar> prop_sidecars;
+std::map<uint32_t,BoundPropSidecar> prop_sidecars_bound;  // model -> bound retail prop sidecar (under registry_mutex)
 uint32_t next_generation=0;
 uint64_t total_writes=0,total_failures=0,total_bindings=0,total_retirements=0;
 std::filesystem::path capture_root;
@@ -100,15 +115,47 @@ uint64_t grid_writes=0,grid_failures=0;
 uint64_t accessory_draws=0,accessory_failures=0;
 uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
+uint64_t reflect_shader_bindings=0,pass_stream_redirects=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
+uint64_t eye_morph_sanitizations=0;         // DOA4 Online: DOA2U/DOA3 APA[1] closed-eye req>=100 rewrites
+uint64_t eyelash_blend_fixes=0;             // DOA4 Online (issue #63): DOA2U route-5 eyelash blend/pass fixes
+uint64_t kasumi_c14_dress_material_fixes=0; // DOA4 Online: Kasumi DOA2U C14 unscaled blue dress ambient/specular fixes
+uint64_t paired_hair_alpharef_fixes=0;      // DOA4 Online: paired two-layer DOA2U hair MAIN ALPHAREF fixes
+// Snapshot of active bound DOA2U resource ranges and paired two-layer hair ObjInfo pointers for Pass-8 draw ordering.
+// Rebuilt under registry_mutex -> pass8_sort_mutex on bind/retire; read under pass8_sort_mutex in AdjustPass8SortKeys.
+struct Pass8SortState {
+  std::vector<std::pair<uint32_t,uint32_t>> ranges;  // [resource, resource + bytes)
+  std::vector<uint32_t> paired_hair_infos;           // sorted unique ObjInfo guest addresses
+};
+std::mutex pass8_sort_mutex;
+Pass8SortState pass8_sort_state;
+void rebuild_pass8_sort_state_locked() {
+  Pass8SortState next;
+  for(const auto& [model,inst]:registry) {
+    if(!inst || !inst->ready || !inst->package || !inst->resource) continue;
+    const uint32_t begin=inst->resource;
+    const uint32_t end=begin+inst->package->bytes;
+    if(end>begin) next.ranges.emplace_back(begin,end);
+    next.paired_hair_infos.insert(next.paired_hair_infos.end(),
+                                  inst->paired_hair_infos.begin(),inst->paired_hair_infos.end());
+  }
+  std::sort(next.paired_hair_infos.begin(),next.paired_hair_infos.end());
+  next.paired_hair_infos.erase(std::unique(next.paired_hair_infos.begin(),next.paired_hair_infos.end()),
+                               next.paired_hair_infos.end());
+  std::lock_guard slock(pass8_sort_mutex);
+  pass8_sort_state=std::move(next);
+}
 // DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
 // and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
 // player's window under that player's neck mutex alone, holding no other lock, and releases it before any
 // registry_mutex use (fix 4b). The counters are under registry_mutex.
 std::array<doa2u_neck::Window,4> neck_windows;
+std::array<doa2u_arms::Window,4> arm_windows;  // protected by neck_mutexes[p] (same draw window as neck_windows)
 std::array<std::mutex,4> neck_mutexes;
 bool neck_off=false;  // DOA4_DOA2U_NECK_OFF=1, read in InstallPackages before the hooks are set (plan P8)
+bool arms_off=false;  // DOA4_DOA2U_ARMS_OFF=1, read in InstallPackages before the hooks are set
 uint64_t neck_calls=0,neck_corrections=0,neck_model=0,neck_mix=0,neck_tworow=0,neck_table=0,neck_character=0,neck_twoslot=0,neck_idle=0,neck_holder=0,neck_rejections_logged=0;
+uint64_t arm_calls=0,arm_corrections=0,arm_model=0,arm_skipped_match=0,arm_table=0,arm_mix=0,arm_holder=0,arm_idle=0;
 constexpr uint64_t kNeckProgressEvery=600;  // a progress line each time neck_calls crosses a multiple of this (P6)
 #ifdef DOA4_DOA2U_EYE_COUNTERS
 // DOA2U fix 4 (plan P7, Task 5; test builds only, CMake option DOA4_DOA2U_EYE_COUNTERS): the eye hook's counters, one
@@ -139,27 +186,283 @@ struct ContextGuard {
   explicit ContextGuard(PPCContext& c):context(c),saved(c),host(c.fpscr.GetCSR()) {}
   ~ContextGuard() { context=saved; context.fpscr.SetCSR(host); }
 };
+// DOA4 Online (issue #63): DOA2U's route-5 eyelash materials (0x00288AA0 case 5 -> FUN_00287440) enqueue into
+// DOA2U's deferred alpha-blended queue A (DAT_00ea66e4, ALPHABLENDENABLE=1), but the third-party importer's
+// doa2u_body_writer only checked `route in (1, 3, 4)` for blending. That left all route-5 eyelash submeshes with
+// blend=0, src=SRCALPHA(6), dst=INVSRCALPHA(7), op=ADD(0), alphatest=1, alpharef=2, pass_class=2 (opaque binary
+// cutout at alpha>=2, turning wispy lashes into thick solid black clumps). Across all 253 DOA2U recipes and all 86
+// DOA3 costumes, this exact render-state signature occurs exclusively on the 440 route-5 eyelash submeshes (0 false
+// positives). At model bind time (after sub_8277E158 relocates the XPR2 in place), enable alpha blending and move
+// matching submeshes to pass_class=8, recomputing each touched ObjInfo's pass_mask (+0x4C).
+uint32_t fix_eyelash_alpha_blend(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser || REX_LOAD_U32(resource+48u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u),user2_off=REX_LOAD_U32(resource+52u);
+  if(uint64_t(user1_off)+48u>bytes || uint64_t(user2_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u,user2=resource+user2_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u),info_count=REX_LOAD_U32(user2+20u);
+  if(obj_count==0u || obj_count>256u || obj_count!=info_count) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u),info_tbl=REX_LOAD_U32(user2+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u) || !in_bounds(info_tbl,uint64_t(info_count)*4u)) return 0u;
+
+  uint32_t patched=0u;
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    const uint32_t info=REX_LOAD_U32(info_tbl+oi*4u);
+    if(!in_bounds(geo,64u) || !in_bounds(info,0x54u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u),isub_count=REX_LOAD_U32(info+20u);
+    if(sub_count==0u || sub_count>256u || sub_count!=isub_count) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u),isub_tbl=REX_LOAD_U32(info+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u) || !in_bounds(isub_tbl,uint64_t(isub_count)*4u)) continue;
+
+    bool obj_patched=false;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || !in_bounds(isub,20u)) continue;
+      if(REX_LOAD_U32(sub+0x50u)==0u &&
+         REX_LOAD_U32(sub+0x54u)==6u &&
+         REX_LOAD_U32(sub+0x58u)==7u &&
+         REX_LOAD_U32(sub+0x5cu)==0u &&
+         REX_LOAD_U32(sub+0x60u)==1u &&
+         REX_LOAD_U32(sub+0x64u)==2u &&
+         REX_LOAD_U32(isub+8u)==2u) {
+        REX_STORE_U32(sub+0x50u,1u);
+        REX_STORE_U32(isub+8u,8u);
+        obj_patched=true;
+        ++patched;
+      }
+    }
+    if(obj_patched) {
+      uint32_t pass_mask=0u;
+      for(uint32_t si=0;si<isub_count;++si) {
+        const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+        if(in_bounds(isub,20u)) pass_mask|=REX_LOAD_U32(isub+8u);
+      }
+      REX_STORE_U32(info+0x4cu,pass_mask);
+    }
+  }
+  return patched;
+}
+// DOA4 Online: Kasumi's DOA2U C14 (kas15/35/55/75) white dress under the pink/red sheer corset uses neutral white
+// textures, but DOA2U's kas15.cat opcode-3 material override sets strong blue-biased ambient [0.5, 0.5, 0.7] and broad
+// blue specular [0.32, 0.326, 0.826] (pow=20). The importer halved diffuse ([1.4, 1.5, 1.5] -> [0.7, 0.75, 0.75]) for
+// DOA4's brighter lighting without scaling or neutralizing ambient/specular, turning the white dress strongly blue.
+// Across all 279 DOA2U/DOA3 .tpr files this exact material signature occurs exclusively on kas15/35/55/75's 20 white
+// dress submeshes (0 false positives). Neutralize ambient/diffuse/specular in place at bind time (sub+0x20 is
+// self-relative to sub, matching sub_827831A0).
+uint32_t fix_kasumi_c14_white_dress_material(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u);
+  if(uint64_t(user1_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u);
+  if(obj_count==0u || obj_count>256u) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u)) return 0u;
+
+  const auto load_f32=[&](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto store_f32=[&](uint32_t addr,float v) { REX_STORE_U32(addr,std::bit_cast<uint32_t>(v)); };
+  const auto approx=[](float a,float b,float eps)->bool { return std::fabs(a-b)<eps; };
+
+  uint32_t patched=0u;
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    if(!in_bounds(geo,64u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u);
+    if(sub_count==0u || sub_count>256u) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u)) continue;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u)) continue;
+      const uint32_t mat_rel=REX_LOAD_U32(sub+0x20u);
+      if(!mat_rel) continue;
+      const uint32_t mat=sub+mat_rel;
+      if(!in_bounds(mat,52u)) continue;
+      const float ar=load_f32(mat+0x00u),ag=load_f32(mat+0x04u),ab=load_f32(mat+0x08u);
+      const float dr=load_f32(mat+0x10u),dg=load_f32(mat+0x14u),db=load_f32(mat+0x18u);
+      const float sr=load_f32(mat+0x20u),sg=load_f32(mat+0x24u),sb=load_f32(mat+0x28u);
+      const float pw=load_f32(mat+0x30u);
+      if(approx(ar,0.5f,0.01f) && approx(ag,0.5f,0.01f) && approx(ab,0.7f,0.01f) &&
+         approx(dr,0.7f,0.01f) && approx(dg,0.75f,0.01f) && approx(db,0.75f,0.01f) &&
+         approx(sr,0.32f,0.01f) && approx(sg,0.326f,0.01f) && approx(sb,0.826f,0.01f) &&
+         approx(pw,20.0f,0.1f)) {
+        store_f32(mat+0x00u,0.90f); store_f32(mat+0x04u,0.90f); store_f32(mat+0x08u,0.90f);
+        store_f32(mat+0x10u,0.65f); store_f32(mat+0x14u,0.65f); store_f32(mat+0x18u,0.65f);
+        store_f32(mat+0x20u,0.18f); store_f32(mat+0x24u,0.18f); store_f32(mat+0x28u,0.18f);
+        ++patched;
+      }
+    }
+  }
+  return patched;
+}
+// DOA4 Online: DOA2U two-layer hair pairs draw MAIN (zwrite=1) followed by ALT (zwrite=0) with identical geometry,
+// textures, and sort center. Because the importer set ALPHAREF=2 (0.8% opacity) on MAIN, every wispy hair-tip pixel
+// writes hair depth to the Z-buffer, punching jagged cutouts through any sheer cloth (like Kasumi C14's pink/red
+// corset) or overlapping hair cards behind it, and double-blending semi-transparent fringe. Raising MAIN's ALPHAREF to
+// 192 (75% opacity; safe across all 38 paired DOA2U models including tin09 whose max alpha is 204) keeps solid hair
+// self-depth sorting intact while letting ALT blend wispy tips once cleanly. Also collects both MAIN and ALT ObjInfo
+// addresses so Pass-8 sorting keeps paired hair drawing after the same fighter's nearby body sheer clothing.
+uint32_t fix_paired_hair_alpha_ref(uint8_t* base,uint32_t resource,uint32_t bytes,
+                                   std::vector<uint32_t>& out_paired_infos) {
+  out_paired_infos.clear();
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser || REX_LOAD_U32(resource+48u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u),user2_off=REX_LOAD_U32(resource+52u);
+  if(uint64_t(user1_off)+48u>bytes || uint64_t(user2_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u,user2=resource+user2_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u),info_count=REX_LOAD_U32(user2+20u);
+  if(obj_count==0u || obj_count>256u || obj_count!=info_count) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u),info_tbl=REX_LOAD_U32(user2+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u) || !in_bounds(info_tbl,uint64_t(info_count)*4u)) return 0u;
+
+  struct SubEntry { uint32_t sub; int32_t tex; uint32_t cull; };
+  struct ObjPass8 {
+    uint32_t info=0;
+    std::array<float,3> center{};
+    bool valid=false;
+    std::vector<SubEntry> zw1,zw0;
+  };
+  std::vector<ObjPass8> objs(obj_count);
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    const uint32_t info=REX_LOAD_U32(info_tbl+oi*4u);
+    if(!in_bounds(geo,64u) || !in_bounds(info,0x70u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u),isub_count=REX_LOAD_U32(info+20u);
+    if(sub_count==0u || sub_count>256u || sub_count!=isub_count) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u),isub_tbl=REX_LOAD_U32(info+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u) || !in_bounds(isub_tbl,uint64_t(isub_count)*4u)) continue;
+    auto& o=objs[oi];
+    o.info=info;
+    for(unsigned k=0;k<3;++k) o.center[k]=std::bit_cast<float>(REX_LOAD_U32(info+0x60u+k*4u));
+    o.valid=true;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || !in_bounds(isub,20u)) continue;
+      if(REX_LOAD_U32(isub+8u)!=8u) continue;
+      if(REX_LOAD_U32(sub+0x50u)!=1u || REX_LOAD_U32(sub+0x54u)!=6u || REX_LOAD_U32(sub+0x58u)!=7u ||
+         REX_LOAD_U32(sub+0x5cu)!=0u || REX_LOAD_U32(sub+0x60u)!=1u || REX_LOAD_U32(sub+0x64u)>2u) continue;
+      const uint32_t zw=REX_LOAD_U32(sub+0x68u);
+      if(zw>1u) continue;
+      int32_t tex=-1;
+      const uint32_t tex_rel=REX_LOAD_U32(sub+0x1cu);
+      if(tex_rel && in_bounds(sub+tex_rel,12u)) tex=int32_t(REX_LOAD_U32(sub+tex_rel+8u));
+      const uint32_t cull=REX_LOAD_U32(sub+0x6cu);
+      (zw==1u?o.zw1:o.zw0).push_back({sub,tex,cull});
+    }
+  }
+  const auto same_sig=[](const std::vector<SubEntry>& a,const std::vector<SubEntry>& b)->bool {
+    if(a.size()!=b.size() || a.empty()) return false;
+    for(size_t i=0;i<a.size();++i) if(a[i].tex!=b[i].tex || a[i].cull!=b[i].cull) return false;
+    return true;
+  };
+  const auto same_center=[](const std::array<float,3>& a,const std::array<float,3>& b)->bool {
+    return std::fabs(a[0]-b[0])<1e-4f && std::fabs(a[1]-b[1])<1e-4f && std::fabs(a[2]-b[2])<1e-4f;
+  };
+  uint32_t patched=0u;
+  std::vector<bool> patched_obj(obj_count,false);
+  std::vector<bool> paired_obj(obj_count,false);
+  for(uint32_t a=0;a<obj_count;++a) {
+    if(!objs[a].valid || objs[a].zw1.empty()) continue;
+    for(uint32_t b=0;b<obj_count;++b) {
+      if(b==a || !objs[b].valid || objs[b].zw0.empty()) continue;
+      if(!same_center(objs[a].center,objs[b].center)) continue;
+      if(!same_sig(objs[a].zw1,objs[b].zw0)) continue;
+      if(!patched_obj[a]) {
+        for(const auto& s:objs[a].zw1) {
+          REX_STORE_U32(s.sub+0x64u,192u);
+          ++patched;
+        }
+        patched_obj[a]=true;
+      }
+      paired_obj[a]=true;
+      paired_obj[b]=true;
+    }
+  }
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    if(paired_obj[oi]) out_paired_infos.push_back(objs[oi].info);
+  }
+  return patched;
+}
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
-      { std::lock_guard lock(registry_mutex); registry.erase(object); }
+      { std::lock_guard lock(registry_mutex); if(registry.erase(object)) rebuild_pass8_sort_state_locked(); prop_sidecars_bound.erase(object); }
       if(!resource || REX_LOAD_U32(resource)!=0x58505232) return;
       const uint64_t size=uint64_t(REX_LOAD_U32(resource+4))+12+REX_LOAD_U32(resource+8);
-      if(std::none_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;})) return;
+      const bool match_pkg=std::any_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;});
+      const bool match_prop=std::any_of(prop_sidecars.begin(),prop_sidecars.end(),[&](const auto& s){return size==s.bytes;});
+      if(!match_pkg && !match_prop) return;
       const auto actual=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(resource),size_t(size)));
-      const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
-      if(selected==packages.end()) return;
-      auto instance=std::make_shared<Instance>(); instance->resource=resource;
-      instance->package=*selected;
-      std::lock_guard lock(registry_mutex);
-      instance->generation=++next_generation; registry[object]=instance;
+      if(match_pkg) {
+        const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
+        if(selected!=packages.end()) {
+          auto instance=std::make_shared<Instance>(); instance->resource=resource;
+          instance->package=*selected;
+          std::lock_guard lock(registry_mutex);
+          instance->generation=++next_generation; registry[object]=instance;
+          return;
+        }
+      }
+      if(match_prop) {
+        const auto selected=std::find_if(prop_sidecars.begin(),prop_sidecars.end(),[&](const auto& s){return size==s.bytes && actual==s.hash;});
+        if(selected!=prop_sidecars.end()) {
+          std::lock_guard lock(registry_mutex);
+          prop_sidecars_bound[object]=BoundPropSidecar{resource,false};
+        }
+      }
     } else {
       std::lock_guard lock(registry_mutex);
-      const auto found=registry.find(object); if(found==registry.end()) return;
+      const auto found=registry.find(object);
+      if(found==registry.end()) {
+        const auto pfound=prop_sidecars_bound.find(object);
+        if(pfound==prop_sidecars_bound.end()) return;
+        if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { prop_sidecars_bound.erase(pfound); return; }
+        pfound->second.ready=true;
+        return;
+      }
       if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { registry.erase(found); return; }
+      // Run paired-hair detection BEFORE fix_eyelash_alpha_blend: eyelash submeshes live on OBJ 0 alongside paired
+      // hair, and moving them into Pass 8 first would add extra zw=1 Pass-8 submeshes to OBJ 0 that OBJ 31 lacks.
+      const uint32_t hair_ar_fixed=fix_paired_hair_alpha_ref(
+          base,resource,found->second->package->bytes,found->second->paired_hair_infos);
+      paired_hair_alpharef_fixes+=hair_ar_fixed;
+      const uint32_t eyelash_fixed=fix_eyelash_alpha_blend(base,resource,found->second->package->bytes);
+      eyelash_blend_fixes+=eyelash_fixed;
+      const uint32_t dress_mat_fixed=fix_kasumi_c14_white_dress_material(base,resource,found->second->package->bytes);
+      kasumi_c14_dress_material_fixes+=dress_mat_fixed;
       found->second->ready=true; ++total_bindings;
+      rebuild_pass8_sort_state_locked();
       REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
                   object,resource,found->second->generation,found->second->package->mapping.size());
+      if(eyelash_fixed) {
+        REXLOG_INFO("DOA2U eyelash alpha blend enabled: model={:08X} submeshes={}",object,eyelash_fixed);
+      }
+      if(dress_mat_fixed) {
+        REXLOG_INFO("DOA2U Kasumi C14 white-dress material neutralized: model={:08X} submeshes={}",object,dress_mat_fixed);
+      }
+      if(hair_ar_fixed) {
+        REXLOG_INFO("DOA2U paired hair ALPHAREF raised: model={:08X} submeshes={} paired_objs={}",
+                    object,hair_ar_fixed,found->second->paired_hair_infos.size());
+      }
       const auto& package=*found->second->package;
       if(bound_logged.insert(&package).second) {
         std::string names;
@@ -174,11 +477,13 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
 }
 void destroy(uint32_t object) {
   std::lock_guard lock(registry_mutex);
+  prop_sidecars_bound.erase(object);
   const auto found=registry.find(object);if(found==registry.end()) return;
   const auto& instance=*found->second;
   REXLOG_INFO("DOA2U surface retired: model={:08X} generation={} writes={} failures={}",
               object,instance.generation,instance.writes,instance.failures);
   registry.erase(found);++total_retirements;
+  rebuild_pass8_sort_state_locked();
   std::erase_if(submission_samples,[&](const auto& entry){ return entry.second.model==object; });
 }
 void write_u32(std::ofstream& f,uint32_t value) {
@@ -332,6 +637,184 @@ void material(PPCContext& ctx,uint8_t* base,uint32_t submesh){
     {std::lock_guard lock(registry_mutex);++material_bindings;}
   }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++material_failures;if(material_failures<=3)REXLOG_ERROR("DOA2U material rejected: {}",e.what());}
 }
+uint32_t reflect_shader(PPCContext& ctx,uint8_t* base,uint32_t submesh){
+  const uint32_t saved_r1=ctx.r1.u32;
+  try{
+    if(!submesh)return 0;
+    bool owned=false;
+    {std::lock_guard lock(registry_mutex);for(const auto& [model,instance]:registry){
+      if(!instance->ready || REX_LOAD_U32(model)!=instance->resource || submesh<instance->resource || submesh-instance->resource>=instance->package->bytes)continue;
+      owned=true;break;
+    }}
+    if(!owned || REX_LOAD_U32(submesh+48)!=2u)return 0;
+    const uint32_t new_r1=saved_r1-0x80u;
+    ctx.r1.u64=new_r1;
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(new_r1),0x80u);
+    REX_STORE_U32(new_r1,saved_r1);
+    const uint32_t proxy=new_r1+0x40u;
+    std::memset(REX_RAW_ADDR(proxy),0,64);
+    REX_STORE_U32(proxy+48,1u);
+    std::lock_guard lock(registry_mutex);
+    if(++reflect_shader_bindings==1)REXLOG_INFO("DOA2U reflection VS maps shader type 2 -> reflection VS mode 1 (0x821C9C60)");
+    return proxy;
+  }catch(...){ctx.r1.u64=saved_r1;return 0;}
+}
+uint8_t classify_sec4_stream(uint8_t* base,uint32_t model,const Instance& instance,uint32_t sec4_ptr){
+  if(!sec4_ptr)return 3;
+  // Find the first 0x90 [bone, obj] bind in Section 4 before any section marker or terminator.
+  uint32_t cursor=sec4_ptr,obj=UINT32_MAX;
+  for(uint32_t step=0;step<128;++step){
+    const uint8_t op=REX_LOAD_U8(cursor);
+    if(op==0 || op<=4)break;
+    const uint32_t len=(op>>6)+1u;
+    if(op==0x90){obj=REX_LOAD_U8(cursor+2);break;}
+    cursor+=len;
+  }
+  if(obj==UINT32_MAX)return 3;
+  const uint32_t resource=instance.resource,bytes=instance.package->bytes;
+  if(REX_LOAD_U32(model)!=resource || bytes<64)return 1;
+  const uint32_t user_off=REX_LOAD_U32(resource+36);
+  if(user_off>=bytes || bytes-user_off<48)return 1;
+  const uint32_t user=resource+user_off;
+  if(obj>=REX_LOAD_U32(user+32))return 1;
+  const uint32_t geo_tbl=REX_LOAD_U32(user+44);
+  if(geo_tbl<resource || uint64_t(geo_tbl)-resource+uint64_t(obj+1)*4>bytes)return 1;
+  const uint32_t geo=REX_LOAD_U32(geo_tbl+obj*4);
+  if(geo<resource || uint64_t(geo)-resource+44>bytes)return 1;
+  const uint32_t decls=REX_LOAD_U32(geo+40);
+  if(decls<resource || uint64_t(decls)-resource+36>bytes || REX_LOAD_U32(decls+20)==0)return 1;
+  const uint32_t decl_tbl=REX_LOAD_U32(decls+32);
+  if(decl_tbl<resource || uint64_t(decl_tbl)-resource+4>bytes)return 1;
+  const uint32_t decl=REX_LOAD_U32(decl_tbl);
+  if(decl<resource || uint64_t(decl)-resource+24>bytes)return 1;
+  const uint32_t stream=REX_LOAD_U32(decl),vcount=REX_LOAD_U32(decl+20);
+  if(stream<resource || uint64_t(stream)-resource+12>bytes || vcount==0 || vcount>65536)return 1;
+  if(REX_LOAD_U32(stream+4)!=32u)return 1;
+  const uint32_t vbuf=REX_LOAD_U32(stream+8);
+  if(vbuf<resource || uint64_t(vbuf)-resource+20>bytes)return 1;
+  const uint32_t ptr=REX_LOAD_U32(vbuf+12)&~3u;
+  const uint32_t extent=REX_LOAD_U32(vbuf+16)&0x3fffffcu;
+  if(!ptr || extent<vcount*32u)return 1;
+  float min_x=1e9f,max_x=-1e9f,min_y=1e9f,max_y=-1e9f,min_z=1e9f,max_z=-1e9f,max_uv=0.0f;
+  for(uint32_t i=0;i<vcount;++i){
+    const float x=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+0));
+    const float y=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+4));
+    const float z=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+8));
+    const float u=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+24));
+    const float v=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+28));
+    if(x<min_x)min_x=x; if(x>max_x)max_x=x;
+    if(y<min_y)min_y=y; if(y>max_y)max_y=y;
+    if(z<min_z)min_z=z; if(z>max_z)max_z=z;
+    const float au=std::fabs(u),av=std::fabs(v);
+    if(au>max_uv)max_uv=au; if(av>max_uv)max_uv=av;
+  }
+  const float max_ext=std::max({max_x-min_x,max_y-min_y,max_z-min_z});
+  // Legacy DOA3 op1[4] OG Xbox stencil shadow-volume prisms have UV=(0,0) and >=1.0m extrusion along one axis.
+  // Verified 99/99 on legacy DOA3 .cats, 0/192 false positives on DOA2U Sec 4, 0/91 on DOA3 buf[7].
+  return (max_uv<1e-4f && max_ext>=0.95f)?2:1;
+}
+bool sec0_has_bind(uint8_t* base,uint32_t sec0_ptr){
+  if(!sec0_ptr)return false;
+  uint32_t cursor=sec0_ptr;
+  for(uint32_t step=0;step<128;++step){
+    const uint8_t op=REX_LOAD_U8(cursor);
+    if(op==0 || op<=4)break;
+    if(op==0x90)return true;
+    cursor+=(op>>6)+1u;
+  }
+  return false;
+}
+SourcePassStreamState pass_stream_begin(PPCContext& ctx,uint8_t* base,uint32_t slot,uint32_t pass_set){
+  SourcePassStreamState state{};
+  if(slot>=4 || (pass_set!=2 && pass_set!=3 && pass_set!=4))return state;
+  try{
+    constexpr uint32_t kRecBase=0x8302B940u,kRecStride=0x3Cu;
+    constexpr uint32_t kHolders[2]={0x830B5340u,0x830B5350u};
+    for(uint32_t half=0;half<2;++half){
+      const uint32_t holder=REX_LOAD_U32(kHolders[half]+slot*4u);
+      if(!holder)continue;
+      const uint32_t model=REX_LOAD_U32(holder);
+      std::shared_ptr<Instance> instance;
+      {std::lock_guard lock(registry_mutex);
+        const auto found=registry.find(model);
+        if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
+        instance=found->second;
+      }
+      const uint32_t rec=kRecBase+(slot*2u+half)*kRecStride;
+      const uint32_t sec0_ptr=REX_LOAD_U32(rec+0x18u);
+      const uint32_t cur_ptr=REX_LOAD_U32(rec+0x18u+pass_set*4u);
+      const uint32_t sec4_ptr=REX_LOAD_U32(rec+0x28u);
+      uint8_t kind=0;
+      {std::lock_guard lock(registry_mutex);
+        if(instance->sec4_kind!=0 && instance->sec4_checked_ptr==sec4_ptr)kind=instance->sec4_kind;
+      }
+      if(kind==0){
+        kind=classify_sec4_stream(base,model,*instance,sec4_ptr);
+        std::lock_guard lock(registry_mutex);
+        instance->sec4_checked_ptr=sec4_ptr;
+        instance->sec4_kind=kind;
+      }
+      uint32_t replacement=0;
+      if(pass_set==2 || pass_set==3){
+        // Already has a native Section 2/3 stream (e.g. re-imported DOA3 with buf[7] Sec 2): keep it.
+        if(cur_ptr)continue;
+        if(kind==1 && sec4_ptr){
+          replacement=sec4_ptr;  // DOA2U (and any Sec4-only valid proxy): reflect clean 15-bone textured Sec 4.
+        }else if(sec0_has_bind(base,sec0_ptr)){
+          replacement=sec0_ptr;  // Legacy DOA3 (buf[4] prisms) or missing Sec 4 (bas01/kas10/hel09/tin11): reflect Sec 0.
+        }
+      }else{  // pass_set == 4 (shadow map)
+        if(kind==1)continue;  // Valid Sec 4 proxy (DOA2U or re-imported DOA3 buf[7]): keep native Sec 4.
+        if(!sec0_has_bind(base,sec0_ptr))continue;
+        if(kind==3){
+          replacement=sec0_ptr;  // Missing Sec 4 (bas01/kas10/hel09/tin11): shadow from Sec 0 (no 0x04 marker to fall through).
+        }else{
+          // Legacy DOA3 buf[4] extruded prisms: sub_823540E0 treats byte 0x04 as CONTINUE, so copy only Section 0's
+          // 0x90 binds onto a guest stack scratch buffer terminated with 0x00 to guarantee buf[4] prisms never draw.
+          if(!state.pushed_stack){
+            state.saved_r1=ctx.r1.u32;
+            ctx.r1.u64=uint64_t(state.saved_r1-0x280u);
+            DOA4_RB_ANNOUNCE(REX_RAW_ADDR(ctx.r1.u32),0x280u);
+            REX_STORE_U32(ctx.r1.u32,state.saved_r1);
+            state.pushed_stack=true;
+          }
+          const uint32_t dst_base=ctx.r1.u32+(half==0?0x40u:0x160u);
+          uint32_t src=sec0_ptr,dst=dst_base;
+          constexpr uint32_t kMaxBytes=0x118u;
+          while(dst-dst_base+4u<kMaxBytes){
+            const uint8_t op=REX_LOAD_U8(src);
+            if(op==0 || op<=4)break;
+            const uint32_t len=(op>>6)+1u;
+            if(op==0x90){
+              REX_STORE_U8(dst+0,op);
+              REX_STORE_U8(dst+1,REX_LOAD_U8(src+1));
+              REX_STORE_U8(dst+2,REX_LOAD_U8(src+2));
+              dst+=3u;
+            }
+            src+=len;
+          }
+          REX_STORE_U8(dst,0);
+          replacement=dst_base;
+        }
+      }
+      if(replacement){
+        const uint32_t addr=rec+0x18u+pass_set*4u;
+        state.addrs[state.count]=addr;
+        state.saved_ptrs[state.count]=cur_ptr;
+        ++state.count;
+        REX_STORE_U32(addr,replacement);
+        std::lock_guard lock(registry_mutex);
+        if(++pass_stream_redirects==1)
+          REXLOG_INFO("DOA2U/DOA3 pass stream redirect active (slot={} half={} pass={} sec4_kind={})",slot,half,pass_set,int(kind));
+      }
+    }
+  }catch(...){}
+  return state;
+}
+void pass_stream_end(PPCContext& ctx,uint8_t* base,const SourcePassStreamState& state){
+  for(uint32_t i=0;i<state.count;++i)REX_STORE_U32(state.addrs[i],state.saved_ptrs[i]);
+  if(state.pushed_stack)ctx.r1.u64=state.saved_r1;
+}
 bool effect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
  try{
   if(!descriptor || (kind!=9&&kind!=12) || REX_LOAD_U8(descriptor)!=kind)return false;
@@ -422,10 +905,10 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
     const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
 #ifdef DOA4_DOA2U_EYE_COUNTERS
     if(!eyes0 && !eyes1){count.path=part[0] || part[1]?EyePath::noeyes:EyePath::nohold;return;}
-    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
+    if(eyes0 && eyes1 && *part[0]->eyes!=*part[1]->eyes){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
 #else
     if(!eyes0 && !eyes1)return;
-    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+    if(eyes0 && eyes1 && *part[0]->eyes!=*part[1]->eyes){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
 #endif
     const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
     require(player<e::kPlayers,"eye player outside 0..3");
@@ -447,6 +930,135 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
 #endif
   }catch(const std::exception& ex){eye_failure(ex.what());}
   catch(...){eye_failure("unknown error");}
+}
+// DOA4 Online (DOA2U/DOA3 eye morph fix): runs at the exit of model_InitFighterModelFromLoadedSlot(slot) after both
+// APA[1] (sub_82355340) and MPV channel 2 (sub_823745A8/sub_82374708) are relocated and bound. Inspects only
+// registered DOA2U/DOA3 head models (identified via the head holder stored in the eye binding record at +8); retail
+// models are untouched. Any APA[1] entry with req >= 100 whose pose closes either upper eyelid by >= 45% of the blink
+// pose (req == 1) is rewritten in guest memory to neutral pose 0.
+void model_init(PPCContext& ctx,uint8_t* base,uint32_t slot) {
+  (void)ctx;
+  namespace e=doa2u_eyes;
+  try {
+    // sub_823550C8 invokes sub_823710B8 -> sub_82370D90 -> sub_823712B8, which applies any CAT 0x01000400 material
+    // override table (including kas15-body.cat's blue-tinted white dress material) back onto the bound .tpr after
+    // sub_8277E158. Re-neutralize every active registered DOA2U model right here before any eye-morph early returns.
+    {
+      std::lock_guard lock(registry_mutex);
+      for(const auto& [reg_model,inst]:registry) {
+        if(!inst || !inst->ready || !inst->package || !inst->resource) continue;
+        if(REX_LOAD_U32(reg_model)!=inst->resource) continue;
+        const uint32_t fixed=fix_kasumi_c14_white_dress_material(base,inst->resource,inst->package->bytes);
+        if(fixed) {
+          kasumi_c14_dress_material_fixes+=fixed;
+          REXLOG_INFO("DOA2U Kasumi C14 white-dress material re-neutralized after CAT init: model={:08X} submeshes={}",
+                      reg_model,fixed);
+        }
+      }
+    }
+    if(slot>=e::kEyeOwners)return;
+    const uint32_t binding=e::kEyeMorphBindingBase+slot*e::kEyeMorphSlotStride;
+    const uint32_t mpp=REX_LOAD_U32(binding);
+    const uint32_t holder=REX_LOAD_U32(binding+8);
+    if(mpp<0x10000u || holder<0x10000u)return;
+    const uint32_t model=REX_LOAD_U32(holder);
+    {
+      std::lock_guard lock(registry_mutex);
+      const auto found=registry.find(model);
+      if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)return;
+    }
+    if(REX_LOAD_U32(mpp)!=e::kMppMagic || REX_LOAD_U32(mpp+8)!=1u)return;
+    const uint32_t kind=REX_LOAD_U32(mpp+16);
+    if(kind!=0u && kind!=2u)return;
+    const uint32_t stride=(kind==2u)?24u:12u;
+    const uint32_t nposes=REX_LOAD_U32(mpp+20);
+    const uint32_t map_ptr=REX_LOAD_U32(mpp+24);
+    if(nposes<2u || nposes>e::kMaxEyeMorphPoses || map_ptr<0x10000u)return;
+    const uint32_t apa_base=e::kEyeMorphApaPtrBase+slot*e::kEyeMorphSlotStride;
+    const uint32_t apa_ptr=REX_LOAD_U32(apa_base);
+    const uint32_t apa_count=REX_LOAD_U32(apa_base+4);
+    if(apa_ptr<0x10000u || apa_count<2u || apa_count>e::kMaxEyeMorphApaEntries)return;
+    std::vector<e::EyeMorphEntry> apa(apa_count);
+    bool has_blink=false,has_candidate=false;
+    for(uint32_t j=0;j<apa_count;++j) {
+      apa[j].req=int8_t(REX_LOAD_U8(apa_ptr+j*2u));
+      apa[j].pose=int8_t(REX_LOAD_U8(apa_ptr+j*2u+1u));
+      if(apa[j].req==1 && apa[j].pose>0 && uint32_t(apa[j].pose)<nposes)has_blink=true;
+      if(apa[j].req>=100 && apa[j].pose>0 && uint32_t(apa[j].pose)<nposes)has_candidate=true;
+    }
+    if(!has_blink || !has_candidate)return;
+    uint32_t src=0,entries=0;
+    bool terminated=false;
+    for(uint32_t i=0;i<=e::kMaxEyeMorphRecords;++i) {
+      const uint32_t w=REX_LOAD_U32(map_ptr+i*4u);
+      if(w==0xFFFFFFFFu){terminated=true;break;}
+      if(w&0x80000000u)++src;
+      ++entries;
+    }
+    if(!terminated || entries==0u)return;
+    const uint32_t nrec=src+1u;
+    if(nrec>e::kMaxEyeMorphRecords)return;
+    std::vector<e::Vec3> poses(size_t(nposes)*nrec);
+    for(uint32_t p=0;p<nposes;++p) {
+      const uint32_t pose_ptr=REX_LOAD_U32(mpp+28u+p*4u);
+      if(pose_ptr<0x10000u)return;
+      for(uint32_t r=0;r<nrec;++r) {
+        const uint32_t at=pose_ptr+r*stride;
+        e::Vec3 v;
+        for(uint32_t k=0;k<3;++k)v[k]=std::bit_cast<float>(REX_LOAD_U32(at+k*4u));
+        if(!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]))return;
+        poses[size_t(p)*nrec+r]=v;
+      }
+    }
+    std::vector<int8_t> before(apa_count);
+    for(uint32_t j=0;j<apa_count;++j)before[j]=apa[j].pose;
+    const auto res=e::SanitizeEyeMorphApa(apa,nposes,nrec,poses);
+    if (res.sanitized == 0u) return;
+    for (uint32_t j = 0; j < apa_count; ++j) {
+      if (apa[j].pose == before[j]) continue;
+      REX_STORE_U8(apa_ptr + j * 2u + 1u, uint8_t(apa[j].pose));
+      uint64_t total = 0;
+      {
+        std::lock_guard lock(registry_mutex);
+        total = ++eye_morph_sanitizations;
+      }
+      if (total <= 16)
+        REXLOG_INFO("DOA2U/DOA3 eye morph sanitized: slot={} req={} pose={} -> {} (max_lid_ratio={:.2f})", slot,
+                    int(apa[j].req), int(before[j]), int(apa[j].pose), res.max_lid_ratio);
+    }
+  } catch (...) {
+  }
+}
+// DOA4 Online (DOA2U/DOA3 Story Mode prop sidecar): helpers for recognizing when kSlotHolders[1][slot]
+// (0x830B5350 + slot*4) holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck) rather than a retail/DOA2U
+// head model. Used by sub_823745A8 (hide part 1 during body MPV bind), sub_82354F80 (still reset face morph state on
+// mode == 1), and sub_82374858 (still bind APA[1]/APA[2] from part 0 when mode == 1 leaves the prop cached).
+uint32_t prop_part_holder(uint8_t* base,uint32_t slot) {
+  if(slot>=doa2u_eyes::kEyeOwners)return 0u;
+  const uint32_t addr=doa2u_neck::kSlotHolders[1]+slot*4u;
+  const uint32_t holder=REX_LOAD_U32(addr);
+  if(!holder)return 0u;
+  const uint32_t model=REX_LOAD_U32(holder);
+  if(!model)return 0u;
+  std::lock_guard lock(registry_mutex);
+  const auto found=prop_sidecars_bound.find(model);
+  if(found==prop_sidecars_bound.end() || !found->second.ready || REX_LOAD_U32(model)!=found->second.resource) {
+    return 0u;
+  }
+  return holder;
+}
+bool prop_part_active(uint8_t* base,uint32_t slot) {
+  return prop_part_holder(base,slot)!=0u;
+}
+uint32_t prop_part_hide(uint8_t* base,uint32_t slot) {
+  const uint32_t holder=prop_part_holder(base,slot);
+  if(!holder)return 0u;
+  REX_STORE_U32(doa2u_neck::kSlotHolders[1]+slot*4u,0u);
+  return holder;
+}
+void prop_part_restore(uint8_t* base,uint32_t slot,uint32_t saved) {
+  if(slot>=doa2u_eyes::kEyeOwners || !saved)return;
+  REX_STORE_U32(doa2u_neck::kSlotHolders[1]+slot*4u,saved);
 }
 // DOA2U fix 4 (plan P3-P6, shape B; Task 4 rulings R4-R7): the neck draw window. neck_apply runs before the generated
 // body of sub_82354DB0 (once per frame, main thread): for each slot s 0..3 whose owner names a player p 0..3 and whose
@@ -474,6 +1086,24 @@ doa2u_neck::Words9 neck_words(uint8_t* base,uint32_t palette) {
 }
 void neck_store(uint8_t* base,uint32_t palette,const doa2u_neck::Words9& w) {
   for(uint32_t b=0;b<3;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+doa2u_neck::kMovedSlots[b]+doa2u_neck::kRow3+j*4,w[b*3+j]);
+}
+doa2u_arms::BoneWords arm_bone_words(uint8_t* base,uint32_t palette,uint32_t bone) {
+  doa2u_arms::BoneWords w{};
+  const uint32_t at=palette+bone*64u;
+  for(uint32_t k=0;k<16;++k)w[k]=REX_LOAD_U32(at+k*4u);
+  return w;
+}
+doa2u_arms::BankWords arm_words(uint8_t* base,uint32_t palette) {
+  doa2u_arms::BankWords bank{};
+  for(size_t b=0;b<doa2u_arms::kBoneCount;++b)bank[b]=arm_bone_words(base,palette,doa2u_arms::kMovedBones[b]);
+  return bank;
+}
+void arm_store(uint8_t* base,uint32_t palette,const doa2u_arms::BankWords& bank,uint16_t mask) {
+  for(size_t b=0;b<doa2u_arms::kBoneCount;++b) {
+    if((mask&(uint16_t(1u)<<b))==0u)continue;
+    const uint32_t at=palette+doa2u_arms::kMovedBones[b]*64u;
+    for(uint32_t k=0;k<16;++k)REX_STORE_U32(at+k*4u,bank[b][k]);
+  }
 }
 // Bit-wise, never Row == (which calls +0.0 and -0.0 equal; ledger S16).
 bool neck_same_row(const doa2u_neck::Row& a,const doa2u_neck::Row& b) {
@@ -605,6 +1235,12 @@ std::span<const portrait::Row> portrait_rows() {
 #endif
   return portrait::kRows;
 }
+std::span<const portrait::Row> portrait_doa3_rows() {
+#ifdef DOA4_DOA2U_PORTRAIT_TEST
+  if(portrait_override)return *portrait_override;
+#endif
+  return portrait::kDoa3Rows;
+}
 // The guest layout (np_runs/d2u2lk/fix5/T0 RECON, T0b, T0c; ruling P4): the frame counter; the box's panel records
 // (rec_p = kBoxRecords + 36 p: camera index u32 at +12, character byte at +25, viewport floats x, y, w, h at +28) whose
 // first word is the box gate's first term; the panel enable bytes (sub_8252AE70); the camera records R_c (eye Vec3 +168,
@@ -617,69 +1253,130 @@ constexpr std::array<uint32_t,4> kCameraGroups={168,184,400,528},kCameraGroupWor
 // in_box(p) (ruling P4, provisional): the box gate's two terms.
 bool portrait_in_box(uint8_t* base,uint32_t p) { return REX_LOAD_U32(kBoxRecords)!=0 && REX_LOAD_U8(kBoxEnable+p)!=0; }
 void neck_apply(PPCContext& ctx,uint8_t* base) {
-  if(neck_off)return;
+  if(neck_off && arms_off)return;
 #ifdef DOA4_DOA2U_EYE_COUNTERS
   // the owner log (test builds only) in its own try: a throw there writes nothing, never escapes the hook and never
   // skips the apply below
-  try{eye_owner_log(base);}catch(...){}
+  if(!neck_off){try{eye_owner_log(base);}catch(...){}}
 #endif
-  namespace e=doa2u_eyes;namespace n=doa2u_neck;
+  namespace e=doa2u_eyes;namespace n=doa2u_neck;namespace a=doa2u_arms;
   try {
     uint64_t calls=0,corrections=0,model=0,mix=0,tworow=0,table=0,character=0,twoslot=0,rewritten=0,unpaired=0,stale=0,idle=0,holder_count=0;
+    uint64_t a_calls=0,a_corrections=0,a_model=0,a_skipped_match=0,a_table=0,a_mix=0,a_holder=0,a_idle=0;
+    uint64_t a_rewritten=0,a_unpaired=0,a_stale=0;
     PortraitCounts pc;  // DOA2U fix 5: this call's portrait counts (raised, skipped_unkeyed, skipped_fight, zero_row, key_conflict)
     std::array<NeckRejection,4> rejections{};  // at most one per slot
     size_t rejected=0;
     struct Fill { uint32_t player=0,slot=0; };
     std::array<Fill,4> fills{};  // the slots moved, in slot order: one fill each
     size_t filled=0;
+    auto queue_fill=[&](uint32_t p,uint32_t s) {
+      for(size_t i=0;i<filled;++i)if(fills[i].player==p && fills[i].slot==s)return;
+      if(filled<fills.size())fills[filled++]={p,s};
+    };
     {
       std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
-      struct Candidate { bool on=false; uint32_t player=0; std::optional<n::Row> row[2]; };
+      struct Candidate { bool on=false; uint32_t player=0; uint8_t character=0xFF; int32_t key=-1; std::optional<n::Row> row[2]; bool doa2u_portrait=false; bool doa3_portrait=false; };
+      struct ArmCandidate { bool on=false; uint32_t player=0; std::optional<a::ArmPivots> pivots[2]; };
       std::array<Candidate,4> slots{};
+      std::array<ArmCandidate,4> arm_slots{};
       // DOA2U fix 5: every player's decision is stamped with this call's frame and cleared (no raise)
       const uint32_t frame=REX_LOAD_U32(kFrameCounter);
-      for(auto& d:portraits)d=Portrait{frame};
+      if(!neck_off)for(auto& d:portraits)d=Portrait{frame};
       // (c) classify the slots
       for(uint32_t s=0;s<e::kEyeOwners;++s) {
         const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
         const uint32_t p=REX_LOAD_U8(owner+e::kOwnerPlayer);
         if(p>=e::kPlayers)continue;
-        bool all_pass=true,any_neck=false;
+        bool all_pass=true,any_neck=false,any_arms=false,all_doa2u=true,all_doa3=true;
         std::optional<n::Row> row[2];
+        std::optional<a::ArmPivots> arm_pivots[2];
         const Package* first=nullptr;  // fix 5: the first holder's package that passes the test (packages are never freed)
         bool held=false;               // fix 5: a non-null holder (an owner without one names no model: it decides nothing)
         for(uint32_t k=0;k<2;++k) {
           const uint32_t holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
           if(!holder)continue;
-          held=true;
           const uint32_t model_object=REX_LOAD_U32(holder);
-          std::lock_guard lock(registry_mutex);const auto found=registry.find(model_object);
+          std::lock_guard lock(registry_mutex);
+          const auto pfound=prop_sidecars_bound.find(model_object);
+          if(pfound!=prop_sidecars_bound.end() && pfound->second.ready && REX_LOAD_U32(model_object)==pfound->second.resource)continue;
+          held=true;
+          const auto found=registry.find(model_object);
           if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model_object)!=found->second->resource){all_pass=false;continue;}
           if(!first)first=found->second->package.get();
+          if(!portrait::IsDoa2uNames(found->second->package->names))all_doa2u=false;
+          if(!portrait::IsDoa3Names(found->second->package->names))all_doa3=false;
           if(found->second->package->neck){row[k]=found->second->package->neck;any_neck=true;}
+          if(found->second->package->arms){arm_pivots[k]=found->second->package->arms;any_arms=true;}
         }
-        // fix 5 (P7): d2u, the key NN from the package's names, the slot's character byte; before the any_neck skip
-        if(held) {
+        const bool active=neck_fill_slot(base,p)==s;
+        if(!arms_off && any_arms) {
+          ++a_calls;
+          if(!active)++a_idle;
+          else if(!all_pass)++a_mix;
+          else {
+            arm_slots[s].on=true;arm_slots[s].player=p;
+            arm_slots[s].pivots[0]=arm_pivots[0];arm_slots[s].pivots[1]=arm_pivots[1];
+          }
+        }
+        if(neck_off)continue;
+        uint8_t slot_chr=0xFF;
+        int32_t slot_key=-1;
+        // fix 5 (P7): d2u, the key NN from the package's names, the slot's character byte; only the active slot
+        // filling player p writes portraits[p] so a stale/idle higher slot sharing p (e.g. slot 2/3 after Tag) never
+        // clobbers the live slot's character or key.
+        if(held && active) {
           Portrait& decision=portraits[p];
           decision.d2u=first?1:0;
-          decision.character=REX_LOAD_U8(n::kSlotCharacters+s*n::kSlotCharacterStride+n::kSlotCharacterByte);
+          slot_chr=REX_LOAD_U8(n::kSlotCharacters+s*n::kSlotCharacterStride+n::kSlotCharacterByte);
+          decision.character=slot_chr;
           decision.key=-1;
-          if(first){bool conflict=false;decision.key=portrait::KeyFromNames(first->names,&conflict);if(conflict)++pc.key_conflict;}
+          if(first){bool conflict=false;slot_key=portrait::KeyFromNames(first->names,&conflict);decision.key=slot_key;if(conflict)++pc.key_conflict;}
         }
-        if(!any_neck){if(first)++pc.skipped_unkeyed;continue;}  // retail, or a DOA2U costume without a neck role: not a call
+        if(!any_neck) {
+          if(first && active) {
+            // Allow neck-less DOA2U/DOA3 costumes that carry an explicit table row (e.g. DOA3 Lei Fang) to apply
+            // their select-box camera raise when all holders are registered and match the slot's live holders.
+            if(all_pass) {
+              const float r=all_doa2u
+                  ? portrait::RaiseFor(portrait_rows(),slot_chr,slot_key)
+                  : (all_doa3 ? portrait::RaiseFor(portrait_doa3_rows(),slot_chr,slot_key) : 0.0f);
+              if(r!=0.0f) {
+                bool holders_match=true;
+                for(uint32_t k=0;k<2;++k)holders_match=holders_match && REX_LOAD_U32(n::kSlotHolders[k]+s*4)==REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+                if(holders_match) {
+                  Portrait& decision=portraits[p];
+                  const bool in_box=portrait_in_box(base,p);
+                  decision.r=portrait::RaiseApplies(true,in_box,r)?r:0.0f;
+                  decision.decided=true;
+                  if(decision.r!=0.0f)++pc.raised;else ++pc.skipped_fight;
+                }
+                continue;
+              }
+            }
+            ++pc.skipped_unkeyed;
+          }
+          continue;  // retail, or a DOA2U/DOA3 costume without a neck role: not a neck call
+        }
         ++calls;
-        if(neck_fill_slot(base,p)!=s){++idle;continue;}  // the game fills p from another slot or not at all: no rejection
+        if(!active){++idle;continue;}  // the game fills p from another slot or not at all: no rejection
         if(!all_pass){++mix;++pc.skipped_unkeyed;rejections[rejected++]={"mix",p,s};continue;}
-        slots[s].on=true;slots[s].player=p;slots[s].row[0]=row[0];slots[s].row[1]=row[1];
+        slots[s].on=true;slots[s].player=p;slots[s].character=slot_chr;slots[s].key=slot_key;
+        slots[s].row[0]=row[0];slots[s].row[1]=row[1];
+        slots[s].doa2u_portrait=first && all_doa2u;slots[s].doa3_portrait=first && all_doa3;
       }
       // (d) two or more candidate slots naming one player: none of them moves; counted once for that player (it can not
       // fire while the gate above holds: the game names one slot per player)
       for(uint32_t p=0;p<e::kPlayers;++p) {
         uint32_t named=0,lowest=0;
         for(uint32_t s=0;s<4;++s)if(slots[s].on && slots[s].player==p){if(!named)lowest=s;++named;}
-        if(named<2)continue;
-        ++twoslot;rejections[rejected++]={"twoslot",p,lowest};
-        for(auto& c:slots)if(c.on && c.player==p)c.on=false;
+        if(named>=2) {
+          ++twoslot;rejections[rejected++]={"twoslot",p,lowest};
+          for(auto& c:slots)if(c.on && c.player==p)c.on=false;
+        }
+        uint32_t arm_named=0;
+        for(uint32_t s=0;s<4;++s)if(arm_slots[s].on && arm_slots[s].player==p)++arm_named;
+        if(arm_named>=2)for(auto& ac:arm_slots)if(ac.on && ac.player==p)ac.on=false;
       }
       // (e) the checks, first failing one ends the slot; (f) the move
       for(uint32_t s=0;s<4;++s) {
@@ -709,23 +1406,76 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
         const n::Words9 moved=n::Moved(source,chest,row.v,h4);  // the same chest and h4 as the guard
         neck_store(base,palette,window.Begin(source,moved));
         ++corrections;
-        {  // fix 5: the raise is keyed on this head move (design; user decision LK90)
+        {  // fix 5: the raise is keyed on this head move (design; user decision LK90); DOA2U and DOA3 use separate tables
           Portrait& decision=portraits[p];
-          const float r=portrait::RaiseFor(portrait_rows(),decision.character,decision.key);
+          const float r=c.doa2u_portrait
+              ? portrait::RaiseFor(portrait_rows(),c.character,c.key)
+              : (c.doa3_portrait ? portrait::RaiseFor(portrait_doa3_rows(),c.character,c.key) : 0.0f);
           const bool in_box=portrait_in_box(base,p);
           decision.r=portrait::RaiseApplies(true,in_box,r)?r:0.0f;
           decision.decided=true;
           if(decision.r!=0.0f)++pc.raised;else if(!in_box)++pc.skipped_fight;else ++pc.zero_row;
         }
-        fills[filled++]={p,s};
+        queue_fill(p,s);
+      }
+      // (f2) draw-time 2-bone arm proportion solve (DOA2U/DOA3 Ein, Bass, Gen Fu, Bayman, Leon, Hayate, etc.)
+      for(uint32_t s=0;s<4;++s) {
+        const ArmCandidate& ac=arm_slots[s];
+        if(!ac.on)continue;
+        const uint32_t p=ac.player;
+        if(ac.pivots[0] && ac.pivots[1] && !(*ac.pivots[0]==*ac.pivots[1]))continue;
+        const a::ArmPivots& src_piv=ac.pivots[0]?*ac.pivots[0]:*ac.pivots[1];
+        const uint32_t pivots=REX_LOAD_U32(e::kPivotPointers+s*4);
+        if(pivots<e::kImageBegin || pivots>e::kImageEnd-e::kPivotTableBytes){++a_table;continue;}
+        const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+        bool held=true;
+        for(uint32_t k=0;k<2;++k)held=held && REX_LOAD_U32(n::kSlotHolders[k]+s*4)==REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+        if(!held){++a_holder;continue;}
+        const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
+        a::Window& awin=arm_windows[p];
+        const a::BankWords source_bank=awin.Source(arm_words(base,palette));
+        a::BankWords moved_bank=source_bank;
+        auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
+        auto load_vec3=[&](uint32_t address){a::Vec3 v;for(uint32_t j=0;j<3;++j)v[j]=std::bit_cast<float>(REX_LOAD_U32(address+j*4));return v;};
+        const e::Matrix chest=load(palette+n::kChestSlot);
+        uint16_t moved_mask=0;
+        bool any_model_fail=false;
+        for(size_t side=0;side<2;++side) {
+          if(!src_piv.sides[side].Any())continue;
+          const auto& spec=a::kSides[side];
+          const auto& idx=a::kSideWindowIndices[side];
+          a::SideMatrices live{};
+          for(size_t k=0;k<a::kSideBoneCount;++k)live[k]=a::WordsToMatrix(source_bank[idx[k]]);
+          const a::SideNativePivots d4{load_vec3(pivots+spec.pivot_shoulder),load_vec3(pivots+spec.pivot_elbow),load_vec3(pivots+spec.pivot_wrist)};
+          if(!a::ModelHoldsSide(chest,live,d4)){any_model_fail=true;continue;}
+          a::SideMatrices solved{};
+          if(a::SolveSide(side,chest,live,d4,src_piv.sides[side],solved)) {
+            for(size_t k=0;k<a::kSideBoneCount;++k) {
+              moved_bank[idx[k]]=a::MatrixToWords(solved[k]);
+              moved_mask|=uint16_t(1u<<idx[k]);
+            }
+          }
+        }
+        if(moved_mask!=0u) {
+          arm_store(base,palette,moved_bank,moved_mask);
+          awin.Begin(source_bank,moved_bank,moved_mask);
+          ++a_corrections;
+          queue_fill(p,s);
+        } else if(any_model_fail) {
+          ++a_model;
+        } else {
+          ++a_skipped_match;
+        }
       }
       for(const auto& w:neck_windows){rewritten+=w.rewritten;unpaired+=w.unpaired;stale+=w.stale;}
+      for(const auto& w:arm_windows){a_rewritten+=w.rewritten;a_unpaired+=w.unpaired;a_stale+=w.stale;}
     }
     // the game's fill of every moved slot, no mutex held (A3): the model entries copied before APPLY follow the move
     for(size_t i=0;i<filled;++i)neck_fill(ctx,base,fills[i].player,fills[i].slot);
     // (g) counters under registry_mutex alone; the lines after it is released
-    bool progress=false;
+    bool progress=false,arm_progress=false;
     std::array<uint64_t,10> total{};
+    std::array<uint64_t,8> arm_total{};
     PortraitCounts portrait_total;
     std::array<NeckRejection,4> lines{};
     size_t logged=0;
@@ -741,6 +1491,11 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
       neck_idle+=idle;neck_holder+=holder_count;
       progress=before/kNeckProgressEvery!=neck_calls/kNeckProgressEvery;
       total={neck_calls,neck_corrections,neck_model,neck_mix,neck_tworow,neck_table,neck_character,neck_twoslot,neck_idle,neck_holder};
+      const uint64_t a_before=arm_calls,a_corr_before=arm_corrections;
+      arm_calls+=a_calls;arm_corrections+=a_corrections;arm_model+=a_model;arm_skipped_match+=a_skipped_match;
+      arm_table+=a_table;arm_mix+=a_mix;arm_holder+=a_holder;arm_idle+=a_idle;
+      arm_progress=(a_corr_before==0 && arm_corrections>0) || (a_before/kNeckProgressEvery!=arm_calls/kNeckProgressEvery);
+      arm_total={arm_calls,arm_corrections,arm_model,arm_skipped_match,arm_table,arm_mix,arm_holder,arm_idle};
       for(size_t i=0;i<rejected && neck_rejections_logged<3;++i){++neck_rejections_logged;lines[logged++]=rejections[i];}
     }
     for(size_t i=0;i<logged;++i)REXLOG_ERROR("DOA2U neck rejected: {} player={} slot={}",lines[i].kind,lines[i].player,lines[i].slot);
@@ -752,19 +1507,33 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
       REXLOG_INFO("DOA2U portrait progress: raised={} skipped_unkeyed={} skipped_fight={} zero_row={} stale={} shared_c={} bad_c={} key_conflict={} late_restore={}",
           t.raised,t.skipped_unkeyed,t.skipped_fight,t.zero_row,t.stale,t.shared_c,t.bad_c,t.key_conflict,t.late_restore);
     }
+    if(arm_progress)
+      REXLOG_INFO("DOA2U arms progress: calls={} corrections={} model={} match={} table={} mix={} holder={} idle={} rewritten={} unpaired={} stale={}",
+          arm_total[0],arm_total[1],arm_total[2],arm_total[3],arm_total[4],arm_total[5],arm_total[6],arm_total[7],a_rewritten,a_unpaired,a_stale);
   }catch(...){neck_error();}
 }
 void neck_restore(PPCContext& ctx,uint8_t* base) {
   (void)ctx;
-  if(neck_off)return;
+  if(neck_off && arms_off)return;
   namespace e=doa2u_eyes;
   try {
     std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
     for(uint32_t p=0;p<e::kPlayers;++p) {
-      doa2u_neck::Window& window=neck_windows[p];
-      if(!window.open)continue;  // never End on a closed window: `unpaired` stays 0 (P6)
       const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
-      if(const auto words=window.End(neck_words(base,palette)))neck_store(base,palette,*words);
+      if(!neck_off) {
+        doa2u_neck::Window& window=neck_windows[p];
+        if(window.open) {  // never End on a closed window: `unpaired` stays 0 (P6)
+          if(const auto words=window.End(neck_words(base,palette)))neck_store(base,palette,*words);
+        }
+      }
+      if(!arms_off) {
+        doa2u_arms::Window& awin=arm_windows[p];
+        if(awin.open) {
+          doa2u_arms::BankWords restored{};
+          if(const uint16_t restored_mask=awin.End(arm_words(base,palette),restored))
+            arm_store(base,palette,restored,restored_mask);
+        }
+      }
     }
   }catch(...){neck_error();}
 }
@@ -1035,7 +1804,62 @@ bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
     } else std::memcpy(signature.data()+72,REX_RAW_ADDR(body),28);
     const auto found=std::find_if(head_chains.begin(),head_chains.end(),[&](const auto& rule){return signature==rule.signature;});
     if(found==head_chains.end()) return false; // Declared native fallback for unsupported variants.
-    auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset);
+    // Ein's DOA2U/DOA3 outer hair chains (`ch[0]`/`ch[3]` front bangs on mat[18], `ch[6]`/`ch[7]`
+    // outer side hair on mat[17]) use looser dynamics (disp/ret = 0.55/0.60) and inward rest bias
+    // than the inner side-hair layer directly underneath them (`ch[4]`/`ch[5]` on mat[15], 0.40/0.50).
+    // During stance and idle sway, mat[18] swings 5-11 mm behind mat[15]'s static brow-row ridge and
+    // mat[17] swings inward through mat[15] on the side of the head. Matching mat[15]'s 0.40/0.50
+    // dynamics and giving mat[18] `rest.z = -0.005` and mat[17] `rest.x = +-0.014` keeps both outer
+    // layers cleanly outside mat[15] across all poses without distorting Ein's silhouette.
+    d2::HeadChainTuning ein_hair_tuning{};
+    const d2::HeadChainTuning* tuning = nullptr;
+    const bool is_ein = (instance->package->neck && instance->package->neck->character == 3u) ||
+                        (instance->package->eyes && instance->package->eyes->character == 3u);
+    if (is_ein && bone == 1u) {
+      const uint32_t cnt = REX_LOAD_U8(descriptor);
+      const float disp = std::bit_cast<float>(REX_LOAD_U32(descriptor + 12u));
+      const float ret = std::bit_cast<float>(REX_LOAD_U32(descriptor + 16u));
+      const float rest_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 36u));
+      const float rest_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 44u));
+      if (disp > 0.50f && ret > 0.55f && rest_z < -0.010f) {
+        if ((cnt == 5u || cnt == 6u) && std::fabs(rest_x) > 0.008f) {
+          ein_hair_tuning = {false, 0.0f, true, -0.005f, true, 0.40f, 0.50f};
+          tuning = &ein_hair_tuning;
+        } else if (cnt == 3u && std::fabs(rest_x) > 0.005f) {
+          ein_hair_tuning = {true, rest_x < 0.0f ? -0.014f : 0.014f, false, 0.0f, true, 0.40f, 0.50f};
+          tuning = &ein_hair_tuning;
+        }
+      }
+    }
+    // Kasumi's DOA2U h0 (HAIR_DOWN) outer back-hair chains (ch[8] left, ch[9] right) share 18 bridge triangles with
+    // inner back-hair chains ch[10]/ch[11] inside one connected back-hair curtain, but their anchors sit 4 cm farther
+    // forward (anc_z=-0.0086 vs -0.0483) with 2.5x weaker backward rest bias (rest_z=-0.004 vs -0.010). During her DOA4
+    // stance head turn, ch[8]/ch[9] cross the chest rounded-box z_mid plane (+0.0095) and snap forward over her
+    // shoulder while ch[10]/ch[11] remain behind her back, splitting a vertical strand off the back curtain. Raising
+    // local rest.z to -0.016 aligns ch[8]/ch[9]'s flip threshold with ch[10]/ch[11] (0 splits across fighting stances,
+    // <3 mm change to neutral hanging silhouette). Matches exclusively kas00-part-h0 and kas12-part-own13 ch[8]/ch[9].
+    if (!tuning && bone == 1u) {
+      const uint32_t cnt = REX_LOAD_U8(descriptor);
+      const float length = std::bit_cast<float>(REX_LOAD_U32(descriptor + 4u));
+      const float anc_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 20u));
+      const float anc_y = std::bit_cast<float>(REX_LOAD_U32(descriptor + 24u));
+      const float anc_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 28u));
+      const float rest_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 36u));
+      const float rest_y = std::bit_cast<float>(REX_LOAD_U32(descriptor + 40u));
+      const float rest_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 44u));
+      if (cnt == 10u &&
+          std::fabs(length - 0.047f) < 0.002f &&
+          std::fabs(std::fabs(anc_x) - 0.0669f) < 0.002f &&
+          std::fabs(anc_y - 0.1359f) < 0.002f &&
+          std::fabs(anc_z - (-0.0086f)) < 0.002f &&
+          std::fabs(rest_x) < 0.001f &&
+          std::fabs(rest_y - (-0.010f)) < 0.002f &&
+          std::fabs(rest_z - (-0.004f)) < 0.001f) {
+        ein_hair_tuning = {false, 0.0f, true, -0.016f, false, 0.0f, 0.0f};
+        tuning = &ein_hair_tuning;
+      }
+    }
+    auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset,tuning);
     const auto frame=REX_LOAD_U32(0x831013E4);
     uint64_t calls;
     {
@@ -1067,6 +1891,7 @@ bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
   }
 }
 void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
+  if (doa4::rpo::rollback::GpuDiscardActive()) return;
   const uint32_t holder=REX_LOAD_U32(0x8302B908);
   if(!holder) return;
   const uint32_t model=REX_LOAD_U32(holder);
@@ -1102,6 +1927,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     // Every other object has only the live frame.
     auto reference=physical[found->draw_bone];
     const auto moved=std::find(doa2u_neck::kMovedBones.begin(),doa2u_neck::kMovedBones.end(),found->draw_bone);
+    const auto arm_idx=doa2u_arms::WindowIndexForBone(found->draw_bone);
     if(!neck_off && moved!=doa2u_neck::kMovedBones.end() && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
       const auto b=size_t(moved-doa2u_neck::kMovedBones.begin());
       std::array<uint32_t,3> row;
@@ -1111,6 +1937,15 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       }
       auto bone=local[found->draw_bone];
       for(size_t j=0;j<3;++j) bone[12+j]=std::bit_cast<float>(row[j]);
+      reference=d2::Multiply(root,bone);
+    } else if(!arms_off && arm_idx && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
+      doa2u_arms::BoneWords bw{};
+      {
+        std::lock_guard lock(neck_mutexes[actor]);
+        bw=arm_windows[actor].GuardBone(*arm_idx,arm_bone_words(base,bank_address,found->draw_bone));
+      }
+      d2::Matrix bone{};
+      for(size_t j=0;j<16;++j) bone[j]=std::bit_cast<float>(bw[j]);
       reference=d2::Multiply(root,bone);
     }
     double difference=0,live_difference=0;
@@ -1144,7 +1979,11 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
         for(uint32_t k=0;k<found->vertices;++k){d2::Vertex v;for(unsigned j=0;j<3;++j){v.position[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+j*4));v.normal[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+12+j*4));}native_arm_input.push_back(v);}
       }
       std::lock_guard lock(registry_mutex);
-      if(instance->arm_roll_frame_number!=frame){instance->arm_roll_frame=d2::PrepareArmRoll(package.arm_roll,package.surface,arm_physical);instance->arm_roll_frame_number=frame;}
+      if(instance->arm_roll_frame_number!=frame || instance->arm_roll_source!=arm_physical){
+        instance->arm_roll_frame=d2::PrepareArmRoll(package.arm_roll,package.surface,arm_physical);
+        instance->arm_roll_source=arm_physical;
+        instance->arm_roll_frame_number=frame;
+      }
       values=d2::EvaluateArmRoll(package.arm_roll,instance->arm_roll_frame,object,physical,actual_draw,native_arm_input);
     }
     // Weighted output and source approximate forearm rotations can change
@@ -1157,6 +1996,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     }
     // This private guest stack frame survives all nested acquire/complete calls.
     ctx.r1.u64-=0x800; table=ctx.r1.u32+0x100;
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(table),0x100);
     std::memset(REX_RAW_ADDR(table),0,0x100);
     ctx.r3.u64=table; ctx.r4.u64=holder; ctx.r5.u64=target;ctx.r6.u64=0x83301930;ctx.r7.u64=1;
     sub_82377B18(ctx,base); acquired=ctx.r3.u32>0;
@@ -1164,6 +2004,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     const auto pointer=REX_LOAD_U32(table+4),extent=REX_LOAD_U32(table+8),stride=REX_LOAD_U32(table+12);
     require(pointer && stride==32 && extent==found->vertices*32 && REX_LOAD_U32(table+16)==0,
             "live stream violates source output contract");
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(pointer),extent);
     d2::WriteVertices({REX_RAW_ADDR(pointer),extent},stride,0,12,values);
     uint64_t calls;
     {
@@ -1279,6 +2120,7 @@ std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes&
   require(package.surface.objects.size()==count,"source/live object count differs");
   for(size_t i=0;i<count;++i) require(package.surface.objects[i].source_object==package.mapping[i].source &&
       package.surface.objects[i].rest.size()==package.mapping[i].vertices,"source/live mapping differs");
+  package.arms=doa2u_arms::DerivePivots(package.surface);
   if(files.arm_roll){
     const auto& rules=*(roles.arm_roll=read_role(*files.arm_roll,4095,"arm roll","oversized arm roll package"));
     package.arm_roll=d2::ReadArmRoll(rules,package.hash,package.surface);
@@ -1347,6 +2189,10 @@ std::string joined(const std::vector<std::string>& names) {
 }  // namespace
 
 namespace doa2u {
+void SetPropSidecars(std::vector<PropSidecar> sidecars) {
+  if(installed) return;
+  prop_sidecars=std::move(sidecars);
+}
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
 bool Active() { return active.load(std::memory_order_acquire); }
 
@@ -1390,7 +2236,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
         for(auto j:same) result.refused.emplace_back(read[j].files->name,"same model as "+joined(names)+" with different role files");
         continue;
       }
-      if(accepted.size()>=512) {
+      if(accepted.size()>=1024) {
         for(auto j:same) result.refused.emplace_back(read[j].files->name,"too many source packages");
         continue;
       }
@@ -1400,6 +2246,24 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     if(accepted.empty()) {
       REXLOG_INFO("[doa4][DOA2U] no packages, native rendering active");
       return result;
+    }
+    {
+      std::vector<doa2u_arms::PackagePivotEntry> pivot_entries;
+      pivot_entries.reserve(accepted.size());
+      for(const auto& package:accepted) {
+        uint8_t chr=0xFF;
+        if(package->neck && package->eyes) {
+          if(package->neck->character==package->eyes->character) chr=package->neck->character;
+        } else if(package->neck) {
+          chr=package->neck->character;
+        } else if(package->eyes) {
+          chr=package->eyes->character;
+        }
+        pivot_entries.push_back({doa2u_arms::PackPrefix(package->names),chr,&package->arms});
+      }
+      if(const size_t completed=doa2u_arms::CompletePackagePivots(pivot_entries); completed>0) {
+        REXLOG_INFO("DOA2U arms: completed missing pivots on {} package(s)",completed);
+      }
     }
     for(const auto& package:accepted) {
       REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
@@ -1423,6 +2287,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     packages.assign(accepted.begin(),accepted.end());
     // DOA2U fix 4 (P8, R7): DOA4_DOA2U_NECK_OFF=1 (exactly "1") leaves the neck window inert; the hooks are set either way.
     {const char* off=std::getenv("DOA4_DOA2U_NECK_OFF");neck_off=off && std::string_view(off)=="1";}
+    {const char* off=std::getenv("DOA4_DOA2U_ARMS_OFF");arms_off=off && std::string_view(off)=="1";}
 #ifdef DOA4_DOA2U_PORTRAIT_TEST
     // DOA2U fix 5 (test build only): the override, read once (InstallPackages runs once per process), before the hooks.
     try {
@@ -1445,9 +2310,14 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_material_hook=material;
     source_effect_hook=effect;
     source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
+    source_model_init_hook=model_init;  // DOA4 Online: DOA2U/DOA3 eye morph APA[1] sanitization, before `active`
+    source_prop_part_active_hook=prop_part_active;
+    source_prop_part_hide_hook=prop_part_hide;source_prop_part_restore_hook=prop_part_restore;
     source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     source_portrait_before_hook=portrait_before;source_portrait_after_hook=portrait_after;  // DOA2U fix 5 (P9)
     source_portrait_loop_end_hook=portrait_loop_end;  // DOA2U fix 5 (P15)
+    source_reflect_shader_hook=reflect_shader;
+    source_pass_stream_begin_hook=pass_stream_begin;source_pass_stream_end_hook=pass_stream_end;
     active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {
@@ -1472,6 +2342,77 @@ InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vec
   SetCaptureLogsFolder(logs);
   return doa4::doa2u::InstallPackages(packages);
 }
+void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint32_t>>& items) {
+  if(!base || items.size()<2u) return;
+  Pass8SortState snap;
+  {
+    std::lock_guard slock(pass8_sort_mutex);
+    if(pass8_sort_state.paired_hair_infos.empty() || pass8_sort_state.ranges.empty()) return;
+    snap=pass8_sort_state;
+  }
+  const auto load_be32=[base](uint32_t addr)->uint32_t {
+    const uint8_t* p=base+addr;
+    return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|uint32_t(p[3]);
+  };
+  const auto bswap32=[](uint32_t v)->uint32_t {
+    return ((v&0x000000FFu)<<24)|((v&0x0000FF00u)<<8)|((v&0x00FF0000u)>>8)|((v&0xFF000000u)>>24);
+  };
+  const auto in_doa2u=[&](uint32_t obj_info)->bool {
+    for(const auto& [lo,hi]:snap.ranges) if(obj_info>=lo && obj_info<hi) return true;
+    return false;
+  };
+  constexpr uint32_t kPass8ObjCallback=0x82783050u;
+  constexpr uint32_t kPass8NodeVtable=0x822BB100u;
+  constexpr uint32_t kFighterNodeVtable=0x821FF770u;
+  constexpr float kMaxTorsoHeadDepthGap=0.35f;
+
+  struct HairItem { size_t index; uint32_t fighter_key; float z; };
+  struct BodyItem { uint32_t fighter_key; float z; };
+  thread_local std::vector<HairItem> hairs;
+  thread_local std::vector<BodyItem> bodies;
+  hairs.clear();
+  bodies.clear();
+
+  for(size_t i=0;i<items.size();++i) {
+    const uint32_t ptr=bswap32(items[i].second);
+    if(!ptr) continue;
+    if(load_be32(ptr+4u)!=kPass8ObjCallback) continue;
+    const uint32_t node=load_be32(ptr+8u);
+    if(!node || load_be32(node)!=kPass8NodeVtable || load_be32(node+12u)!=8u) continue;
+    const uint32_t obj_info=load_be32(node+8u);
+    if(!in_doa2u(obj_info)) continue;
+    uint32_t fighter_key=0u;
+    uint32_t cur=load_be32(node+4u);
+    for(int hop=0;hop<4 && cur;++hop) {
+      if(load_be32(cur)==kFighterNodeVtable) {
+        fighter_key=load_be32(cur+16u);
+        break;
+      }
+      cur=load_be32(cur+4u);
+    }
+    if(!fighter_key) continue;
+    if(std::binary_search(snap.paired_hair_infos.begin(),snap.paired_hair_infos.end(),obj_info)) {
+      hairs.push_back({i,fighter_key,items[i].first});
+    } else {
+      bodies.push_back({fighter_key,items[i].first});
+    }
+  }
+  if(hairs.empty() || bodies.empty()) return;
+
+  for(const auto& h:hairs) {
+    bool found=false;
+    float z_min_body=0.0f;
+    for(const auto& b:bodies) {
+      if(b.fighter_key!=h.fighter_key) continue;
+      if(b.z<=h.z && (h.z-b.z)<=kMaxTorsoHeadDepthGap) {
+        if(!found || b.z<z_min_body) { z_min_body=b.z; found=true; }
+      }
+    }
+    if(found) {
+      items[h.index].first=std::nextafter(z_min_body,-std::numeric_limits<float>::infinity());
+    }
+  }
+}
 }  // namespace doa2u
 
 void ReportDoa2uSurface() {
@@ -1482,5 +2423,10 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U accessory summary: draws={} failures={}",accessory_draws,accessory_failures);
   REXLOG_INFO("DOA2U material summary: bindings={} failures={}",material_bindings,material_failures);
   REXLOG_INFO("DOA2U shadow declaration summary: bindings={}",shadow_declaration_bindings);
+  REXLOG_INFO("DOA2U reflection/pass summary: reflect_vs_bindings={} pass_stream_redirects={}",reflect_shader_bindings,pass_stream_redirects);
+  REXLOG_INFO("DOA2U eye morph summary: sanitized={}",eye_morph_sanitizations);
+  REXLOG_INFO("DOA2U eyelash blend summary: submeshes={}",eyelash_blend_fixes);
+  REXLOG_INFO("DOA2U Kasumi C14 dress material summary: submeshes={}",kasumi_c14_dress_material_fixes);
+  REXLOG_INFO("DOA2U paired hair ALPHAREF summary: submeshes={}",paired_hair_alpharef_fixes);
 }
 }  // namespace doa4

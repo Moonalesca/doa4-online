@@ -251,7 +251,7 @@ constexpr SuitRecipe kSuits[] = {
     {"vks_wi_b", 0, "vht", ArcId::kWertwo, 106, 0.583, 0.575, false, false, false, false, 0.0, 0.0, 0.0,
      8949760, "5bf3acff2682e82d9dce5731d27635e86530f64c", 910976, "01ab0faf557802e117d46fb59d54e9224a136c92"},
     {"vco_cs_i", 0, "vco", ArcId::kWerone, 104, 0.606, 0.408, false, false, false, false, 0.0, 0.0, 0.0,
-     7958528, "02d55b632b35e789ac6ef6397abbb653884adccf", 1081232, "9c022df867883a5f6f3262b62af622ec6bff4f0e"},
+     7958528, "96ab4431dd4f086c28553f935ee3a3a02b3463d4", 1081232, "9c022df867883a5f6f3262b62af622ec6bff4f0e"},
     {"vco_sk_c", 0, "vco", ArcId::kWerone, 148, 0.601, 0.403, true, false, true, false, 0.0, 0.0, 0.0,
      8368128, "ae63850fa4366b27b39769182f6bc2d846aee765", 1248720, "60d8b1a47a09a75728d0a839d64b087e5845fa59"},
     {"vhe_on_c", 0, "vco", ArcId::kWerone, 256, 0.525, 0.425, false, false, false, false, 0.0, 0.0, 0.0,
@@ -369,14 +369,16 @@ constexpr EntryRef kFixGameEntries[] = {
     {ArcId::kChrthree, 104, 4048896, "a500f93524659c552873126e17c4e7eee66070e4"},  // kasAA.tpr (neck cover, head fit)
     {ArcId::kChrthree, 138, 2394112, "e5159b5e1a12a2a8a7d961150006cb38b1719b99"},  // ayaAA.tpr (neck cover)
     {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"},  // criAA.tpr (head fit)
+    {ArcId::kChrthree, 164, 7317504, "4d36c87cf6a3d9d621bd87d377717d48b6aba997"},  // hakAA.tpr (head fit, vco_cs_i)
 };
-static_assert(std::size(kFixGameEntries) == 3);
+static_assert(std::size(kFixGameEntries) == 4);
 constexpr EntryRef kFixDiscEntries[] = {
     {ArcId::kChr, 22, 5457920, "05e9c201ea125a18f86b1f9df127c03b14466e39"},  // vksAA.tpr (head fit)
     {ArcId::kChr, 72, 3971072, "5bb8bdf0e6cad300c1ce7eb0621631fa46a14b09"},  // vcrAA.tpr (head fit)
     {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"},   // vleAA.cat (hair shapes)
+    {ArcId::kChr, 46, 7256064, "0ee76c6a414d6b944110cb08ebb319cf64e8a9db"},  // vcoAA.tpr (head fit, vco_cs_i)
 };
-static_assert(std::size(kFixDiscEntries) == 3);
+static_assert(std::size(kFixDiscEntries) == 4);
 
 template <size_t N, size_t M>
 constexpr std::array<EntryRef, N + M> Joined(const EntryRef (&a)[N], const EntryRef (&b)[M]) {
@@ -387,11 +389,11 @@ constexpr std::array<EntryRef, N + M> Joined(const EntryRef (&a)[N], const Entry
 }
 constexpr auto kCheckedDiscEntries = Joined(kDiscEntries, kFixDiscEntries);
 constexpr auto kCheckedGameEntries = Joined(kGameEntries, kFixGameEntries);
-static_assert(kCheckedDiscEntries.size() == 137 && kCheckedGameEntries.size() == 24);
+static_assert(kCheckedDiscEntries.size() == 138 && kCheckedGameEntries.size() == 25);
 
 constexpr T1Layout A = T1Layout::kA, B = T1Layout::kB;
 constexpr NeckHead nN = NeckHead::kNone, nK = NeckHead::kKasAA, nA = NeckHead::kAyaAA;
-constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
+constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr, hO = HeadFit::kVco;
 
 // The per-suit fixes in picks order, one row per (design, colour), from doax2_work/oracle_058/flags.tsv (the flags of the
 // Python builds that made the 0.4.0 oracle). t1: layout B on the 16 suits whose forearm is already drawn 0x9120/0x9121
@@ -410,7 +412,7 @@ constexpr SuitFix kSuitFixes[] = {
     {"vht_sp_h", 0, A, true, false, nN, nullptr, false, hN, false, false},
     {"vht_on_e", 0, A, true, false, nN, nullptr, false, hN, false, false},
     {"vks_wi_b", 0, A, true, false, nN, nullptr, false, hN, false, false},
-    {"vco_cs_i", 0, A, true, true, nN, "36", false, hN, true, false},
+    {"vco_cs_i", 0, A, true, true, nN, "36", false, hO, true, false},
     {"vco_sk_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
     {"vhe_on_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
     {"vco_ch_f", 0, A, true, true, nN, nullptr, false, hN, false, false},

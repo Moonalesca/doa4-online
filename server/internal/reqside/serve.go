@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,14 +39,21 @@ import (
 	"time"
 
 	"d4ro/internal/limits"
+	"d4ro/internal/matches"
+	"d4ro/internal/promos"
 	"d4ro/internal/rooms"
+	"d4ro/internal/stats"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
 	"d4ro/internal/wire"
 )
 
-// StatusRate is the ACK status of a request over the connection's rate (WIRE.md W1, W4).
-const StatusRate uint8 = 7
+// ACK status codes (WIRE.md W1, W4).
+const (
+	StatusOk      uint8 = rooms.StatusDone
+	StatusInvalid uint8 = rooms.StatusRefused
+	StatusRate    uint8 = 7
+)
 
 // Defaults: WIRE.md W4, and the rulings named.
 const (
@@ -56,7 +64,7 @@ const (
 	DefaultIdle         = 60 * time.Second
 	DefaultPingAfter    = 20 * time.Second
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
-	DefaultJoinerGrace  = 30 * time.Second // ledger R25
+	DefaultJoinerGrace  = 5 * time.Second  // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
 	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
 
 	// Handshakes in progress and the answer to a refused connection (design
@@ -89,7 +97,7 @@ type Logger interface {
 
 type nopLog struct{}
 
-func (nopLog) Count(string, int)    {}
+func (nopLog) Count(string, int)   {}
 func (nopLog) Error(string, error) {}
 
 // TcpLimits are the request side's limits; a zero field takes its default.
@@ -101,7 +109,7 @@ type TcpLimits struct {
 	Idle         time.Duration // no frame from the client this long: closed (60 s)
 	PingAfter    time.Duration // no frame from the client this long: the server sends PING (20 s)
 	WriteStall   time.Duration // one frame write longer than this: closed (10 s)
-	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (30 s)
+	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (5 s)
 	ExpireEvery  time.Duration // room expiry check interval (1 s)
 
 	// Design 5.2-5.3.
@@ -157,10 +165,13 @@ type ServeConfig struct {
 	// Handshake is the sign-in's config. Now and AfterFunc must both be set
 	// (production passes time.Now and a time.AfterFunc wrapper; ledger R16).
 	// A nil Sessions gets a new registry.
-	Handshake Config
-	Store     *store.Store
-	Rooms     rooms.Config // Notify must be nil: the server sets it
-	Tcp       TcpLimits
+	Handshake              Config
+	Store                  *store.Store
+	Rooms                  rooms.Config // Notify must be nil: the server sets it
+	Promos                 *promos.Engine
+	Matches                *matches.Table // nil = auto-created
+	MilestoneThresholdsSec []uint64
+	Tcp                    TcpLimits
 	// Signups is the new-player throttle; a zero field takes its default
 	// (5 per address, 6 an hour; 1000 server-wide, 1000 an hour).
 	Signups limits.SignupLimits
@@ -194,18 +205,28 @@ func CheckDebugDelay(delay time.Duration, dataDir string) error {
 		ErrConfig, delay.Milliseconds(), abs)
 }
 
+// PreProbeStore issues and consumes single-use pre-join UDP probe permits (udpside.Side).
+type PreProbeStore interface {
+	IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs uint16) ([16]byte, bool)
+	ConsumePreProbePermit(token [16]byte, sid [8]byte, joiner, host uint32) (relayRtts []uint32, ok bool)
+}
+
 // Server is the request side.
 type Server struct {
-	cfg     ServeConfig
-	lim     TcpLimits
-	now     func() time.Time
-	after   func(d time.Duration, f func()) (stop func() bool)
-	log     Logger
-	st      *store.Store
-	rooms   *rooms.Table
-	signups *limits.Signups     // the new-player throttle (in memory: a restart refills it)
-	sl      limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
-	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	cfg                 ServeConfig
+	lim                 TcpLimits
+	now                 func() time.Time
+	after               func(d time.Duration, f func()) (stop func() bool)
+	log                 Logger
+	st                  *store.Store
+	rooms               *rooms.Table
+	promos              *promos.Engine
+	matches             *matches.Table
+	milestoneThresholds []uint64
+	signups             *limits.Signups     // the new-player throttle (in memory: a restart refills it)
+	sl                  limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
+	ep                  atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	probes              atomic.Pointer[PreProbeStore]
 
 	tmu     sync.RWMutex
 	tickets map[uint32][16]byte // number -> the current session's udp_ticket
@@ -226,12 +247,13 @@ type Server struct {
 	writing    atomic.Int64 // frame writes in progress (tests settle on it before moving the clock)
 
 	// Test hooks (nil in production).
-	hookDispatch       func(typ uint8)      // called before each request is dispatched
-	hookEnded          func(number uint32)  // called when a signed-in session's end is handled
-	hookBeforeRegister func(number uint32)  // called before a new session's register
-	hookBeforeEnded    func(number uint32)  // called before a session's end is handled
-	hookTimer          func(where string)   // called at the start of each timer callback
-	hookRelease        func()               // called at the start of release (a connection's end)
+	hookDispatch       func(typ uint8)     // called before each request is dispatched
+	hookEnded          func(number uint32) // called when a signed-in session's end is handled
+	hookBeforeRegister func(number uint32) // called before a new session's register
+	hookBeforeEnded    func(number uint32) // called before a session's end is handled
+	hookTimer            func(where string)                // called at the start of each timer callback
+	hookRelease          func()                            // called at the start of release (a connection's end)
+	hookAfterProbeTarget func(sid [8]byte, joiner uint32)  // called in ROOM_JOIN_PING after ProbeTarget
 }
 
 // player is a number's current connection and cached opaque costume catalog;
@@ -281,20 +303,27 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	mt := cfg.Matches
+	if mt == nil {
+		mt = matches.New(cfg.Handshake.Now)
+	}
 	s := &Server{
-		cfg:     cfg,
-		lim:     lim,
-		now:     cfg.Handshake.Now,
-		after:   cfg.Handshake.AfterFunc,
-		log:     cfg.Log,
-		st:      cfg.Store,
-		sl:      sl,
-		tickets: map[uint32][16]byte{},
-		perAddr: map[string]int{},
-		conns:   map[*conn]struct{}{},
-		players: map[uint32]*player{},
-		rtt:     map[uint32]uint16{},
-		sent:    map[[8]byte]*sidState{},
+		cfg:                 cfg,
+		lim:                 lim,
+		now:                 cfg.Handshake.Now,
+		after:               cfg.Handshake.AfterFunc,
+		log:                 cfg.Log,
+		st:                  cfg.Store,
+		promos:              cfg.Promos,
+		matches:             mt,
+		milestoneThresholds: slices.Clone(cfg.MilestoneThresholdsSec),
+		sl:                  sl,
+		tickets:             map[uint32][16]byte{},
+		perAddr:             map[string]int{},
+		conns:               map[*conn]struct{}{},
+		players:             map[uint32]*player{},
+		rtt:                 map[uint32]uint16{},
+		sent:                map[[8]byte]*sidState{},
 	}
 	s.perAddrHs, s.refusing = map[string]int{}, map[net.Conn]struct{}{}
 	if s.log == nil {
@@ -344,7 +373,22 @@ func (s *Server) rearmExpire() {
 // test can pin that it happens once per ended session.
 func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
-	s.rooms.DropPlayer(n)
+	sid, _, prevMembers, inRoom := s.rooms.MemberRoom(n)
+	if inRoom {
+		s.matches.OnMemberLeft(sid, store.XuidBase+uint64(n))
+	}
+	droppedSid, removed := s.rooms.DropPlayer(n)
+	if removed != 0 {
+		s.matches.OnRoomRemoved(droppedSid, []uint64{store.XuidBase + uint64(n)})
+		s.onRemoved(droppedSid, removed)
+	}
+	if droppedSid != ([8]byte{}) && droppedSid == sid {
+		for _, m := range prevMembers {
+			if m != n {
+				s.pushPresenceIfVisible(m)
+			}
+		}
+	}
 	s.pruneCatalogIfDisconnected(n)
 }
 
@@ -410,6 +454,31 @@ func (s *Server) Signups() limits.SignupLimits { return s.sl }
 // Rooms returns the room table (the UDP side's SameRoom).
 func (s *Server) Rooms() *rooms.Table { return s.rooms }
 
+// Promos returns the promo engine in use, or nil if none was configured.
+func (s *Server) Promos() *promos.Engine { return s.promos }
+
+// Matches returns the match settlement table in use.
+func (s *Server) Matches() *matches.Table { return s.matches }
+
+// MilestoneThresholds returns a copy of the configured playtime milestone thresholds.
+func (s *Server) MilestoneThresholds() []uint64 { return slices.Clone(s.milestoneThresholds) }
+
+// KickPlayer closes the active TCP session for player number, if connected.
+func (s *Server) KickPlayer(number uint32) bool {
+	s.mu.Lock()
+	p := s.players[number]
+	var cur *conn
+	if p != nil {
+		cur = p.cur
+	}
+	s.mu.Unlock()
+	if cur == nil {
+		return false
+	}
+	cur.kill()
+	return true
+}
+
 // Limits returns the TCP limits in use, defaults applied.
 func (s *Server) Limits() TcpLimits { return s.lim }
 
@@ -419,6 +488,23 @@ func (s *Server) SignInConfig() Config { return s.cfg.Handshake }
 // SetEndpoint sets the lookup MEMBERS takes endpoints from (udpside's
 // Side.Endpoint). Until it is set, every member is sent with ip 0.0.0.0 port 0.
 func (s *Server) SetEndpoint(f func(number uint32) (netip.AddrPort, bool)) { s.ep.Store(&f) }
+
+// SetPreProbeStore wires the single-use pre-join UDP probe permit store
+// (udpside.Side).
+func (s *Server) SetPreProbeStore(p PreProbeStore) {
+	if p == nil {
+		s.probes.Store(nil)
+		return
+	}
+	s.probes.Store(&p)
+}
+
+func (s *Server) preProbeStore() PreProbeStore {
+	if p := s.probes.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
 
 // Ticket is udpside's Deps.Ticket: the current signed-in session's udp_ticket.
 // It takes only s.tmu (read), so it is cheap and never waits on request work.
@@ -505,6 +591,10 @@ func joinRefusal(st uint8) string {
 		return "full"
 	case rooms.StatusInRoom:
 		return "in_room"
+	case rooms.StatusPingTooHigh:
+		return "ping_too_high"
+	case rooms.StatusProbeRequired:
+		return "probe_required"
 	}
 	return "status_" + strconv.Itoa(int(st))
 }
@@ -721,11 +811,17 @@ func (s *Server) readLoop(c *conn) {
 // leaves its room now (ledger R25), before this session's first request.
 func (s *Server) register(c *conn) bool {
 	n := c.sess.Player.Number
+	priv, _ := s.st.Privacy(n)
+	c.playtimeMu.Lock()
+	c.lastPlaytimeFlush = s.now()
+	c.playtimeMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return false
 	}
+	c.appearOffline = priv.AppearOffline
+	c.roomJoinPolicy = priv.RoomJoinPolicy
 	p := s.players[n]
 	if p == nil {
 		p = &player{}
@@ -740,6 +836,9 @@ func (s *Server) register(c *conn) bool {
 	s.tmu.Unlock()
 	if replaced {
 		s.dropPlayer(n)
+	}
+	if !priv.AppearOffline || c.sess.Renamed {
+		s.pushPresenceToFriends(n)
 	}
 	return true
 }
@@ -756,6 +855,9 @@ func (s *Server) ended(c *conn) {
 	if s.hookBeforeEnded != nil {
 		s.hookBeforeEnded(n)
 	}
+	if err := s.flushPlaytime(c); err != nil && !errors.Is(err, store.ErrClosed) {
+		s.log.Error("playtime flush", err)
+	}
 	reg := s.cfg.Handshake.Sessions.Get(c.sess.Pubkey)
 	replaced := reg != nil && reg != c.sess
 	s.cfg.Handshake.Sessions.Drop(c.sess)
@@ -767,6 +869,7 @@ func (s *Server) ended(c *conn) {
 	s.mu.Lock()
 	p := s.players[n]
 	cur := p != nil && p.cur == c
+	wasAppearOffline := c.appearOffline
 	var gen uint64
 	if cur {
 		p.cur = nil
@@ -775,6 +878,14 @@ func (s *Server) ended(c *conn) {
 	}
 	closed := s.closed
 	s.mu.Unlock()
+	if cur {
+		if sid, ok := s.rooms.RoomOf(n); ok {
+			s.matches.OnMemberLeft(sid, c.sess.Player.Xuid)
+		}
+		if !closed && !wasAppearOffline {
+			s.pushPresenceToFriends(n)
+		}
+	}
 	if cur && replaced {
 		s.dropPlayer(n)
 	} else if cur && !closed {
@@ -809,21 +920,29 @@ type sentCatalogKey struct {
 }
 
 type conn struct {
-	srv          *Server
-	nc           net.Conn // the guarded connection
-	addr         string   // source address key (connection and room limits; never logged)
-	hsOpen       bool     // counted in the handshakes in progress (under srv.mu)
-	sess         *Session // set by the reader before the writer starts
-	bucket       *limits.Bucket
-	out          chan outItem
-	dead         chan struct{}
-	once         sync.Once
-	lastRecv     atomic.Int64              // UnixNano on the server's clock of the last client frame
-	pingFor      atomic.Int64              // the lastRecv the server's PING was sent for
-	sentCatalogs map[sentCatalogKey]uint64 // guarded by srv.mu
+	srv            *Server
+	nc             net.Conn // the guarded connection
+	addr           string   // source address key (connection and room limits; never logged)
+	hsOpen         bool     // counted in the handshakes in progress (under srv.mu)
+	sess           *Session // set by the reader before the writer starts
+	bucket         *limits.Bucket
+	out            chan outItem
+	dead           chan struct{}
+	once           sync.Once
+	lastRecv       atomic.Int64              // UnixNano on the server's clock of the last client frame
+	pingFor        atomic.Int64              // the lastRecv the server's PING was sent for
+	sentCatalogs   map[sentCatalogKey]uint64 // guarded by srv.mu
+	friendsSynced  bool                      // guarded by srv.mu; true after FRIENDS_SYNC (80)
+	activity       uint8                     // guarded by srv.mu
+	appearOffline  bool                      // guarded by srv.mu; initialized from store.Privacy on register
+	roomJoinPolicy uint8                     // guarded by srv.mu; 0=Open, 1=InviteOnly
+	connType       uint8                     // guarded by srv.mu; 0=unknown, 1=wired, 2=wifi
 
 	idleMu   sync.Mutex
 	idleStop func() bool
+
+	playtimeMu        sync.Mutex
+	lastPlaytimeFlush time.Time
 }
 
 // kill closes the connection once; the reader and writer end on it.
@@ -875,8 +994,11 @@ func (c *conn) enqueue(it outItem) bool {
 }
 
 func (c *conn) member() rooms.Member {
+	c.srv.mu.Lock()
+	ct := c.connType
+	c.srv.mu.Unlock()
 	return rooms.Member{Number: c.sess.Player.Number, Xuid: c.sess.Player.Xuid, Name: c.sess.Player.Name,
-		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp}
+		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct}
 }
 
 // guardConn closes the connection when one Write takes longer than limit on
@@ -1010,6 +1132,8 @@ func parseRequest(f wire.Frame) error {
 		// Decoded in dispatch so malformed/oversize bodies answer ACK status 2
 		// instead of closing the connection (WIRE.md W1, design 5.1).
 		return nil
+	case wire.TypeRoomClaim:
+		_, err = wire.UnmarshalRoomClaim(f.Body)
 	case wire.TypeStatsWrite:
 		_, err = wire.UnmarshalStatsWrite(f.Body)
 	case wire.TypeStatsRead:
@@ -1022,6 +1146,46 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalPing(f.Body)
 	case wire.TypePong:
 		_, err = wire.UnmarshalPong(f.Body)
+	case wire.TypePromoList:
+		_, err = wire.UnmarshalPromoList(f.Body)
+	case wire.TypePromoClaim:
+		_, err = wire.UnmarshalPromoClaim(f.Body)
+	case wire.TypeMatchStart:
+		_, err = wire.UnmarshalMatchStart(f.Body)
+	case wire.TypeMatchResult:
+		_, err = wire.UnmarshalMatchResult(f.Body)
+	case wire.TypeRoomBonusClaim:
+		_, err = wire.UnmarshalRoomBonusClaim(f.Body)
+	case wire.TypeEconomyGet:
+		_, err = wire.UnmarshalEconomyGet(f.Body)
+	case wire.TypeEconomyMigrate:
+		_, err = wire.UnmarshalEconomyMigrate(f.Body)
+	case wire.TypeEconomyBuy:
+		_, err = wire.UnmarshalEconomyBuy(f.Body)
+	case wire.TypeEconomyMilestone:
+		_, err = wire.UnmarshalEconomyMilestone(f.Body)
+	case wire.TypeEconomyEquip:
+		_, err = wire.UnmarshalEconomyEquip(f.Body)
+	case wire.TypeFriendsSync:
+		_, err = wire.UnmarshalFriendsSync(f.Body)
+	case wire.TypeFriendSearch:
+		_, err = wire.UnmarshalFriendSearch(f.Body)
+	case wire.TypeFriendAction:
+		_, err = wire.UnmarshalFriendAction(f.Body)
+	case wire.TypePresenceSet:
+		_, err = wire.UnmarshalPresenceSet(f.Body)
+	case wire.TypeFriendInvite:
+		_, err = wire.UnmarshalFriendInvite(f.Body)
+	case wire.TypeRoomLookup:
+		_, err = wire.UnmarshalRoomLookup(f.Body)
+	case wire.TypeConnTypeSet:
+		_, err = wire.UnmarshalConnTypeSet(f.Body)
+	case wire.TypeRoomProbeReq:
+		_, err = wire.UnmarshalRoomProbeReq(f.Body)
+	case wire.TypeRoomJoinPing:
+		_, err = wire.UnmarshalRoomJoinPing(f.Body)
+	case wire.TypeRoomRejoin:
+		_, err = wire.UnmarshalRoomRejoin(f.Body)
 	default:
 		err = errNotRequest
 	}
@@ -1065,6 +1229,8 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
 			s.log.Count("room_create_refused_"+why, 1) // R205 (2), review S4: a count, no address
+		} else {
+			s.pushPresenceIfVisible(n)
 		}
 		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
 
@@ -1083,59 +1249,232 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		// Join's Notify has queued MEMBERS for every member and waited for
 		// their writes before Join returns (onSnapshot), so ROOM_JOINED,
 		// queued after it, follows them (WIRE.md W1).
-		tok, st, v := s.rooms.Join(c.member(), m.Sid)
-		if st == rooms.StatusDone {
-			s.mu.Lock()
-			if ss := s.sent[m.Sid]; ss != nil && ss.removed && ss.ver > v { // ledger R26
-				st, tok = rooms.StatusNoRoom, [16]byte{}
-			}
-			s.mu.Unlock()
+		tok, st, v := s.rooms.JoinBypass(c.member(), m.Sid)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, st, v)
+
+	case wire.TypeConnTypeSet:
+		m, err := wire.UnmarshalConnTypeSet(f.Body)
+		if !s.okBody(err) {
+			return false
 		}
+		s.mu.Lock()
+		p := s.players[n]
+		cur := p != nil && p.cur == c
+		if cur {
+			c.connType = m.ConnType
+		}
+		s.mu.Unlock()
+		if !cur {
+			return false
+		}
+		s.rooms.SetConnType(n, m.ConnType)
+		return s.ack(c, f.Seq, StatusOk)
+
+	case wire.TypeRoomProbeReq:
+		m, err := wire.UnmarshalRoomProbeReq(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if s.rooms.InAnyRoom(n) {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusInRoom})
+		}
+		lr := s.rooms.Lookup(n, c.sess.BuildId, m.Sid, false)
+		if lr.Status != rooms.StatusDone {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: lr.Status})
+		}
+		maxPingMs, hostNum, bypass, st := s.rooms.ProbeTarget(m.Sid, n)
 		if st != rooms.StatusDone {
-			tok = [16]byte{}
-			s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: st})
 		}
-		return s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok})
+		var hostIp [4]byte
+		var hostPort uint16
+		if hostNum != 0 {
+			if p := s.ep.Load(); p != nil {
+				if ap, ok := (*p)(hostNum); ok && ap.Addr().Unmap().Is4() {
+					hostIp, hostPort = ap.Addr().Unmap().As4(), ap.Port()
+				}
+			}
+		}
+		if bypass {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{
+				Req:        f.Seq,
+				Status:     rooms.StatusDone,
+				MaxPingMs:  0,
+				HostNumber: hostNum,
+				HostIp:     hostIp,
+				HostPort:   hostPort,
+			})
+		}
+		ps := s.preProbeStore()
+		if ps == nil {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusRefused})
+		}
+		tok, ok := ps.IssuePreProbePermit(m.Sid, n, hostNum, maxPingMs)
+		if !ok {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusRefused})
+		}
+		return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{
+			Req:        f.Seq,
+			Status:     rooms.StatusDone,
+			MaxPingMs:  maxPingMs,
+			HostNumber: hostNum,
+			HostIp:     hostIp,
+			HostPort:   hostPort,
+			ProbeToken: tok,
+		})
+
+	case wire.TypeRoomJoinPing:
+		m, err := wire.UnmarshalRoomJoinPing(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		maxPingMs, hostNum, bypass, st := s.rooms.ProbeTarget(m.Sid, n)
+		if st != rooms.StatusDone {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, st, 0)
+		}
+		if s.hookAfterProbeTarget != nil {
+			s.hookAfterProbeTarget(m.Sid, n)
+		}
+		if bypass {
+			tok, jst, v := s.rooms.JoinBypass(c.member(), m.Sid)
+			return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
+		}
+		ps := s.preProbeStore()
+		if ps == nil {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusProbeRequired, 0)
+		}
+		relayRtts, ok := ps.ConsumePreProbePermit(m.ProbeToken, m.Sid, n, hostNum)
+		if !ok {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusProbeRequired, 0)
+		}
+		admitted := false
+		switch m.Path {
+		case 1: // relay: enforce max(client end-to-end RTT, server-observed server<->host median)
+			effective := uint32(m.MeasuredRttMs)
+			if len(relayRtts) >= 2 {
+				if med := lowerMiddleMedian(relayRtts); med > effective {
+					effective = med
+				}
+			}
+			if m.MeasuredRttMs != 0xFFFF && effective != 0xFFFF && effective <= uint32(maxPingMs) {
+				admitted = true
+			}
+		case 2: // direct: accept 0 ms loopback/LAN RTT; 0xFFFF is the explicit failure sentinel
+			if m.MeasuredRttMs != 0xFFFF && m.MeasuredRttMs <= maxPingMs {
+				admitted = true
+			}
+		}
+		if !admitted {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusPingTooHigh, 0)
+		}
+		tok, jst, v := s.rooms.Join(c.member(), m.Sid)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
+
+	case wire.TypeRoomRejoin:
+		m, err := wire.UnmarshalRoomRejoin(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		tok, st, v := s.rooms.JoinWithToken(c.member(), m.Sid, m.Token)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, st, v)
 
 	case wire.TypeRoomLeave:
 		m, err := wire.UnmarshalRoomLeave(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
-		st := s.rooms.Leave(n, m.Sid)
+		_, _, prevMembers, _ := s.rooms.MemberRoom(n)
+		st, left, removed := s.rooms.LeaveMember(n, m.Sid)
+		if left {
+			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
+		}
+		if removed != 0 {
+			s.matches.OnRoomRemoved(m.Sid, []uint64{c.sess.Player.Xuid})
+			s.onRemoved(m.Sid, removed)
+		}
 		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
 			s.clearSentCatalogs(c)
 		}
-		return s.ack(c, f.Seq, st)
+		if left {
+			s.pushPresenceForRoomMembersExcept(prevMembers, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if left {
+			s.pushRoomMembersPresenceToViewer(prevMembers, n)
+		}
+		return true
 
 	case wire.TypeRoomDelete:
 		m, err := wire.UnmarshalRoomDelete(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
+		_, _, prevMembers, _ := s.rooms.MemberRoom(n)
 		st, gone, removed := s.rooms.Delete(n, m.Sid)
 		if st == rooms.StatusDone {
+			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
 			s.clearSentCatalogs(c)
 		}
 		if removed != 0 { // recorded even when nobody else is told (a solo room; R55)
+			memberXuids := make([]uint64, 0, 1+len(gone))
+			memberXuids = append(memberXuids, c.sess.Player.Xuid)
+			for _, g := range gone {
+				memberXuids = append(memberXuids, store.XuidBase+uint64(g.Number))
+			}
+			s.matches.OnRoomRemoved(m.Sid, memberXuids)
 			s.onRemoved(m.Sid, removed)
 		}
-		s.onGone(gone)
-		return s.ack(c, f.Seq, st)
+		s.onGone(gone, false)
+		if st == rooms.StatusDone {
+			s.pushPresenceForRoomMembersExcept(prevMembers, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if st == rooms.StatusDone {
+			s.pushRoomMembersPresenceToViewer(prevMembers, n)
+		}
+		return true
 
 	case wire.TypeRoomStart:
 		m, err := wire.UnmarshalRoomStart(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
-		return s.ack(c, f.Seq, s.rooms.Start(n, m.Sid))
+		st := s.rooms.Start(n, m.Sid)
+		var members []uint32
+		if st == rooms.StatusDone {
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeRoomEnd:
 		m, err := wire.UnmarshalRoomEnd(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
-		return s.ack(c, f.Seq, s.rooms.End(n, m.Sid))
+		st := s.rooms.End(n, m.Sid)
+		var members []uint32
+		if st == rooms.StatusDone {
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeRoomHeartbeat:
 		m, err := wire.UnmarshalRoomHeartbeat(f.Body)
@@ -1168,6 +1507,29 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.pushLiveCatalog(n, cat, rev)
 		}
 		return s.ack(c, f.Seq, rooms.StatusDone)
+
+	case wire.TypeRoomClaim:
+		m, err := wire.UnmarshalRoomClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		tok, st, why := s.rooms.ClaimWhy(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, m.Record, m.Qos)
+		var members []uint32
+		if st != rooms.StatusDone {
+			tok = [16]byte{}
+			s.log.Count("room_claim_refused_"+why, 1)
+		} else {
+			s.log.Count("room_claims", 1)
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
+		}
+		if !s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok}) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeStatsWrite:
 		m, err := wire.UnmarshalStatsWrite(f.Body)
@@ -1222,9 +1584,260 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		return s.reply(c, wire.TypePong, wire.Pong{Req: f.Seq})
+
+	case wire.TypePromoList:
+		if s.promos == nil {
+			return s.reply(c, wire.TypePromos, wire.Promos{ZackCashPct: wire.MinZackCashPct})
+		}
+		claimed, err := s.st.ClaimedPromos(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo list", err)
+			return false
+		}
+		resp := s.promos.ActiveForPlayer(s.now(), claimed)
+		if s.st.CashBonusExcluded(n) {
+			resp.ZackCashPct = wire.MinZackCashPct
+		}
+		return s.reply(c, wire.TypePromos, resp)
+
+	case wire.TypePromoClaim:
+		m, err := wire.UnmarshalPromoClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if s.promos == nil {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		claimed, err := s.st.ClaimedPromos(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo claim read", err)
+			return false
+		}
+		ownedMask, err := s.st.OwnedLobbiesMask(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo claim owned mask", err)
+			return false
+		}
+		key, grantCash, grantLobby, ok := s.promos.ResolveClaimGrant(s.now(), m.Id, m.Stage, m.LobbyId, claimed, ownedMask)
+		if !ok {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("promo_write_errors", 1)
+			s.log.Error("promo claim playtime", err)
+			return false
+		}
+		econState, _, err := s.st.ClaimPromoWithEconomy(n, key, grantCash, grantLobby)
+		if errors.Is(err, store.ErrEconomyNotReady) {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if err != nil {
+			s.log.Count("promo_write_errors", 1)
+			s.log.Error("promo claim write", err)
+			return false
+		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		econState.Req = 0
+		return s.reply(c, wire.TypeEconomyState, econState)
+
+	case wire.TypeMatchStart:
+		m, err := wire.UnmarshalMatchStart(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		xuids, _ := s.rooms.MemberXuids(m.Sid)
+		roomMembers := make(map[uint64]bool, len(xuids))
+		for _, x := range xuids {
+			roomMembers[x] = true
+		}
+		if _, err := s.matches.Start(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, roomMembers, s.st.MatchSnapshot); err != nil {
+			s.log.Count("match_start_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		return s.ack(c, f.Seq, StatusOk)
+
+	case wire.TypeMatchResult:
+		m, err := wire.UnmarshalMatchResult(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		set, _, err := s.matches.Report(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Outcome)
+		if err != nil {
+			s.log.Count("match_result_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		if set != nil {
+			s.applyAndPushSettlement(*set)
+		}
+		return true
+
+	case wire.TypeRoomBonusClaim:
+		m, err := wire.UnmarshalRoomBonusClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		set, err := s.matches.ClaimRoomBonus(m.Sid, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, s.st.MatchSnapshot)
+		if err != nil {
+			s.log.Count("room_bonus_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		s.applyAndPushSettlement(*set)
+		return true
+
+	case wire.TypeEconomyGet:
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy get playtime", err)
+			return false
+		}
+		st, err := s.st.GetEconomy(n)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy get", err)
+			return false
+		}
+		st.Req = f.Seq
+		return s.reply(c, wire.TypeEconomyState, st)
+
+	case wire.TypeEconomyMigrate:
+		m, err := wire.UnmarshalEconomyMigrate(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		st, status, err := s.st.MigrateEconomy(n, m)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy migrate", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyBuy:
+		m, err := wire.UnmarshalEconomyBuy(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy buy playtime", err)
+			return false
+		}
+		st, status, err := s.st.ApplyBuy(n, m)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy buy", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		s.log.Count("economy_buy_refused", 1)
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyMilestone:
+		m, err := wire.UnmarshalEconomyMilestone(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy milestone playtime", err)
+			return false
+		}
+		st, status, err := s.st.ApplyMilestone(n, m, s.milestoneThresholds)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy milestone", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		s.log.Count("economy_milestone_refused", 1)
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyEquip:
+		m, err := wire.UnmarshalEconomyEquip(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		status, err := s.st.UpdateEquip(n, m.EquipZ)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy equip", err)
+			return false
+		}
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeFriendsSync:
+		return s.handleFriendsSync(c, f)
+
+	case wire.TypeFriendSearch:
+		return s.handleFriendSearch(c, f)
+
+	case wire.TypeFriendAction:
+		return s.handleFriendAction(c, f)
+
+	case wire.TypePresenceSet:
+		return s.handlePresenceSet(c, f)
+
+	case wire.TypeFriendInvite:
+		return s.handleFriendInvite(c, f)
+
+	case wire.TypeRoomLookup:
+		return s.handleRoomLookup(c, f)
 	}
 	s.log.Count("tcp_bad_frames", 1) // a type a client never sends
 	return false
+}
+
+func (s *Server) finishJoin(c *conn, req uint32, sid [8]byte, tok [16]byte, st uint8, v uint64) bool {
+	n := c.sess.Player.Number
+	if st == rooms.StatusDone {
+		s.mu.Lock()
+		if ss := s.sent[sid]; ss != nil && ss.removed && ss.ver > v { // ledger R26
+			st, tok = rooms.StatusNoRoom, [16]byte{}
+		}
+		s.mu.Unlock()
+	}
+	var members []uint32
+	if st != rooms.StatusDone {
+		tok = [16]byte{}
+		s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
+	} else {
+		_, _, members, _ = s.rooms.MemberRoom(n)
+		s.pushPresenceForRoomMembersExcept(members, n)
+	}
+	if !s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: req, Status: st, Token: tok}) {
+		return false
+	}
+	if len(members) > 0 {
+		s.pushRoomMembersPresenceToViewer(members, n)
+	}
+	return true
+}
+
+func lowerMiddleMedian(samples []uint32) uint32 {
+	cp := slices.Clone(samples)
+	slices.Sort(cp)
+	return cp[(len(cp)-1)/2]
 }
 
 func (s *Server) okBody(err error) bool {
@@ -1236,7 +1849,9 @@ func (s *Server) okBody(err error) bool {
 }
 
 // roomEntrySize is a ROOM_LIST entry's size on the wire.
-func roomEntrySize(l rooms.Listing) int { return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos) }
+func roomEntrySize(l rooms.Listing) int {
+	return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos)
+}
 
 // roomList builds ROOM_LIST: host_rtt_ms is the host's latest RTT_REPORT (0
 // when none; ledger R21), and the list is cut at the last room that fits one
@@ -1288,6 +1903,7 @@ func (s *Server) acceptSnapshot(snap rooms.Snapshot) []waiter {
 		s.sent[snap.Sid] = ss
 	}
 	ss.ver, ss.removed, ss.snap = snap.Version, false, &snap
+	s.matches.RecordRoomPeak(snap.Sid, len(snap.Members))
 	return s.queueMembersLocked(&snap)
 }
 
@@ -1391,8 +2007,9 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 		present[rm.Number] = struct{}{}
 		var flags uint8
 		if rm.Host {
-			flags = 1
+			flags |= wire.MemberFlagHost
 		}
+		flags |= (rm.ConnType << wire.MemberFlagConnShift) & wire.MemberFlagConnMask
 		e := wire.Member{Number: rm.Number, Xuid: rm.Xuid, Name: rm.Name, Flags: flags}
 		if ep != nil {
 			if ap, ok := ep(rm.Number); ok && ap.Addr().Unmap().Is4() {
@@ -1492,15 +2109,60 @@ func (s *Server) onRemoved(sid [8]byte, v uint64) {
 	s.removedLocked(sid, v, s.now())
 }
 
+// onEvictedHosts handles silent hosts evicted from multi-player rooms that
+// transitioned to hostAbsent on Expire(). It marks the host departed in
+// matches, clears only the old token's sentCatalogs and sends ROOM_GONE
+// (ReasonExpired) to that evicted host ONLY (without marking s.sent[sid]
+// removed, because the room is still live for remaining members), skipping the
+// push/clear if the player has already rejoined sid at a newer snapshot Version.
+func (s *Server) onEvictedHosts(evicted []rooms.EvictedHost) {
+	if len(evicted) == 0 {
+		return
+	}
+	for _, eh := range evicted {
+		s.matches.OnMemberLeft(eh.Sid, eh.Xuid)
+		func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if ss := s.sent[eh.Sid]; ss != nil && !ss.removed && ss.ver > eh.Version && ss.snap != nil {
+				for _, rm := range ss.snap.Members {
+					if rm.Number == eh.Number {
+						return
+					}
+				}
+			}
+			p := s.players[eh.Number]
+			if p == nil || p.cur == nil {
+				return
+			}
+			for k := range p.cur.sentCatalogs {
+				if k.token == eh.Token {
+					delete(p.cur.sentCatalogs, k)
+				}
+			}
+			b, err := marshal(wire.RoomGone{Sid: eh.Sid, Reason: rooms.ReasonExpired})
+			if err != nil {
+				s.log.Error("room gone", err)
+				return
+			}
+			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
+		}()
+		s.pruneCatalogIfDisconnected(eh.Number)
+	}
+}
+
 // onGone sends ROOM_GONE for each removal not older than the last thing sent
-// for its sid; the removal's Version becomes the sid's last (R26). For any
-// affected player who is disconnected and no longer in a room, their cached
-// catalog is pruned after releasing s.mu.
-func (s *Server) onGone(gs []rooms.Gone) {
+// for its sid; the removal's Version becomes the sid's last (R26). When
+// notifyMatches is true, s.matches.OnRoomRemoved is called for every sid whose
+// removedLocked returned true. For any affected player who is disconnected and
+// no longer in a room, their cached catalog is pruned after releasing s.mu.
+func (s *Server) onGone(gs []rooms.Gone, notifyMatches bool) {
 	if len(gs) == 0 {
 		return
 	}
 	var maybePrune []uint32
+	removedBySid := make(map[[8]byte][]uint64)
+	var removedSids [][8]byte
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1514,6 +2176,12 @@ func (s *Server) onGone(gs []rooms.Gone) {
 				s.log.Count("gone_stale_dropped", 1)
 				continue
 			}
+			if notifyMatches {
+				if _, seen := removedBySid[g.Sid]; !seen {
+					removedSids = append(removedSids, g.Sid)
+				}
+				removedBySid[g.Sid] = append(removedBySid[g.Sid], store.XuidBase+uint64(g.Number))
+			}
 			if p == nil || p.cur == nil {
 				continue
 			}
@@ -1526,17 +2194,114 @@ func (s *Server) onGone(gs []rooms.Gone) {
 			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
 		}
 	}()
+	for _, sid := range removedSids {
+		s.matches.OnRoomRemoved(sid, removedBySid[sid])
+	}
 	for _, num := range maybePrune {
 		s.pruneCatalogIfDisconnected(num)
 	}
 }
 
-// expireTick removes rooms without a heartbeat, sends their ROOM_GONE, forgets
-// removals older than gonePrune, and re-arms.
+func (s *Server) flushPlaytime(c *conn) error {
+	if c == nil || c.sess == nil {
+		return nil
+	}
+	now := s.now()
+	c.playtimeMu.Lock()
+	if c.lastPlaytimeFlush.IsZero() {
+		c.lastPlaytimeFlush = now
+		c.playtimeMu.Unlock()
+		return nil
+	}
+	delta := int64(now.Sub(c.lastPlaytimeFlush) / time.Second)
+	if delta <= 0 {
+		c.playtimeMu.Unlock()
+		return nil
+	}
+	c.lastPlaytimeFlush = c.lastPlaytimeFlush.Add(time.Duration(delta) * time.Second)
+	c.playtimeMu.Unlock()
+	return s.st.AddPlaytime(c.sess.Player.Number, uint64(delta))
+}
+
+func (s *Server) applyAndPushSettlement(set matches.Settlement) {
+	switch set.Status {
+	case wire.MatchStatusSettled:
+		s.log.Count("matches_settled", 1)
+	case wire.MatchStatusConflict:
+		s.log.Count("match_disagreements", 1)
+	case wire.MatchStatusTimeout:
+		s.log.Count("match_timeouts", 1)
+	case wire.MatchStatusForfeit:
+		s.log.Count("match_forfeits", 1)
+	}
+	pct := wire.MinZackCashPct
+	if s.promos != nil {
+		pct = s.promos.EffectiveCashPct(s.now())
+	}
+	pushes, err := s.st.ApplyMatchSettlement(set, pct)
+	if err != nil {
+		s.log.Count("match_settle_errors", 1)
+		s.log.Error("match settle", err)
+		return
+	}
+	type queuedPush struct {
+		c    *conn
+		body []byte
+	}
+	var toSend []queuedPush
+	s.mu.Lock()
+	for _, push := range pushes {
+		p := s.players[push.Number]
+		if p == nil || p.cur == nil {
+			continue
+		}
+		b, err := marshal(push.Msg)
+		if err != nil {
+			s.log.Error("match settled", err)
+			continue
+		}
+		toSend = append(toSend, queuedPush{c: p.cur, body: b})
+	}
+	for _, item := range toSend {
+		item.c.enqueue(outItem{typ: wire.TypeMatchSettled, body: item.body})
+	}
+	s.mu.Unlock()
+}
+
+// expireTick removes rooms without a heartbeat, sends their ROOM_GONE, settles
+// elapsed match timers, forgets removals older than gonePrune, and re-arms.
 // A solo room's expiry returns its host as a Gone, so it is recorded too. A
 // panic in a tick is the guard's: its cleanup arms the next tick instead.
 func (s *Server) expireTick() {
-	s.onGone(s.rooms.Expire())
+	res := s.rooms.Expire()
+	s.onEvictedHosts(res.EvictedHosts)
+	s.onGone(res.Gone, true)
+	if len(res.EvictedHosts) > 0 || len(res.Gone) > 0 {
+		seen := make(map[uint32]struct{}, len(res.EvictedHosts)+len(res.Gone))
+		pushOnce := func(num uint32) {
+			if _, ok := seen[num]; ok {
+				return
+			}
+			seen[num] = struct{}{}
+			s.pushPresenceIfVisible(num)
+		}
+		for _, eh := range res.EvictedHosts {
+			pushOnce(eh.Number)
+			if xuids, ok := s.rooms.MemberXuids(eh.Sid); ok {
+				for _, x := range xuids {
+					if x > store.XuidBase {
+						pushOnce(uint32(x - store.XuidBase))
+					}
+				}
+			}
+		}
+		for _, g := range res.Gone {
+			pushOnce(g.Number)
+		}
+	}
+	for _, set := range s.matches.Tick(s.now()) {
+		s.applyAndPushSettlement(set)
+	}
 	s.prune()
 	s.rearmExpire()
 }

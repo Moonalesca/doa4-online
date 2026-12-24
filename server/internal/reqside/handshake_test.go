@@ -465,7 +465,7 @@ func TestRefuseBuild(t *testing.T) {
 }
 
 func TestRefuseProto(t *testing.T) {
-	for _, proto := range []uint16{0, 1, 3} { // old proto 1 and both sides of the one served value (2)
+	for _, proto := range []uint16{0, 1, 2, 4} { // old protos (1, 2) and both sides of the one served value (3)
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
@@ -476,6 +476,31 @@ func TestRefuseProto(t *testing.T) {
 		}
 		wantFailed(t, res)
 	}
+}
+
+func TestRetiredBuildGetsRefuseTextEvenOnOldProto(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Builds = append(e.cfg.Builds, Build{Id: "0.4.23", RefuseText: "Please update to 0.4.24"})
+
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(2, "0.4.23")
+	r := c.readRefuse(1)
+	if r.Code != RefuseBuild || r.Text != "Please update to 0.4.24" {
+		t.Fatalf("retired build on proto 2: REFUSE (%d, %q), want (%d, %q)", r.Code, r.Text, RefuseBuild, "Please update to 0.4.24")
+	}
+	wantFailed(t, res)
+	wantNoPlayer(t, e)
+
+	// Unknown build on mismatched proto still falls through to RefuseProto.
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x31)
+	c2.sendHello(2, "unknown-build")
+	r2 := c2.readRefuse(1)
+	if r2.Code != RefuseProto {
+		t.Fatalf("unknown build on proto 2: REFUSE code %d, want %d (RefuseProto)", r2.Code, RefuseProto)
+	}
+	wantFailed(t, res2)
 }
 
 // A build id of exactly 32 bytes (WIRE.md str32) is served when configured.
@@ -1329,4 +1354,32 @@ func TestConfigCheck(t *testing.T) {
 		t.Errorf("Handshake with a bad config = (%v, %v)", s, err)
 	}
 	(&client{t: t, conn: cEnd}).wantClosed()
+}
+
+func TestHandshakeRefusesTakenGamertag(t *testing.T) {
+	e := newEnv(t)
+
+	// First player claims "Kasumi"
+	conn1, _, res1 := e.start()
+	c1 := newClient(t, conn1, 0x30)
+	c1.signInFully(e, "Kasumi")
+	if r := <-res1; r.err != nil {
+		t.Fatalf("first sign-in: %v", r.err)
+	}
+
+	// Second player (different key) tries "KASUMI" (case-insensitive collision)
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x40)
+	c2.sendHello(wire.Proto, buildServed)
+	c2.readChallenge(e.srvPub)
+	c2.sendSignin(signinOpt{name: "KASUMI"})
+	r := c2.readRefuse(2)
+	const wantText = "That gamertag is already taken. Pick another in Esc > Online."
+	if r.Code != RefuseName || r.Text != wantText {
+		t.Errorf("REFUSE = (%d, %q), want (%d, %q)", r.Code, r.Text, RefuseName, wantText)
+	}
+	wantFailed(t, res2)
+	if e.st.Known(c2.pub()) {
+		t.Errorf("refused duplicate player was stored in Keys")
+	}
 }

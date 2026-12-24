@@ -648,8 +648,19 @@ int DelayFromRtt(int rtt_ms) {
 }
 
 int RoomAutoDelay(int rtt_ms, int offset) {
-  constexpr int kGekkoCap = 8;  // GekkoNet's highest input delay (DV4)
-  return std::min(kGekkoCap, DelayFromRtt(rtt_ms) + offset);
+  int base = 8;
+  if (rtt_ms < 0) {
+    base = 8;  // no measurement: keep 8 fallback
+  } else if (rtt_ms <= 245) {
+    base = DelayFromRtt(rtt_ms);
+  } else if (rtt_ms <= 280) {
+    base = 8;
+  } else if (rtt_ms <= 315) {
+    base = 9;
+  } else {
+    base = 10;
+  }
+  return std::clamp(base + offset, 1, kRoomAutoDelayMax);
 }
 
 int PacerExtraUs(float frames_ahead) {
@@ -657,6 +668,125 @@ int PacerExtraUs(float frames_ahead) {
   const double us = double(frames_ahead) * 16667.0 / 60.0;
   if (us >= 1000.0) return 1000;  // the cap (also keeps lround away from values it cannot hold)
   return int(std::lround(us));
+}
+
+int RbTargetFrameUs(float frames_ahead) {
+  if (!(frames_ahead >= kRbPacerMinAhead)) return kRbFrameFloorUs;  // below 0.5 frame, negative, or NaN
+  const double extra = double(frames_ahead) * 500.0;
+  const int clamped = extra >= double(kRbPacerMaxExtraUs) ? kRbPacerMaxExtraUs : int(std::lround(extra));
+  return kRbFrameUs + clamped;
+}
+
+uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay) {
+  const uint8_t clamped_base = uint8_t(std::clamp(int(base_delay), 0, kManualDelayMax));
+  if (fight_or_unconfirmed) {
+    if (cur_menu_delay) *cur_menu_delay = 0;
+    return clamped_base;
+  }
+  if (!(ping_ms > 0.0f) || !std::isfinite(ping_ms)) {
+    return (cur_menu_delay && *cur_menu_delay > 0 && *cur_menu_delay >= clamped_base) ? *cur_menu_delay : clamped_base;
+  }
+  const int rtt = int(std::lround(double(ping_ms)));
+  const uint8_t wanted = uint8_t(std::clamp(DelayFromRtt(rtt), int(clamped_base), kManualDelayMax));
+  if (!cur_menu_delay) return wanted;
+  uint8_t cur = *cur_menu_delay;
+  if (cur == 0 || cur < clamped_base) {
+    cur = wanted;
+  } else if (wanted > cur) {
+    cur = wanted;
+  } else if (int(wanted) + 1 < int(cur)) {
+    cur = wanted;
+  }
+  *cur_menu_delay = cur;
+  return cur;
+}
+
+int RollbackDelayFromRtt(int rtt_ms) {
+  if (rtt_ms < 0) return 2;
+  if (rtt_ms <= 40) return 1;
+  if (rtt_ms <= 100) return 2;
+  if (rtt_ms <= 155) return 3;
+  if (rtt_ms <= 180) return 4;
+  if (rtt_ms <= 215) return 5;
+  if (rtt_ms <= 250) return 6;
+  return 7;
+}
+
+bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {
+  return fight_state == kRbFightRoundState && fight_phase >= kRbFightPhaseActiveMin;
+}
+
+bool RollbackAsyncLoadActive(uint8_t queue_busy, uint8_t slot0_state, uint32_t adxf_handle, bool loader_pending) {
+  return queue_busy != 0 || slot0_state != kAsyncFileSlotEmpty || adxf_handle != 0 || loader_pending;
+}
+
+bool RollbackPredictionAllowed(uint8_t fight_state, uint8_t fight_phase, bool async_load_active) {
+  return RollbackFightActive(fight_state, fight_phase) && !async_load_active;
+}
+
+bool ShouldCloseSpeculativeAdxf(uint32_t pre_load_adxf, uint32_t post_load_adxf) {
+  return pre_load_adxf != 0 && pre_load_adxf != post_load_adxf;
+}
+
+bool ShouldStepAdxfDuringHold(bool cri_ready, uint32_t adxf_handle) {
+  return cri_ready && adxf_handle != 0;
+}
+
+namespace {
+void NormalizeStick(int16_t* x, int16_t* y, int16_t deadzone, bool snap_octant) {
+  if (!x || !y) return;
+  const int ix = int(*x);
+  const int iy = int(*y);
+  const int dz = int(deadzone);
+  if (ix >= -dz && ix <= dz && iy >= -dz && iy <= dz) {
+    *x = 0;
+    *y = 0;
+    return;
+  }
+  if (!snap_octant) return;
+  // Matches FUN_827755e8 (re/decomp/r5/827755E8.c) octant boundaries exactly: tan(22.5 deg) and tan(67.5 deg).
+  constexpr double kTan22_5 = 0.41421356237309503;
+  constexpr double kTan67_5 = 2.414213562373095;
+  int dx = 0;
+  int dy = 0;
+  if (iy == 0) {
+    dx = (ix < 0) ? -1 : 1;
+  } else {
+    const double slope = -double(ix) / double(iy);
+    if (iy < 0) {
+      if (slope > kTan22_5) dx = 1;
+      else if (slope < -kTan22_5) dx = -1;
+      if (slope > -kTan67_5 && slope < kTan67_5) dy = -1;
+    } else {
+      if (slope > kTan22_5) dx = -1;
+      else if (slope < -kTan22_5) dx = 1;
+      if (slope > -kTan67_5 && slope < kTan67_5) dy = 1;
+    }
+  }
+  constexpr int16_t kCardinal = 32767;
+  constexpr int16_t kDiagonal = 23170;  // round(32767 / sqrt(2))
+  if (dx != 0 && dy != 0) {
+    *x = int16_t(dx * kDiagonal);
+    *y = int16_t(dy * kDiagonal);
+  } else {
+    *x = int16_t(dx * kCardinal);
+    *y = int16_t(dy * kCardinal);
+  }
+}
+}  // namespace
+
+void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
+                              bool snap_sticks) {
+  if (lt) {
+    if (*lt <= kPadTriggerThreshold) *lt = 0;
+    else if (snap_sticks) *lt = 255;
+  }
+  if (rt) {
+    if (*rt <= kPadTriggerThreshold) *rt = 0;
+    else if (snap_sticks) *rt = 255;
+  }
+  NormalizeStick(lx, ly, kPadLeftThumbDeadzone, snap_sticks);
+  NormalizeStick(rx, ry, kPadRightThumbDeadzone, snap_sticks);
 }
 
 // =====================================================================================================

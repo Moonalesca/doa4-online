@@ -95,8 +95,10 @@
 // once per member per room the line "path <n> relay (blocked)"); else it is taken only with a room (else drop_no_room),
 // the room's token (drop_token), our number as `to` (drop_to), `from` a member that is not our own number (drop_from;
 // a self-echo through a hairpin is dropped), `from`'s MEMBERS endpoint usable on our side (direct_drop_unusable), the
-// datagram's source equal to that endpoint (direct_drop_source) and a payload that fits its channel (drop_payload). A
-// DIRECT is never held. chan 0 is delivered whatever our own path to that member is (F8).
+// datagram's source equal to `from`'s active direct endpoint (or, while on kRelay, a well-formed chan 1 probe from
+// another non-zero port on `from`'s MEMBERS IP, which learns that peer port for symmetric-NAT peers, forgets prior
+// direct probes/RTT and re-anchors the fast phase; anything else is direct_drop_source) and a payload that fits its
+// channel (drop_payload). A DIRECT is never held. chan 0 is delivered whatever our own path to that member is (F8).
 // A chan 0 payload that passed those tests, RELAY (a held one released by SetRoom too) or DIRECT, enters the inbound
 // ring by one rule (match-wait Task 4, D5), under the ring's lock taken once per datagram: not a bundle (IsBundle
 // false): as before, and an input (ParseInput) is noted in the arrival table after it entered the ring. A bundle that
@@ -115,8 +117,9 @@
 // sequence after each wake (a stale event: it waits again for the rest); false at the deadline, at once for a timeout
 // <= 0, before Start and after Stop.
 //
-// Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> relay (no direct answer
-// for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
+// Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> direct port learned",
+// "path <n> direct probe from different ip", "path <n> relay (no direct answer for 1500 ms)",
+// "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
 // per member, "ping <n> relay <ms|none> direct <ms|none> using <relay|direct>" followed by "totals <n>: switches S
 // fall-backs F probes P answers A sent D received R" (the room-end line's counters so far, P6-R33: a game closed
 // inside a room writes no room-end line); and when a member's state is dropped (a
@@ -148,6 +151,7 @@
 #include <vector>
 
 #include "../net/np_rules.h"
+#include "rpo_max_ping.h"
 #include "rpo_paths.h"
 #include "rpo_wire.h"
 
@@ -171,6 +175,9 @@ struct CarrierConfig {
   // Post-match ready-up peer signal (0xFFB2, rpo_ready.h): called on the carrier I/O thread when a chan 0
   // datagram starts with 0xFFB2 (never enters DOA4's inbound ring). Must not call back into Carrier.
   std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_ready;
+  // Lobby rollback capability peer signal (0xFFB3, rpo_rollback.h): called on the carrier I/O thread when a chan 0
+  // datagram starts with 0xFFB3 (never enters DOA4's inbound ring). Must not call back into Carrier.
+  std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_rb_cap;
 };
 
 struct CarrierCounters {
@@ -206,6 +213,10 @@ struct CarrierCounters {
   uint32_t repeats_used = 0;   // repeats received that were news (put in the inbound ring)
   uint32_t repeats_dup = 0;    // repeats received whose frame the arrival table had already seen
   uint32_t bundles_bad = 0;    // bundles received and refused whole (nothing delivered)
+  uint32_t spectator_resends = 0;  // staggered plain 0x29D spectator resends sent
+  uint32_t keepalive_resends = 0;  // staggered plain 0x15 room-keepalive resends sent
+  uint32_t pre_probes_answered = 0;  // creator KindPreProbe replies echoed
+  uint32_t pre_probes_dropped = 0;   // invalid or rate-limited creator KindPreProbe datagrams
   uint32_t DroppedTotal() const {
     return drop_malformed + drop_kind + drop_source + drop_no_room + drop_token + drop_to + drop_from + drop_payload +
            held_expired + held_overflow + held_cleared + in_full + direct_blocked + direct_drop_source +
@@ -254,6 +265,9 @@ class Carrier {
   void SetTicket(const std::array<uint8_t, 16>& ticket);
   void SetRoom(const wire::Members& members);
   void ClearRoom();
+  void BeginPreJoinProbe(uint32_t host_number, np::rules::Endpoint host_ep, wire::Token probe_token);
+  PreJoinProbeResult PollPreJoinProbe(wire::Token probe_token);
+  void CancelPreJoinProbe(wire::Token probe_token);
   bool SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram);
   bool RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number);
   // Match-wait plan Task 8a, the game thread: the first ring entry for which rpo::match::ParseInput passes and whose
@@ -261,9 +275,15 @@ class Carrier {
   // Changes no counter and not the arrival table.
   bool RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number);
 
-  std::optional<uint32_t> PingMs(uint32_t number) const;          // the window of the path in use
-  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's window (logs and tests)
+  std::optional<uint32_t> PingMs(uint32_t number) const;          // the median of the path in use
+  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's median (logs and tests)
+  std::optional<uint32_t> DelayRttMs(uint32_t number) const;      // the p90 RTT of the path in use (room Auto delay)
   std::optional<uint32_t> ServerRttMs() const;
+  // Elapsed ms on the carrier clock since the last authenticated datagram received from member `number` (DIRECT or
+  // RELAY: game, probe, or answer) or from the server (COOKIE, HELLO_OK, or PONG). nullopt before any packet arrives.
+  std::optional<uint32_t> MemberSilenceMs(uint32_t number) const;
+  std::optional<uint32_t> MemberGameSilenceMs(uint32_t number) const;
+  std::optional<uint32_t> ServerSilenceMs() const;
   CarrierCounters counters() const;
 
   // Match-wait plan Task 4: the arrival table (rpo_match.h ArrivalTable). Any thread; each takes only the inbound

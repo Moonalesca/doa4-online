@@ -11,6 +11,8 @@ name: Netplay release
 # A change to the launcher, the tests, the tools, the README or this workflow publishes nothing, so players are not
 # made to update for it. Such a change reaches players only by pushing a tag netplay-publish-<n> (after the user's
 # yes), which publishes the same code again, provided DOA4_NETPLAY_VERSION was raised (the tag is alpha-v<x.y.z>).
+# Optional self-hosted build runners (docs/SELF_HOSTED_RUNNER.md): set repository variable USE_SELF_HOSTED_BUILD = true
+# to route build / build-linux to registered self-hosted runners; unset or false uses standard GitHub-hosted runners.
 on:
   push:
     branches: [main]
@@ -58,11 +60,15 @@ jobs:
         run: |
           python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin.txt
           if ($LASTEXITCODE -ne 0) { throw 'the DOA2U importer pin is missing or malformed' }
+          if (Test-Path doa4-recomp/doa2u_importer_pin_linux.txt) {
+            python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin_linux.txt
+            if ($LASTEXITCODE -ne 0) { throw 'the Linux DOA2U importer pin is malformed' }
+          }
           # the exe is built with this pin and downloads the importer file it names (tools/doa2u_asset.py makes both)
 
   build:
     needs: preflight
-    runs-on: windows-2025-vs2026
+    runs-on: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && fromJSON('["self-hosted","windows","x64","doa4"]') || 'windows-2025-vs2026' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
@@ -71,22 +77,53 @@ jobs:
         shell: pwsh
         run: |
           try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, 'C:\LLVM', $env:TEMP, $env:RUNNER_TEMP -ErrorAction Stop
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, 'C:\LLVM', 'C:\ccache-bin', $env:TEMP, $env:RUNNER_TEMP -ErrorAction Stop
           } catch {
             Write-Host "Defender exclusion skipped: $_"
           }
+      - name: Cache SDK checkout
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: rexglue-sdk
+          key: sdk-v1-win-${{ hashFiles('doa4-recomp/netplay_sdk.txt') }}
       - name: SDK at the pinned commit
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $pin = Get-Content doa4-recomp/netplay_sdk.txt | ConvertFrom-StringData
-          git clone --filter=blob:none $pin.repo rexglue-sdk
+          if (Test-Path rexglue-sdk/.git) {
+            git -C rexglue-sdk submodule foreach --recursive "git reset --hard && git clean -fdx"
+            git -C rexglue-sdk reset --hard
+            git -C rexglue-sdk clean -fdx
+            git -C rexglue-sdk fetch --filter=blob:none origin $pin.commit
+          } else {
+            Remove-Item -Recurse -Force rexglue-sdk -ErrorAction SilentlyContinue
+            git clone --filter=blob:none $pin.repo rexglue-sdk
+          }
           git -C rexglue-sdk checkout $pin.commit
           if ($LASTEXITCODE -ne 0) { throw "SDK commit $($pin.commit) not found" }
           git -C rexglue-sdk submodule update --init --recursive
           python doa4-recomp/tools/fix_git_symlinks.py rexglue-sdk
+      - name: Cache LLVM 23.1.4
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\LLVM
+          key: llvm-23.1.4-win-x64
       - name: LLVM 23.1.4
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
+          if (Test-Path C:\LLVM\bin\clang-cl.exe) {
+            $ver = (& C:\LLVM\bin\clang.exe --version | Select-Object -First 1)
+            if ($ver -match '23\.1\.4') {
+              Write-Host "Reusing pre-installed $ver"
+              exit 0
+            }
+          }
           # LLVM publishes Windows builds as an .msi and a .tar.xz (no .exe installer); the archive is unpacked into
           # C:\LLVM so it cannot clash with the image's own LLVM in Program Files.
           $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/clang+llvm-23.1.4-x86_64-pc-windows-msvc.tar.xz'
@@ -103,11 +140,55 @@ jobs:
           & C:\LLVM\bin\clang.exe --version
           & C:\LLVM\bin\clang-cl.exe --version
           & C:\LLVM\bin\lld-link.exe --version
+      - name: Cache ccache binary and compiler cache
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\ccache-bin
+            ${{ runner.temp }}\ccache-win
+          key: ccache-win-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-win-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source.txt') }}-
+            ccache-win-v1-
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue) -and -not (Test-Path C:\ccache-bin\ccache.exe)) {
+            $url = 'https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-windows-x86_64.zip'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest $url -OutFile ccache.zip
+            New-Item -ItemType Directory -Force C:\ccache-bin | Out-Null
+            Expand-Archive ccache.zip -DestinationPath ccache_tmp -Force
+            Copy-Item ccache_tmp\ccache-*\ccache.exe C:\ccache-bin\ccache.exe
+            Remove-Item -Recurse -Force ccache.zip, ccache_tmp
+          }
+          if (Test-Path C:\ccache-bin\ccache.exe) {
+            "C:\ccache-bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+            & C:\ccache-bin\ccache.exe --version | Select-Object -First 1
+          }
+      - name: Cache ThinLTO cache
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        uses: actions/cache@v4
+        with:
+          path: doa4-recomp/out/build/win-amd64-release/lto_cache
+          key: lto-win-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source.txt') }}-${{ github.sha }}
+          restore-keys: |
+            lto-win-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source.txt') }}-
+            lto-win-v1-
       - name: Page file
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
         shell: pwsh
         run: ./doa4-recomp/.github/scripts/SetPageFileSize.ps1 -MinimumSize 16GB -MaximumSize 32GB -DiskRoot "D:"
       - name: Configure and build
         shell: cmd
+        env:
+          CCACHE_DIR: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && 'C:\doa4-ci-cache\ccache-win' || format('{0}\ccache-win', runner.temp) }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+          CCACHE_MAXSIZE: 4G
+          CCACHE_NOHASHDIR: "true"
+          DOA4_SELF_HOSTED: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '1' || '0' }}
+          DOA4_LTO_CACHE: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && 'C:/doa4-ci-cache/lto-win' || '' }}
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
           set "DOA4_VSDEVCMD=%VS%\Common7\Tools\VsDevCmd.bat"
@@ -122,6 +203,8 @@ jobs:
           if not "%PGO_RC%"=="0" exit /b 1
           set "PGO_USE="
           for /f "usebackq tokens=1,2,*" %%a in ("%RUNNER_TEMP%\pgo_check.txt") do if "%%a %%b"=="pgo: use" set "PGO_USE= -fprofile-use=%%c -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=%GITHUB_WORKSPACE:\=/%/doa4-recomp=/doa4 -fmacro-prefix-map=%GITHUB_WORKSPACE:\=/%/rexglue-sdk=/rexglue-sdk"
+          set "CCACHE_EXTRAFILES="
+          for /f "usebackq tokens=1,2,*" %%a in ("%RUNNER_TEMP%\pgo_check.txt") do if "%%a %%b"=="pgo: use" set "CCACHE_EXTRAFILES=%%c"
           set "PGO_USE_LINE="
           findstr /b /l /c:"pgo: use " "%RUNNER_TEMP%\pgo_check.txt" >nul && set "PGO_USE_LINE=1"
           if defined PGO_USE_LINE if not defined PGO_USE echo pgo: use line read but no flag set
@@ -130,17 +213,31 @@ jobs:
           for /f "usebackq tokens=1,* delims==" %%a in ("netplay_sdk.txt") do if "%%a"=="commit" set "SDK_COMMIT=%%b"
           if not defined SDK_COMMIT echo netplay_sdk.txt: commit is empty
           if not defined SDK_COMMIT exit /b 1
-          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
+          set "CCACHE_CMAKE="
+          where ccache >nul 2>&1 && set "CCACHE_CMAKE= -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          set "LTO_CMAKE="
+          if defined DOA4_LTO_CACHE set "LTO_CMAKE= -DDOA4_LTO_CACHE_DIR=%DOA4_LTO_CACHE%"
+          set "CCACHE_BASEDIR=%GITHUB_WORKSPACE%"
+          cmake --preset win-amd64-release%CCACHE_CMAKE%%LTO_CMAKE% -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
           if errorlevel 1 exit /b 1
-          rem Build the modular SDK runtime DLLs (small translation units) across all 4 cores first, then the game executable at -j 2
-          rem so the largest generated/*.cpp files stay within memory, skipping unused rexglue.exe / SDL3_test targets.
-          cmake --build --preset win-amd64-release --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput -- -j 4
+          set "J_ALL=4"
+          set "J_RECOMP=2"
+          if "%DOA4_SELF_HOSTED%"=="1" set "J_ALL=%NUMBER_OF_PROCESSORS%"
+          if "%DOA4_SELF_HOSTED%"=="1" set /a "J_RECOMP=%NUMBER_OF_PROCESSORS%/2"
+          if "%J_RECOMP%"=="" set "J_RECOMP=2"
+          rem Build SDK DLLs and host TUs (dead_or_alive_4_common, small non-LTO TUs) across all cores first, then the
+          rem heavy recompiled TUs + ThinLTO link (dead_or_alive_4) at J_RECOMP so memory stays bounded.
+          cmake --build --preset win-amd64-release --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput -- -j %J_ALL%
           if errorlevel 1 exit /b 1
-          cmake --build --preset win-amd64-release --target dead_or_alive_4 -- -j 2
+          cmake --build --preset win-amd64-release --target dead_or_alive_4_common -- -j %J_ALL%
           if errorlevel 1 exit /b 1
+          cmake --build --preset win-amd64-release --target dead_or_alive_4 -- -j %J_RECOMP%
+          if errorlevel 1 exit /b 1
+          where ccache >nul 2>&1 && ccache -s
       - name: Stage
         shell: pwsh
         run: |
+          Remove-Item -Recurse -Force staging -ErrorAction SilentlyContinue
           $pin = Get-Content doa4-recomp/netplay_sdk.txt | ConvertFrom-StringData
           python -I doa4-recomp/tools/release_stage.py --build doa4-recomp/out/build/win-amd64-release --out staging `
             --tag ${{ needs.preflight.outputs.tag }} --port-commit $env:GITHUB_SHA --sdk-commit $pin.commit
@@ -155,7 +252,7 @@ jobs:
 
   build-linux:
     needs: preflight
-    runs-on: ubuntu-22.04
+    runs-on: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && fromJSON('["self-hosted","linux","x64","doa4"]') || 'ubuntu-22.04' }}
     timeout-minutes: 180
     defaults:
       run:
@@ -163,48 +260,109 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }   # the build never sees a write token
+      - name: Cache SDK checkout (Linux)
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        id: sdk-cache-linux
+        uses: actions/cache@v4
+        with:
+          path: rexglue-sdk
+          key: sdk-v1-linux-${{ hashFiles('doa4-recomp/netplay_sdk.txt') }}
       - name: SDK at the pinned commit
+        if: steps.sdk-cache-linux.outputs.cache-hit != 'true'
         run: |
           repo=$(sed -n 's/^repo=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
           commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
           if [ -z "$repo" ] || [ -z "$commit" ]; then echo "netplay_sdk.txt: repo or commit is empty"; exit 1; fi
           echo "SDK $repo at $commit"
-          git clone --filter=blob:none "$repo" rexglue-sdk
+          if [ -d rexglue-sdk/.git ]; then
+            git -C rexglue-sdk fetch --filter=blob:none origin "$commit"
+          else
+            rm -rf rexglue-sdk
+            git clone --filter=blob:none "$repo" rexglue-sdk
+          fi
           git -C rexglue-sdk checkout "$commit"
           git -C rexglue-sdk submodule update --init --recursive
-      - name: Clang 23, CMake, Ninja and Linux libraries
+      - name: Clang 23, CMake, Ninja, ccache and Linux libraries
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wget gnupg lsb-release ca-certificates software-properties-common
-          # Clang 23 + libc++ 23 from apt.llvm.org (matching Windows LLVM 23.1.4; libc++ provides full C++23 <format>
-          # without linking against GCC 13+ libstdc++, avoiding GLIBCXX > 3.4.30 and host Mesa/Vulkan libstdc++ clashes)
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 23
-          sudo apt-get install -y clang-23 lld-23 libc++-23-dev libc++abi-23-dev
-          # CMake >= 3.25 from Kitware's apt repository for Ubuntu 22.04 (jammy ships 3.22)
-          wget -qO - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | sudo tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null
-          echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ jammy main' | sudo tee /etc/apt/sources.list.d/kitware.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build build-essential git curl unzip autoconf
-          sudo apt-get install -y pkg-config libx11-xcb-dev libwayland-dev libgtk-3-dev
-          sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
-            libxss-dev libxtst-dev libxkbcommon-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev libudev-dev \
-            libdrm-dev libgbm-dev libegl1-mesa-dev
-          sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev
-          sudo apt-get install -y libvulkan-dev glslang-tools
+          if ! command -v clang-23 >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y wget gnupg lsb-release ca-certificates software-properties-common ccache
+            # Clang 23 + libc++ 23 from apt.llvm.org (matching Windows LLVM 23.1.4; libc++ provides full C++23 <format>
+            # without linking against GCC 13+ libstdc++, avoiding GLIBCXX > 3.4.30 and host Mesa/Vulkan libstdc++ clashes)
+            if ! command -v clang-23 >/dev/null 2>&1; then
+              wget -q https://apt.llvm.org/llvm.sh
+              chmod +x llvm.sh
+              sudo ./llvm.sh 23
+            fi
+            sudo apt-get install -y clang-23 lld-23 libc++-23-dev libc++abi-23-dev
+            # CMake >= 3.25 from Kitware's apt repository for Ubuntu 22.04 (jammy ships 3.22)
+            if [ ! -f /usr/share/keyrings/kitware-archive-keyring.gpg ]; then
+              wget -qO - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | sudo tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null
+              echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ jammy main' | sudo tee /etc/apt/sources.list.d/kitware.list >/dev/null
+              sudo apt-get update
+            fi
+            sudo apt-get install -y cmake ninja-build build-essential git curl unzip autoconf \
+              pkg-config libx11-xcb-dev libwayland-dev libgtk-3-dev \
+              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+              libxss-dev libxtst-dev libxkbcommon-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev libudev-dev \
+              libdrm-dev libgbm-dev libegl1-mesa-dev \
+              libasound2-dev libpulse-dev libpipewire-0.3-dev \
+              libvulkan-dev glslang-tools
+          fi
           clang-23 --version
           cmake --version
           ninja --version
+          ccache --version | head -n 1
+      - name: Cache ccache (Linux)
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-linux
+          key: ccache-linux-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source-linux.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-linux-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source-linux.txt') }}-
+            ccache-linux-v1-
+      - name: Cache ThinLTO cache (Linux)
+        if: vars.USE_SELF_HOSTED_BUILD != 'true'
+        uses: actions/cache@v4
+        with:
+          path: doa4-recomp/out/build/linux-amd64-release/lto_cache
+          key: lto-linux-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source-linux.txt') }}-${{ github.sha }}
+          restore-keys: |
+            lto-linux-v1-${{ hashFiles('doa4-recomp/netplay_sdk.txt', 'doa4-recomp/pgo/source-linux.txt') }}-
+            lto-linux-v1-
       - name: Configure and build (Linux)
         working-directory: doa4-recomp
+        env:
+          CCACHE_DIR: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '/var/cache/doa4-ci/ccache-linux' || format('{0}/ccache-linux', runner.temp) }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+          CCACHE_MAXSIZE: 4G
+          CCACHE_NOHASHDIR: "true"
+          DOA4_SELF_HOSTED: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '1' || '0' }}
+          DOA4_LTO_CACHE: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '/var/cache/doa4-ci/lto-linux' || '' }}
         run: |
           commit=$(sed -n 's/^commit=//p' netplay_sdk.txt | tr -d '[:space:]')
           if [ -z "$commit" ]; then echo "netplay_sdk.txt: commit is empty"; exit 1; fi
-          cmake --preset linux-amd64-release \
+          # PGO (docs/PGO.md): pgo/doa4-linux.profdata is used only when pgo/source-linux.txt matches this tree, pinned SDK, LLVM 23, and portable names
+          pgo_out=$(python3 -I tools/pgo_source_id.py check --platform linux --sdk-from pin) || { echo "$pgo_out"; exit 1; }
+          echo "$pgo_out"
+          PGO_USE=""
+          if [[ "$pgo_out" == "pgo: use "* ]]; then
+            pgo_prof="${pgo_out#pgo: use }"
+            PGO_USE=" -fprofile-use=${pgo_prof} -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=${GITHUB_WORKSPACE}/doa4-recomp=/doa4 -fmacro-prefix-map=${GITHUB_WORKSPACE}/rexglue-sdk=/rexglue-sdk"
+            export CCACHE_EXTRAFILES="${pgo_prof}"
+          fi
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          LTO_ARGS=()
+          if [ -n "${DOA4_LTO_CACHE:-}" ]; then
+            mkdir -p "$DOA4_LTO_CACHE"
+            LTO_ARGS=("-DDOA4_LTO_CACHE_DIR=${DOA4_LTO_CACHE}")
+          fi
+          cmake --preset linux-amd64-release "${LTO_ARGS[@]}" \
             -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
-            "-DCMAKE_C_FLAGS=-march=x86-64-v2" \
-            "-DCMAKE_CXX_FLAGS=-march=x86-64-v2 -stdlib=libc++" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_C_FLAGS=-march=x86-64-v2${PGO_USE}" \
+            "-DCMAKE_CXX_FLAGS=-march=x86-64-v2 -stdlib=libc++${PGO_USE}" \
             "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
             "-DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
             -DREXSDK_DIR="$GITHUB_WORKSPACE/rexglue-sdk" -DREXGLUE_SKIP_CODEGEN=ON \
@@ -215,10 +373,19 @@ jobs:
             -DDOA4_RPO_RELEASE=ON \
             -DDOA4_RELEASE_PORT_COMMIT="$GITHUB_SHA" \
             -DDOA4_RELEASE_SDK_COMMIT="$commit"
+          J_ALL=4
+          J_RECOMP=2
+          if [ "$DOA4_SELF_HOSTED" = "1" ]; then
+            J_ALL=$(nproc)
+            J_RECOMP=$(( J_ALL / 2 ))
+            [ "$J_RECOMP" -lt 2 ] && J_RECOMP=2
+          fi
           cmake --build --preset linux-amd64-release --target \
             rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm \
-            rexgpu-xenos-null rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -j 4
-          cmake --build --preset linux-amd64-release --target dead_or_alive_4 -- -j 2
+            rexgpu-xenos-null rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -j "$J_ALL"
+          cmake --build --preset linux-amd64-release --target dead_or_alive_4_common -- -j "$J_ALL"
+          cmake --build --preset linux-amd64-release --target dead_or_alive_4 -- -j "$J_RECOMP"
+          ccache -s || true
           # Bundle libc++ / libc++abi beside dead_or_alive_4 (resolved via $ORIGIN RPATH, isolated from host libstdc++)
           build="out/build/linux-amd64-release"
           for lib in libc++.so.1 libc++abi.so.1; do
@@ -266,9 +433,24 @@ jobs:
               print("Runtime library / ABI floor check failed:\n" + "\n".join(sorted(set(bad))))
               sys.exit(1)
           print(f"Runtime libraries & ABI floor OK ({len(targets)} binaries/libraries checked: zero missing ldd, GLIBC <= 2.35, GLIBCXX <= 3.4.30)")
+          nm_out = subprocess.check_output(
+              ["nm", "-DC", "--defined-only", os.path.join(build, "librexbase.so")],
+              text=True,
+              errors="replace",
+          )
+          spdlog_exports = []
+          for line in nm_out.splitlines():
+              parts = line.split(None, 2)
+              if len(parts) == 3 and "spdlog::" in parts[2].split("(", 1)[0]:
+                  spdlog_exports.append(parts[2])
+          if spdlog_exports:
+              print("librexbase.so unexpectedly exports spdlog symbols:\n" + "\n".join(spdlog_exports[:30]))
+              sys.exit(1)
+          print("Verified librexbase.so exports 0 spdlog:: symbols")
           PY
       - name: Stage (Linux)
         run: |
+          rm -rf staging-linux
           commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
           python3 -I doa4-recomp/tools/release_stage_linux.py \
             --build doa4-recomp/out/build/linux-amd64-release \
@@ -287,7 +469,11 @@ jobs:
   host-tests:
     needs: preflight
     runs-on: windows-2025-vs2026
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }
@@ -299,7 +485,14 @@ jobs:
           } catch {
             Write-Host "Defender exclusion skipped: $_"
           }
+      - name: Cache SDK checkout
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: rexglue-sdk
+          key: sdk-v1-win-${{ hashFiles('doa4-recomp/netplay_sdk.txt') }}
       - name: SDK at the pinned commit
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $pin = Get-Content doa4-recomp/netplay_sdk.txt | ConvertFrom-StringData
@@ -308,7 +501,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "SDK commit $($pin.commit) not found" }
           git -C rexglue-sdk submodule update --init --recursive
           python doa4-recomp/tools/fix_git_symlinks.py rexglue-sdk
+      - name: Cache pinned LLVM
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\LLVM
+          key: llvm-23.1.4-win-x64
       - name: Install pinned LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/clang+llvm-23.1.4-x86_64-pc-windows-msvc.tar.xz'
@@ -332,7 +532,7 @@ jobs:
           set "REXSDK_DIR=%GITHUB_WORKSPACE%\rexglue-sdk"
           set "DOA4_CI=1"
           cd doa4-recomp
-          python -I tools/run_host_tests.py --jobs 3
+          python -I tools/run_host_tests.py --jobs 4 --lld --shard ${{ matrix.shard }}/6
           if errorlevel 1 exit /b 1
 
   release-tool-tests:
@@ -365,7 +565,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }
@@ -381,7 +581,8 @@ jobs:
         shell: cmd
         run: |
           set "DOA4_CI=1"
-          set "NP_TOOLS_SHARD=${{ matrix.shard }}/3"
+          set "NP_TOOLS_SHARD=${{ matrix.shard }}/4"
+          set "NP_TOOLS_JOBS=1"
           cd doa4-recomp
           python -I tests/tools/test_np_tools.py
           if errorlevel 1 exit /b 1
@@ -419,12 +620,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "CHANGELOG.md has no section for ${version}: add '## $version (<date>)' with the release's notes" }
           $changes = Get-Content -Raw -Encoding utf8 changes.md
           $importer = (Get-Content doa4-recomp/doa2u_importer_pin.txt | ConvertFrom-StringData).name
+          $linuxImporterLine = ''
+          if (Test-Path doa4-recomp/doa2u_importer_pin_linux.txt) {
+            $linuxImporter = (Get-Content doa4-recomp/doa2u_importer_pin_linux.txt | ConvertFrom-StringData).name
+            $linuxImporterLine = "`nThe Linux DOA2U/DOA3 importer ($linuxImporter) is downloaded by the Linux build on the first costume import."
+          }
           $notes = @"
           Dead or Alive 4 Online, built from commit $env:GITHUB_SHA (SDK $($pin.repo) $($pin.commit), LLVM 23.1.4).
 
           Download the zip (or use Check for Updates in the game's Online tab).
           The DOA2U importer ($importer) is downloaded by the game on the first DOA2U import.
-          Linux x86-64: download DOA4-${{ needs.preflight.outputs.tag }}-Linux-x64.tar.gz (Ubuntu 22.04+ / Debian 12+ / SteamOS / Arch / Fedora; supports Windows-Linux cross-play).
+          Linux x86-64: download DOA4-${{ needs.preflight.outputs.tag }}-Linux-x64.tar.gz (Ubuntu 22.04+ / Debian 12+ / SteamOS / Arch / Fedora; supports Windows-Linux cross-play).$linuxImporterLine
           "@
           $notes = "What's new in ${version}:`n`n$changes`n$notes"
           Set-Content notes.md $notes -Encoding utf8

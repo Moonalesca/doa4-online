@@ -37,6 +37,7 @@ const (
 const (
 	DefaultUnknownBuildText = "This version of DOA4 Online is not served here. Update the game."
 	textName                = "The server refused this name. Pick another name."
+	textNameTaken           = "That gamertag is already taken. Pick another in Esc > Online."
 	textProof               = "The sign-in proof did not check out."
 	textProto               = "This version of DOA4 Online is too old or too new for this server."
 )
@@ -148,6 +149,7 @@ type Session struct {
 	Fp         [32]byte
 	UdpTicket  [16]byte
 	SignedInAt time.Time
+	Renamed    bool
 
 	conn    net.Conn
 	key     [32]byte
@@ -300,16 +302,22 @@ func refuse(conn net.Conn, seq uint32, code uint8, text string) error {
 	return fmt.Errorf("%w: code %d", ErrRefused, code)
 }
 
+// configuredBuild looks up the first entry in cfg.Builds matching id.
+func configuredBuild(cfg Config, id string) (Build, bool) {
+	for _, b := range cfg.Builds {
+		if b.Id == id {
+			return b, true
+		}
+	}
+	return Build{}, false
+}
+
 // served reports whether cfg serves the build id: listed in Builds (the first
 // entry with that id decides) with an empty RefuseText. The handshake and the
 // serve loop's refusal answer (refuseReply) both ask it.
 func served(cfg Config, id string) bool {
-	for _, b := range cfg.Builds {
-		if b.Id == id {
-			return b.RefuseText == ""
-		}
-	}
-	return false
+	b, ok := configuredBuild(cfg, id)
+	return ok && b.RefuseText == ""
 }
 
 func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
@@ -331,19 +339,19 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: HELLO: %v", ErrMalformed, err)
 	}
+	// Check configured retired-build refuse_text before proto mismatch so
+	// retired builds receive their update message instead of RefuseProto.
+	b, listed := configuredBuild(cfg, hello.BuildId)
+	if listed && b.RefuseText != "" {
+		return nil, refuse(conn, 1, RefuseBuild, b.RefuseText)
+	}
 	if hello.Proto != wire.Proto {
 		return nil, refuse(conn, 1, RefuseProto, textProto)
 	}
-	if !served(cfg, hello.BuildId) {
+	if !listed {
 		text := cfg.UnknownBuildText
 		if text == "" {
 			text = DefaultUnknownBuildText
-		}
-		for _, b := range cfg.Builds {
-			if b.Id == hello.BuildId { // listed with a refuse text
-				text = b.RefuseText
-				break
-			}
 		}
 		return nil, refuse(conn, 1, RefuseBuild, text)
 	}
@@ -412,13 +420,18 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if _, err := io.ReadFull(rnd, ticket[:]); err != nil {
 		return nil, err
 	}
+	prev, prevExisted := st.PlayerByKey(si.Pubkey)
 	p, err := st.SignIn(si.Pubkey, si.Name)
 	if errors.Is(err, store.ErrFull) { // filled since the check above, or no number left
 		return nil, refuse(conn, 2, RefuseFull, TextFull)
 	}
+	if errors.Is(err, store.ErrNameTaken) {
+		return nil, refuse(conn, 2, RefuseName, textNameTaken)
+	}
 	if err != nil {
 		return nil, err
 	}
+	renamed := prevExisted && prev.Name != p.Name
 
 	// WELCOME (server seq 2) carries the player's own stored views (plan D11,
 	// ledger R23; at most 255, sorted by view id); n_boards is 0 in M1 (D19).
@@ -434,6 +447,7 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		Fp:         si.Fp,
 		UdpTicket:  ticket,
 		SignedInAt: cfg.Now(),
+		Renamed:    renamed,
 		conn:       conn,
 		key:        key,
 		recvSeq:    2,

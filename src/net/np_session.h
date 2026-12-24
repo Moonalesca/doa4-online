@@ -40,6 +40,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+struct PPCContext;
 
 #include "../doa4_guest.h"
 #include "../doa4_photo.h"
@@ -188,6 +191,9 @@ struct NetTiming {
   float ping_ms = 0, frames_ahead = 0;
   double net_us = 0, wait_us = 0, pacer_us = 0, hook_us = 0, hash_us = 0;
   uint32_t holds = 0;
+  uint8_t rollback_window = 0;
+  uint8_t rb_recent_depth = 0;
+  uint64_t rb_rollbacks = 0;
 };
 NetTiming LastTiming();  // written by the game thread at the end of each frame hook (copy under its own mutex)
 uint8_t LastFightState();  // base[kFightState] of the last frame step, every process kind; 0 before the first (relaxed)
@@ -205,5 +211,14 @@ void LogLine(const std::string& line);  // np_log.txt and the game log
 // The title mask's latch (np_title_mask.h): the 2D sprite hook hands it every submission with its draw bit. Does
 // nothing outside an np session.
 void NoteTitleMaskSprite(uint32_t sprite, bool visible);
+#if defined(DOA4_ROLLBACK)
+// Shared rb_sfx controls for DOA ONLINE lobby rollback (rpo_rollback_runtime.cpp).
+void SetRbSfxState(bool active, uint32_t frame);
+void CancelRbPhantomSfx(::PPCContext& ctx, uint8_t* base, const std::vector<int32_t>& handles);
+#endif
+// Read-only rollback status for host overlays (doa4_frame_data_runtime): true while draining
+// Private Match Netplay rollback resimulation frames, and the current rollback frame (-1 when inactive).
+bool RollbackResimActive();
+int64_t CurrentRollbackFrame();
 
 }  // namespace doa4::np

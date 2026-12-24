@@ -30,6 +30,7 @@
 
 #include "net/np_session.h"
 #include "net/np_start_rules.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_823F70A0);
@@ -60,6 +61,7 @@ REX_HOOK_RAW(sub_823F70A0) {
   if (sr::MayWrite(doa4::np::Online(), doa4::np::Replaying(), g_armed.load(std::memory_order_acquire)) &&
       !g_written.load(std::memory_order_acquire)) {
     const uint32_t p = Be32(base, sr::kProfilePointer);
+    DOA4_RB_ANNOUNCE(base + p, sr::kRecordMemoryBytes);
     if (p != 0 && sr::WriteToRecord(std::span<uint8_t>(base + p, sr::kRecordMemoryBytes))) {
       g_written.store(true, std::memory_order_release);  // spent only by a write made (fix round 1, review Minor 1)
       doa4::np::LogLine(fmt::format("start rules: frame {}: written in memory at P {:08X} (+0x{:X} = {}, +0x{:X} = {}, +0x{:X} = {})",

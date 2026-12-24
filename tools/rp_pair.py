@@ -65,8 +65,8 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
 np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
---run-dir D --build m1-dev4 [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
---server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev4: a pair of a release-option
+--run-dir D --build m1-dev5 [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
+--server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev5: a pair of a release-option
 exe, whose build id is DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting
 with '-')
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
@@ -217,7 +217,8 @@ SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not
 # MW plan Task 6: also the network simulator's two (--sim-N and --sim-seed override them, and work under --server-run-dir);
 # Task 8b: and the end-ack drop (--drop-end-acks, the same way).
 RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT",
-            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED", "DOA4_RPO_SIM_DROP_END_ACKS")
+            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED", "DOA4_RPO_SIM_DROP_END_ACKS",
+            "DOA4_RPO_ROLLBACK", "DOA4_RPO_ROLLBACK_WINDOW")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
@@ -256,7 +257,7 @@ SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
 # The build id the local server serves when --server-build is not given: the default and test builds' kBuildId
 # (src/retail/rpo_config.h, ledger R60). The release build's kBuildId is DOA4_NETPLAY_VERSION (release plan Task 1):
 # a pair of a release-option exe passes --server-build <that version> (release plan Task 2).
-SERVER_BUILD = "m1-dev4"
+SERVER_BUILD = "m1-dev5"
 SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build: one argv value for rpo_server.py --build
 # room-cap trial (RC-0, ruling R1): --server-room-cap, the whole text, then 1..16 (server/internal/rooms/rooms.go:64 MaxCap;
 # tools/rpo_server.py refuses the same values)
@@ -1192,16 +1193,28 @@ def match_problems(a, running):
     """The text rules of the match-wait options (text_problems' docstring); `running`: the copies that run."""
     p = []
     online = a.rp == "online"
-    for n in (1, 2):
+    for n in (1, 2, 3):
         value = getattr(a, f"sim_{n}", None)
         if value is None:
             continue
         if not online:
             p.append(f"--sim-{n} works only with --rp online")
         elif n not in running:
-            p.append(f"--sim-{n}: copy {n} does not run under --solo")
+            p.append(f"--sim-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
         elif not sim_ok(value):
             p.append(f"--sim-{n} {value!r} is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)")
+    rb_on = getattr(a, "rpo_rollback", None)
+    if rb_on is not None:
+        if not online:
+            p.append("--rpo-rollback works only with --rp online")
+        elif rb_on not in ("0", "1"):
+            p.append(f"--rpo-rollback {rb_on!r} is not 0 or 1")
+    rb_win = getattr(a, "rpo_rollback_window", None)
+    if rb_win is not None:
+        if not online:
+            p.append("--rpo-rollback-window works only with --rp online")
+        elif not (re.fullmatch(r"[0-8]", rb_win)):
+            p.append(f"--rpo-rollback-window {rb_win!r} is not 0-8")
     seed = getattr(a, "sim_seed", None)
     if seed is not None:
         if not online:
@@ -2039,6 +2052,10 @@ class Run:
                 env["DOA4_RPO_SIM_SEED"] = a.sim_seed
             if getattr(a, "drop_end_acks", False):  # Task 8b
                 env["DOA4_RPO_SIM_DROP_END_ACKS"] = "1"
+            if getattr(a, "rpo_rollback", None) is not None:
+                env["DOA4_RPO_ROLLBACK"] = a.rpo_rollback
+            if getattr(a, "rpo_rollback_window", None) is not None:
+                env["DOA4_RPO_ROLLBACK_WINDOW"] = a.rpo_rollback_window
         elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
@@ -2131,7 +2148,7 @@ class Run:
         return code, lines
 
     def start_server(self):
-        """R178: `start --run-dir D --build m1-dev4 [--debug-delay-ms N]` (--build is --server-build's ID when given,
+        """R178: `start --run-dir D --build m1-dev5 [--debug-delay-ms N]` (--build is --server-build's ID when given,
         release plan Task 2), after every refusal and before the first launch. A
         start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
         run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid
@@ -2140,6 +2157,8 @@ class Run:
         a = self.a
         self.label = "the start of the local server"
         args = ["start", "--run-dir", self.server_dir, "--build", getattr(a, "server_build", None) or SERVER_BUILD]
+        if getattr(a, "server_exe", None):
+            args += ["--exe", a.server_exe]
         if getattr(a, "server_delay_ms", None) is not None:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
         if self.server_room_cap is not None:  # room-cap trial (A7): last, after --build and --debug-delay-ms
@@ -2795,6 +2814,9 @@ def build_parser():
     ap.add_argument("--sim-1", help="match wait: copy 1's DOA4_RPO_SIM, delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, "
                                     "loss 0-100; --rp online; a release exe ignores it)")
     ap.add_argument("--sim-2", help="copy 2's DOA4_RPO_SIM (as --sim-1)")
+    ap.add_argument("--sim-3", help="copy 3's DOA4_RPO_SIM (as --sim-1; --copies 3)")
+    ap.add_argument("--rpo-rollback", help="every copy's DOA4_RPO_ROLLBACK (0 or 1; --rp online)")
+    ap.add_argument("--rpo-rollback-window", help="every copy's DOA4_RPO_ROLLBACK_WINDOW (0 to 8; --rp online)")
     ap.add_argument("--sim-seed", help="every copy's DOA4_RPO_SIM_SEED (0 to 999999999, no leading zero; --rp online)")
     ap.add_argument("--drop-end-acks", action="store_true",
                     help="every copy's DOA4_RPO_SIM_DROP_END_ACKS=1: each copy loses the first end acknowledgement it sends at "
@@ -2814,6 +2836,8 @@ def build_parser():
                          "np_runs) through tools/rpo_server.py before the copies and stop it after them; with --rp online "
                          f"each copy gets DOA4_RPO_SERVER={SERVER_ADDR}, DOA4_RPO_KEY=<its server.pub> and "
                          "DOA4_RPO_ALLOW_PRIVATE=1 (with --rp online or no --rp)")
+    ap.add_argument("--server-exe",
+                    help="prebuilt d4ro-server.exe passed as --exe to rpo_server.py start (skips go build)")
     ap.add_argument("--block-direct-copy",
                     help="real online Phase 6 Task 24b: the copy (1 or 2; 3 with --copies 3) that gets "
                          "DOA4_RPO_BLOCK_DIRECT=1 (it drops every DIRECT datagram it receives; needs --server-run-dir; the "

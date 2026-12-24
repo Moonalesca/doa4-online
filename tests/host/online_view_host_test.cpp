@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "../../src/doa4_doa2u_import_flow.h"
+#include "../../src/doa4_doa3_import_flow.h"
 #include "../../src/doa4_online_view.h"
 #include "../../src/net/np_rules.h"
 
@@ -1247,6 +1249,14 @@ static void TestReleasesPageUrl() {
   }
 }
 
+static void TestRepoPageUrl() {
+  CHECK_EQ(RepoPageUrl("dwreckgg/doa4-online"), "https://github.com/dwreckgg/doa4-online");
+  CHECK_EQ(RepoPageUrl("owner.1/repo_2-x"), "https://github.com/owner.1/repo_2-x");
+  for (const char* bad : {"", "noslash", "/repo", "owner/", "a/b/c", "a/b?x=1", "a/b&calc", "a/b c"}) {
+    CHECK_EQ(RepoPageUrl(bad), "");
+  }
+}
+
 // A code that arrives by the Paste buttons or Ctrl+V loses its whitespace (the user, 2026-11-11): spaces, tabs, line
 // breaks, other control characters, no-break space U+00A0, zero-width space U+200B, BOM U+FEFF; nothing else.
 static void TestCodeSpaces() {
@@ -1454,9 +1464,10 @@ static void TestRoomPingLines() {
   CHECK(doa4::np::rules::RoomAutoDelay(92) == 3 && doa4::np::rules::RoomAutoDelay(33) == 2 &&
         doa4::np::rules::RoomAutoDelay(25) == 1);
   const std::vector<std::pair<uint32_t, int>> rows = {{0, 1},   {1, 1},   {25, 1},   {33, 2},   {116, 4},
-                                                      {233, 7}, {246, 8}, {1000, 8}, {65535, 8}};
+                                                      {233, 7}, {246, 8}, {280, 8},  {281, 9},  {315, 9},
+                                                      {316, 10}, {347, 10}, {1000, 10}, {65535, 10}};
   for (const auto& [ms, frames] : rows) {
-    CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == frames);
+    CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == std::min(8, frames));
     CHECK(doa4::np::rules::RoomAutoDelay(int(ms)) == frames);
     In one;
     one.retail_room = true;
@@ -1465,6 +1476,18 @@ static void TestRoomPingLines() {
     CHECK(got.size() == 1);
     CHECK_EQ(got.empty() ? std::string() : got[0],
              "NINA: ping " + std::to_string(ms) + " ms, auto input delay = " + std::to_string(frames) + " frames");  // (c)
+  }
+  // Jitter-aware preview: ping shows median ms, auto input delay uses delay_ms (falling back to ms when nullopt)
+  {
+    In jitter;
+    jitter.retail_room = true;
+    jitter.room_pings = {{"WIFI", 221u, 260u}, {"WIRED", 221u, 223u}, {"FALLBACK", 221u, std::nullopt}};
+    const std::vector<std::string> want_j = {
+        "WIFI: ping 221 ms, auto input delay = 8 frames",
+        "WIRED: ping 221 ms, auto input delay = 7 frames",
+        "FALLBACK: ping 221 ms, auto input delay = 7 frames",
+    };
+    CHECK(Describe(jitter).room_ping_lines == want_j);
   }
   // (b) no value: no number and no delay, beside a member with 0 ms, whose 0 is a value
   in.room_pings = {{"NINA", std::nullopt}, {"ZERO", 0u}};
@@ -1497,6 +1520,302 @@ static void TestRoomPingLines() {
     bool found = false;
     for (const std::string* t : notes) found = found || t == &line;
     CHECK(!found);
+  }
+}
+
+// Task 9 (Review Focus #4): DOA2U <-> DOA3 mutual exclusion across Extras gates, Describe, QuitConfirmLines, and
+// RefuseRelaunch.
+static void TestDoa2uAndDoa3MutuallyExclusive() {
+  std::printf("-- TestDoa2uAndDoa3MutuallyExclusive\n");
+  static const char* const kD3Busy = "Wait for the DOA3 import to finish first.";
+  static const char* const kD3Unsupported = "The DOA3 import runs on Windows only for now.";
+  static const char* const kQuitD3 = "The DOA3 costume import will stop; it is offered again at the next start.";
+
+  // 1. Doa2uImportDisabledWhy disables DOA2U when DOA3 is busy.
+  {
+    Doa2uImportGate g;
+    g.flow = true;
+    g.windows = true;
+    g.lobby = true;
+    CHECK_EQ(Doa2uImportDisabledWhy(g), "");
+    g.doa3_import_busy = true;
+    CHECK_EQ(Doa2uImportDisabledWhy(g), kD3Busy);
+    g.vanilla = true;  // busy precedence stays ahead of vanilla / session / online / !lobby
+    CHECK_EQ(Doa2uImportDisabledWhy(g), kD3Busy);
+    g.busy = true;     // own busy stays ahead of other busy
+    CHECK_EQ(Doa2uImportDisabledWhy(g), kD2uBusy);
+  }
+
+  // 2. Doa3ImportDisabledWhy disables DOA3 when DOA2U is busy, plus all standard gates and precedence.
+  {
+    Doa3ImportGate ok;
+    ok.flow = true;
+    ok.windows = true;
+    ok.lobby = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(ok), "");
+
+    Doa3ImportGate match = ok;
+    match.lobby = false;
+    CHECK_EQ(Doa3ImportDisabledWhy(match), "Not in a record or replay run");
+    CHECK_EQ(Doa3ImportDisabledWhy(Doa3ImportGate{}), "no import in this build");
+    Doa3ImportGate dflt;
+    dflt.flow = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(dflt), "Not in a record or replay run");
+
+    Doa3ImportGate none = ok;
+    none.flow = false;
+    CHECK_EQ(Doa3ImportDisabledWhy(none), "no import in this build");
+    Doa3ImportGate linux_ = ok;
+    linux_.windows = false;
+    CHECK_EQ(Doa3ImportDisabledWhy(linux_), kD3Unsupported);
+    Doa3ImportGate busy = ok;
+    busy.busy = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(busy), kD3Busy);
+    Doa3ImportGate other_busy = ok;
+    other_busy.doa2u_import_busy = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(other_busy), kD2uBusy);
+    Doa3ImportGate vanilla = ok;
+    vanilla.vanilla = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(vanilla), "off: vanilla mode");
+    Doa3ImportGate session = ok;
+    session.session_locked = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(session), "Not during an online session");
+
+    int online_off = 0;
+    for (State s : {State::kHosting, State::kConnecting, State::kConnected, State::kStarting, State::kRestarting,
+                    State::kInSession}) {
+      for (bool host : {false, true}) {
+        const In in = Open(s, host);
+        Doa3ImportGate g = ok;
+        g.online = &in;
+        CHECK_EQ(Doa3ImportDisabledWhy(g), "online play is on: disconnect first");
+        ++online_off;
+      }
+    }
+    CHECK(online_off == 12);
+    const In reopened = Open(State::kOffline, true);
+    Doa3ImportGate r = ok;
+    r.online = &reopened;
+    CHECK_EQ(Doa3ImportDisabledWhy(r), "");
+
+    // Precedence: !flow -> !windows -> busy -> doa2u_import_busy -> vanilla -> session_locked -> online -> !lobby
+    Doa3ImportGate p1 = linux_;
+    p1.busy = true;
+    p1.doa2u_import_busy = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(p1), kD3Unsupported);
+    Doa3ImportGate p2 = busy;
+    p2.doa2u_import_busy = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(p2), kD3Busy);
+    Doa3ImportGate p3 = other_busy;
+    p3.vanilla = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(p3), kD2uBusy);
+    Doa3ImportGate p4 = vanilla;
+    p4.session_locked = true;
+    CHECK_EQ(Doa3ImportDisabledWhy(p4), "off: vanilla mode");
+    const In hosting = Open(State::kHosting, true);
+    Doa3ImportGate p5 = session;
+    p5.online = &hosting;
+    CHECK_EQ(Doa3ImportDisabledWhy(p5), "Not during an online session");
+  }
+
+  // 3. Describe(in): doa3_import_busy disables join_host_enabled with doa3_import::kBusyText, after doa2u_import_busy.
+  {
+    In in;
+    in.doa3_import_busy = true;
+    const View v = Describe(in);
+    CHECK(!v.join_host_enabled);
+    CHECK_EQ(v.join_host_note, kD3Busy);
+    CHECK(v.show_join && v.show_host && !v.show_restart);
+    CHECK(v.update_enabled);
+    CHECK(v.suits_import_enabled);
+    CHECK_EQ(TabLogLine(in, v), std::string("[doa4][NET] tab: offline start=0 leave=0 join_host=0 note=") + kD3Busy);
+
+    In d2 = in;
+    d2.doa2u_import_busy = true;
+    CHECK(!Describe(d2).join_host_enabled);
+    CHECK_EQ(Describe(d2).join_host_note, kD2uBusy);
+    In sb = in;
+    sb.suits_import_busy = true;
+    CHECK_EQ(Describe(sb).join_host_note, "The swimsuits are being imported.");
+    In ub = in;
+    ub.update_busy = true;
+    CHECK_EQ(Describe(ub).join_host_note, "An update is downloading.");
+    In sr = in;
+    sr.suits_restart_pending = true;
+    CHECK_EQ(Describe(sr).join_host_note, "Restart the game to use the new swimsuits online.");
+    In rp = in;
+    rp.restart_pending = true;
+    CHECK_EQ(Describe(rp).join_host_note, "Restart the game to finish the update.");
+    In rm = in;
+    rm.retail_room = true;
+    CHECK_EQ(Describe(rm).join_host_note, kRetailRoomText);
+  }
+
+  // 4. QuitConfirmLines: exact order session -> doa2u -> doa3 -> suits across all 16 combinations.
+  {
+    CHECK_EQ(std::string(kQuitDoa3ImportLine), kQuitD3);
+    const std::string s = "You will leave the online session.";
+    const std::string d2 = "The DOA2U costume import will stop; it is offered again at the next start.";
+    const std::string d3 = kQuitD3;
+    const std::string x = "The DOAX2 swimsuit import will stop; it is offered again at the next start.";
+    for (bool session_locked : {false, true}) {
+      for (bool doa2u_busy : {false, true}) {
+        for (bool doa3_busy : {false, true}) {
+          for (bool suits_busy : {false, true}) {
+            std::vector<std::string> want;
+            if (session_locked) want.push_back(s);
+            if (doa2u_busy) want.push_back(d2);
+            if (doa3_busy) want.push_back(d3);
+            if (suits_busy) want.push_back(x);
+            const std::vector<const char*> got =
+                QuitConfirmLines(session_locked, doa2u_busy, suits_busy, doa3_busy);
+            CHECK_EQ(std::to_string(got.size()), std::to_string(want.size()));
+            for (size_t i = 0; i < want.size(); ++i) {
+              CHECK_EQ(i < got.size() && got[i] ? std::string(got[i]) : std::string("<missing>"), want[i]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 5. RefuseRelaunch: refuses when DOA3 is busy, and keeps DOA2U precedence when both are busy.
+  {
+    std::string status = "unchanged";
+    std::vector<std::string> log;
+    auto sink = [&](const std::string& l) { log.push_back(l); };
+
+    CHECK(RefuseRelaunch(false, "restart", &status, sink, true));
+    CHECK_EQ(status, kD3Busy);
+    CHECK(log.size() == 1);
+    if (log.size() == 1) CHECK_EQ(log[0], "[doa4][DOA3-IMPORT] refused restart: the import is busy");
+
+    status = "unchanged";
+    log.clear();
+    CHECK(RefuseRelaunch(true, "restart", &status, sink, true));
+    CHECK_EQ(status, kD2uBusy);
+    CHECK(log.size() == 1);
+    if (log.size() == 1) CHECK_EQ(log[0], "[doa4][DOA2U-IMPORT] refused restart: the import is busy");
+
+    status = "unchanged";
+    log.clear();
+    CHECK(!RefuseRelaunch(false, "restart", &status, sink, false));
+    CHECK_EQ(status, "unchanged");
+    CHECK(log.empty());
+
+    CHECK(RefuseRelaunch(false, "restart", nullptr, {}, true));
+  }
+}
+
+// Task 9 (Review Focus #4): Dual-pending startup offer order — DOA2U runs first if both are due; first_run_shown or
+// !lobby suppresses both.
+static void TestDualPendingOffersDoa2uFirst() {
+  std::printf("-- TestDualPendingOffersDoa2uFirst\n");
+  CHECK(PickStartupImportOffer(true, true) == StartupOffer::kDoa2u);
+  CHECK(PickStartupImportOffer(false, true) == StartupOffer::kDoa3);
+  CHECK(PickStartupImportOffer(true, false) == StartupOffer::kDoa2u);
+  CHECK(PickStartupImportOffer(false, false) == StartupOffer::kNone);
+
+  for (const bool lobby : {false, true}) {
+    for (const bool d2u_pending : {false, true}) {
+      for (const bool d3_pending : {false, true}) {
+        for (const bool first_run_shown : {false, true}) {
+          const bool d2u_due = doa4::doa2u_import::DecideStartup(lobby, d2u_pending, first_run_shown).offer;
+          const bool d3_due = doa4::doa3_import::DecideStartup(lobby, d3_pending, first_run_shown).offer;
+          const StartupOffer got = PickStartupImportOffer(d2u_due, d3_due);
+          const StartupOffer want = (!lobby || first_run_shown) ? StartupOffer::kNone
+                                    : d2u_pending               ? StartupOffer::kDoa2u
+                                    : d3_pending                ? StartupOffer::kDoa3
+                                                                : StartupOffer::kNone;
+          CHECK(got == want);
+        }
+      }
+    }
+  }
+}
+
+// M3: rollback UI visibility/locking, in-session status line, and MatchBox rollback telemetry & log deduplication.
+static void TestRollbackViewAndMatchBox() {
+  std::printf("-- TestRollbackViewAndMatchBox\n");
+  // Plain build: rollback_supported=false -> hidden and disabled everywhere
+  {
+    const View plain = Describe(In{});
+    CHECK(!plain.show_rollback);
+    CHECK(!plain.rollback_enabled);
+  }
+  // Rollback build: shown always; enabled offline/hosting/connecting/connected, locked in starting/restarting/session
+  for (State s : {State::kOffline, State::kHosting, State::kConnecting, State::kConnected}) {
+    In in = Open(s, true);
+    in.rollback_supported = true;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(v.rollback_enabled);
+  }
+  for (State s : {State::kStarting, State::kRestarting, State::kInSession}) {
+    In in = Open(s, true);
+    in.rollback_supported = true;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(!v.rollback_enabled);
+  }
+  {
+    In in;
+    in.rollback_supported = true;
+    in.in_session = true;
+    in.lobby.is_host = true;
+    in.delay = 1;
+    in.ping_ms = 60.0f;
+    in.rollback_window = 8;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(!v.rollback_enabled);
+    CHECK_EQ(v.status_line, "In an online session as the host - delay 1 frame (17 ms), ping 60 ms, rollback 8f");
+    in.rollback_window = 0;
+    CHECK_EQ(Describe(in).status_line, "In an online session as the host - delay 1 frame (17 ms), ping 60 ms");
+  }
+  // DescribeMatchBox: rollback_window=0 unchanged; > 0 appends "   Rollback D/Wf"
+  {
+    MatchBoxIn m;
+    m.on = true;
+    m.in_session = true;
+    m.fight_state = 2;
+    m.delay = 1;
+    m.ping_ms = 100u;
+    m.rollback_window = 0;
+    m.rollback_depth = 3;
+    CHECK_EQ(DescribeMatchBox(m).text, "Ping 100 ms   Delay 1 frame");
+    m.rollback_window = 8;
+    CHECK_EQ(DescribeMatchBox(m).text, "Ping 100 ms   Delay 1 frame   Rollback 3/8f");
+    m.ping_ms = std::nullopt;
+    m.rollback_depth = 0;
+    CHECK_EQ(DescribeMatchBox(m).text, "Delay 1 frame   Rollback 0/8f");
+  }
+  // MatchBoxLogLine: logs rb=8 once, ignores rollback_depth jitter, keeps legacy format when rollback_window==0
+  {
+    MatchBoxLog log;
+    MatchBoxIn m;
+    m.on = true;
+    m.in_session = true;
+    m.fight_state = 2;
+    m.delay = 1;
+    m.ping_ms = 100u;
+    m.rollback_window = 8;
+    m.rollback_depth = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=100 rb=8");
+    m.rollback_depth = 3;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_depth = 8;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_depth = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_window = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=100");
+    m.fight_state = 1;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: hidden");
+    m.fight_state = 2;
+    m.rollback_window = 6;
+    m.ping_ms = std::nullopt;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=none rb=6");
   }
 }
 
@@ -1546,7 +1865,11 @@ int main() {
   TestReleaseNotesButton();
   TestUnwrappedNotes();
   TestReleasesPageUrl();
+  TestRepoPageUrl();
   TestQuitConfirmLines();
+  TestDoa2uAndDoa3MutuallyExclusive();
+  TestDualPendingOffersDoa2uFirst();
+  TestRollbackViewAndMatchBox();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -21,8 +21,10 @@
 #include "../../src/retail/rp_session.h"
 #include "../../src/retail/rpo_addr.h"
 #include "../../src/retail/rpo_carrier.h"  // match-wait Task 8a: the carrier's counters
+#include "../../src/retail/rpo_conn_type.h"
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
 #include "../../src/retail/rpo_live.h"
+#include "../../src/retail/rpo_max_ping.h"
 #include "../../src/retail/rpo_net.h"
 
 #include <atomic>
@@ -1020,23 +1022,24 @@ static void JoinAndMembers() {
   CHECK(WaitUntil([&] { Frame(2310); return live::Counters().rooms_gone == 2; }, 500));
   for (uint32_t t = 2320; t <= 2400; t += 10) Frame(t);
   QuietMs(150);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && live::Counters().rejoins == 0);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && fake.received_of(wire::kTypeRoomRejoin).empty() &&
+        live::Counters().rejoins == 0);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
   fake.PushRoomGone(live::SidBytes(kRoomSid), 1);
   CHECK(WaitUntil([&] { Frame(2500); return live::Counters().rooms_gone == 3; }, 500));
   CHECK(g_log.Holds("rooms: room gone 44556677 reason 1"));
   CHECK(live::Counters().rejoins == 1);  // the re-join went out in the same Frame as the drain (OnFrame step 6)
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 1; }, 500));
   {
-    const auto got = fake.received_of(wire::kTypeRoomJoin);
-    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
-    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+    const auto got = fake.received_of(wire::kTypeRoomRejoin);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomRejoin(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && m->token == Tok77());
   }
   // the fake answers ROOM_JOINED status 0: the re-join stops; later Frames send no more
   CHECK(WaitUntil([&] { Frame(2600); return g_log.Holds("rooms: re-join answered 0: stopped"); }, 500));
   for (uint32_t t = 2700; t <= 2700 + 2 * live::kRejoinMs; t += 500) Frame(t);
   QuietMs(150);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2 && live::Counters().rejoins == 1);
+  CHECK(fake.received_of(wire::kTypeRoomRejoin).size() == 1 && live::Counters().rejoins == 1);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
   CHECK(gate::RetailOnly());  // Task 21: two ROOM_GONEs and a re-join change nothing
   // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
@@ -1446,17 +1449,17 @@ static void ReSignIn(uint8_t stop_status) {
   CHECK(live::FinishJoin(t) == 0);
   Frame(1001);
   CHECK(live::Counters().set_tickets == 0 && live::Counters().rejoins == 0);
-  fake.AnswerNext(wire::kTypeRoomJoin, 3);  // the server lost the room (Go rooms.go:299)
-  fake.AnswerNext(wire::kTypeRoomJoin, stop_status);
+  fake.AnswerNext(wire::kTypeRoomRejoin, 3);  // the server lost the room (Go rooms.go:299)
+  fake.AnswerNext(wire::kTypeRoomRejoin, stop_status);
   fake.CloseConn();
   CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
   Frame(2000);
   CHECK(live::Counters().set_tickets == 1 && live::Counters().rejoins == 1);
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 1; }, 500));
   {
-    const auto got = fake.received_of(wire::kTypeRoomJoin);
-    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
-    CHECK(m && m->sid == live::SidBytes(kRoomSid) && got[1].conn == 2);
+    const auto got = fake.received_of(wire::kTypeRoomRejoin);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomRejoin(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && m->token == Tok77() && got[0].conn == 2);
   }
   QuietMs(100);
   Frame(2001);  // the status 3 taken: still re-joining
@@ -1464,14 +1467,14 @@ static void ReSignIn(uint8_t stop_status) {
   CHECK(live::Counters().rejoins == 1);
   Frame(7000);  // 5000 after the last
   CHECK(live::Counters().rejoins == 2);
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 3; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 2; }, 500));
   CHECK(WaitUntil([&] { Frame(7001); return g_log.Holds("rooms: re-join answered " + std::to_string(stop_status) + ": stopped"); }, 500));
   Frame(12000);
   Frame(17000);
   Frame(30000);
   CHECK(live::Counters().rejoins == 2);
   QuietMs(60);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 3);
+  CHECK(fake.received_of(wire::kTypeRoomRejoin).size() == 2);
   live::ResetForTest();
 }
 
@@ -2091,8 +2094,8 @@ static void RoomPingsRows() {
     }, 500));
   };
   push({M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)}, 2);
-  // (a) the other member, our own number left out, with the carrier's median
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", 92u}}));
+  // (a) the other member, our own number left out, with the carrier's median and delay_ms
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", 92u, 92u}}));
   {  // (g) no log line per call: 20 calls give fewer than 20 lines (other threads may log a line or two meanwhile)
     g_log.Take();
     for (int n = 0; n < 20; ++n) live::RoomPings();
@@ -2100,19 +2103,19 @@ static void RoomPingsRows() {
   }
   // (b) a member with no value yet: no number
   seam({}, 40);
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt, std::nullopt}}));
   // (f) the seam holds only the server's round trip: no sum (PingFor's kServerSum), and no read of the carrier either
   live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt, std::nullopt}}));
   // (e) the cap
   seam({{kHostNumber, 100000}}, std::nullopt);
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", live::kMaxPingMs}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", live::kMaxPingMs, live::kMaxPingMs}}));
   // (c) our own number in the MIDDLE, B above A: the MEMBERS order, never a sort, never "skip the first"
   seam({{0x0A0B0E, 50}, {0x0A0B0D, 60}}, std::nullopt);
   push({M(0x0A0B0E, "BEE", 0), M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 3);
-  CHECK(live::RoomPings() == (Got{{0x0A0B0E, "BEE", 50u}, {0x0A0B0D, "AYE", 60u}}));
+  CHECK(live::RoomPings() == (Got{{0x0A0B0E, "BEE", 50u, 50u}, {0x0A0B0D, "AYE", 60u, 60u}}));
   push({M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 2);  // B left: its entry is gone
-  CHECK(live::RoomPings() == (Got{{0x0A0B0D, "AYE", 60u}}));
+  CHECK(live::RoomPings() == (Got{{0x0A0B0D, "AYE", 60u, 60u}}));
   // (d) the room ended (the host's delete): nothing, whatever the seam says
   live::Report(*live::ReportTypeFor(0x000B0011), sid);
   CHECK(live::CurrentSid() == 0 && live::RoomPings().empty());
@@ -2132,7 +2135,8 @@ static void RoomPingsCarrier() {
   HostWithJoiner(fake, 1000);
   {
     const std::vector<live::RoomPing> first = live::RoomPings();
-    CHECK(first.size() == 1 && first[0].number == kHostNumber && !first[0].ms.has_value());
+    CHECK(first.size() == 1 && first[0].number == kHostNumber && !first[0].ms.has_value() &&
+          !first[0].delay_ms.has_value());
   }
   std::vector<live::RoomPing> got;
   bool have = false;
@@ -2144,12 +2148,13 @@ static void RoomPingsCarrier() {
     }, 250);
   }
   CHECK(have);
-  CHECK(have && got[0].name == "JOINER" && *got[0].ms < 1000);
+  CHECK(have && got[0].name == "JOINER" && *got[0].ms < 1000 && got[0].delay_ms.has_value() &&
+        *got[0].delay_ms >= *got[0].ms && *got[0].delay_ms < 1000);
   // with a seam set (only the server's value) the carrier is not read, though it holds a median here
   live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
   {
     const std::vector<live::RoomPing> seamed = live::RoomPings();
-    CHECK(seamed.size() == 1 && !seamed[0].ms.has_value());
+    CHECK(seamed.size() == 1 && !seamed[0].ms.has_value() && !seamed[0].delay_ms.has_value());
   }
   live::SetPingsForTest({}, {});
   live::ResetForTest();
@@ -2531,6 +2536,1955 @@ static void CatalogHostVsNonHostLeaveReport() {
   live::ResetForTest();
 }
 
+// Host migration (Task 5): happy-path ROOM_CLAIM keeps room, token, carrier, and peer catalog intact,
+// promotes Hosting()=true, updates gate_host=true (R105), and sends QoS heartbeats.
+static void ClaimHappyPathAndCatalogSurvival() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  const uint32_t peer_c = kHostNumber + 1;
+  const cat::Catalog peer_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xEE);
+
+  // Join kRoomSid with host kHostNumber and peer peer_c.
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0 && !live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+
+  wire::Members initial;
+  initial.sid = live::SidBytes(kRoomSid);
+  initial.token = Tok77();
+  initial.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0), M(peer_c, "PEER", 0)};
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), peer_c, cat::Encode(peer_cat)});
+  fake.PushMembers(initial);
+  CHECK(WaitUntil([&] {
+    Frame(1005);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 3 && live::AnyRemoteOutfits();
+  }, 500));
+
+  // Host leaves cleanly -> hostless MEMBERS arrives (kHostNumber removed, peer_c remains with flags=0).
+  wire::Members absent;
+  absent.sid = live::SidBytes(kRoomSid);
+  absent.token = Tok77();
+  absent.members = {M(0x010203, "ME", 0), M(peer_c, "PEER", 0)};
+  fake.PushMembers(absent);
+  CHECK(WaitUntil([&] {
+    Frame(1010);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2 && m->members[0].flags == 0;
+  }, 500));
+  CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+
+  // Script server to answer ROOM_CLAIM with MEMBERS(self host=1) + ROOM_CREATED(0, same token).
+  std::atomic<int> claim_seen{0};
+  fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type == wire::kTypeRoomClaim) {
+      const auto cl = wire::DecodeRoomClaim(r.body);
+      if (cl && live::SidValue(cl->sid) == kRoomSid) {
+        ++claim_seen;
+        wire::Members promoted;
+        promoted.sid = live::SidBytes(kRoomSid);
+        promoted.token = Tok77();
+        promoted.members = {M(0x010203, "ME", 1), M(peer_c, "PEER", 0)};
+        wire::RoomCreated rc;
+        rc.req = r.seq;
+        rc.status = 0;
+        rc.token = Tok77();
+        return {{wire::kTypeMembers, wire::Encode(promoted)}, {wire::kTypeRoomCreated, wire::Encode(rc)}};
+      }
+    }
+    if (r.type == wire::kTypeRoomHeartbeat) {
+      return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+    }
+    return {};
+  });
+
+  At(1020);
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7777, 0x8888, kRoomSid);
+  CHECK(call.ticket != 0 && call.host && call.sid == kRoomSid && call.claim_orig_sid == kRoomSid && !call.left_previous);
+  CHECK(live::CurrentSid() == kRoomSid && !live::Hosting());  // still a member while claim is in flight
+  CHECK(live::MemberCatalogCopy(peer_c).has_value());         // catalog NOT cleared
+
+  CHECK(WaitUntil([&] {
+    Frame(1030);
+    return live::Ready(call.ticket);
+  }, 500));
+  CHECK(claim_seen.load() == 1);
+  const auto gc = live::GameCreate(call.ticket);
+  CHECK(gc && gc->sid == kRoomSid && !gc->left_previous && gc->claim_orig_sid == kRoomSid);
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  CHECK(live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+  CHECK(live::Counters().claims == 1 && live::Counters().claim_fallbacks == 0);
+  CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+  const auto cur_m = live::CurrentMembers();
+  CHECK(cur_m && cur_m->members.size() == 2 && cur_m->members[0].flags == 1);
+
+  // R105: remote leave while hosting keeps room & gate ON.
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+
+  // KeepHostedQos triggers immediate heartbeat carrying new QoS.
+  const Bytes qos = {0xAA, 0xBB, 0xCC};
+  CHECK(live::KeepHostedQos(kRoomSid, qos));
+  const uint32_t hb_before = live::Counters().heartbeats;
+  Frame(1040);
+  CHECK(live::Counters().heartbeats == hb_before + 1);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomHeartbeat) >= 1; }, 500));
+  live::ResetForTest();
+}
+
+// Host migration race (0x0B beats ROOM_DELETE): StatusRefused(2) + ACK 7 retry on new hostless MEMBERS
+// or kClaimRetryMs, and MaxPerAddr does NOT tight-loop when members_gen did not advance (Review Focus #2).
+static void ClaimRaceRetryAndNoTightLoop() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+
+  // First push: host still present.
+  wire::Members with_host;
+  with_host.sid = live::SidBytes(kRoomSid);
+  with_host.token = Tok77();
+  with_host.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0)};
+  fake.PushMembers(with_host);
+  CHECK(WaitUntil([&] {
+    Frame(1005);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2 && m->members[0].flags == 1;
+  }, 500));
+
+  // Attempt 1 -> StatusRefused(2), Attempt 2 -> ACK 7 (rate limited), Attempt 3 -> success.
+  std::atomic<int> attempt{0};
+  fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type == wire::kTypeRoomClaim) {
+      const int n = ++attempt;
+      if (n == 1) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+      }
+      if (n == 2) {
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 7})}};
+      }
+      return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+    }
+    return {};
+  });
+
+  At(1020);
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x1111, 0x2222, kRoomSid);
+  CHECK(call.ticket != 0);
+  // Wait for attempt 1 reply to be processed -> enters kWaitRetry (NOT Ready yet).
+  CHECK(WaitUntil([&] {
+    Frame(1030);
+    return attempt.load() == 1 && !live::Ready(call.ticket);
+  }, 500));
+  // Push hostless MEMBERS (advances members_gen) -> immediate retry #2 without waiting 150ms!
+  wire::Members absent;
+  absent.sid = live::SidBytes(kRoomSid);
+  absent.token = Tok77();
+  absent.members = {M(0x010203, "ME", 0)};
+  fake.PushMembers(absent);
+  CHECK(WaitUntil([&] {
+    Frame(1040);
+    return attempt.load() == 2;
+  }, 500));
+  // Attempt 2 got ACK 7 while hostless MEMBERS is ALREADY present (members_gen unchanged):
+  // stepping 10 frames within < 150ms MUST NOT tight-loop (Review Focus #2)!
+  CHECK(WaitUntil([&] {
+    Frame(1050);
+    return !live::Ready(call.ticket);
+  }, 500));
+  QuietMs(40);
+  for (uint32_t t = 1060; t < 1180; t += 16) Frame(t);
+  QuietMs(40);
+  CHECK(attempt.load() == 2);
+  // Once kClaimRetryMs (150ms) elapses, retry #3 fires and succeeds!
+  CHECK(WaitUntil([&] {
+    Frame(1220);
+    return live::Ready(call.ticket);
+  }, 500));
+  CHECK(attempt.load() == 3);
+  CHECK(live::Counters().claim_retries == 2);
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting() && live::CurrentSid() == kRoomSid);
+  live::ResetForTest();
+}
+
+// Fallback paths: StatusNoRoom(3) falls back immediately without ROOM_LEAVE; repeated StatusRefused(2)
+// past kClaimRetryWindowMs posts ROOM_LEAVE and falls back to ROOM_CREATE(fallback_sid).
+static void ClaimFallbackOnNoRoomAndTimeout() {
+  // 1. StatusNoRoom(3) -> immediate fallback to fresh ROOM_CREATE without ROOM_LEAVE.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+
+    std::atomic<int> creates{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 3, {}})}};
+      }
+      if (r.type == wire::kTypeRoomCreate) {
+        ++creates;
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const uint64_t want_fb = session::SessionId(0x9999);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x9999, 0x1234, kRoomSid);
+    CHECK(call.ticket != 0);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return live::Ready(call.ticket);
+    }, 500));
+    CHECK(creates.load() == 1);
+    CHECK(fake.count_type(wire::kTypeRoomLeave) == 0);
+    const auto gc = live::GameCreate(call.ticket);
+    CHECK(gc && gc->sid == want_fb && gc->left_previous && gc->claim_orig_sid == kRoomSid);
+    CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting() && live::CurrentSid() == want_fb);
+    CHECK(live::Counters().claim_fallbacks == 1);
+    live::ResetForTest();
+  }
+  // 2. Repeated StatusRefused(2) past kClaimRetryWindowMs (1500ms) -> posts ROOM_LEAVE and falls back.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(2000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+      }
+      if (r.type == wire::kTypeRoomCreate) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      if (r.type == wire::kTypeRoomLeave) {
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      }
+      return {};
+    });
+
+    At(2020);
+    const uint64_t want_fb = session::SessionId(0x8888);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x8888, 0x5678, kRoomSid);
+    CHECK(call.ticket != 0);
+    // Let first refusal arrive, then jump past kClaimRetryWindowMs (2020 + 1500 = 3520).
+    CHECK(WaitUntil([&] {
+      Frame(2030);
+      return fake.count_type(wire::kTypeRoomClaim) >= 1;
+    }, 500));
+    QuietMs(30);
+    Frame(2040);
+    CHECK(WaitUntil([&] {
+      Frame(3600);
+      return live::Ready(call.ticket);
+    }, 500));
+    CHECK(fake.count_type(wire::kTypeRoomLeave) == 1);
+    CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting() && live::CurrentSid() == want_fb);
+    live::ResetForTest();
+  }
+}
+
+// Review Focus #4: if another BeginJoin moves r.sid while ROOM_CLAIM is in kWaitRetry,
+// fallback MUST abort cleanly without submitting ROOM_CREATE or clobbering r.sid.
+static void ClaimFallbackAbortsIfSidMoved() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+
+  fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type == wire::kTypeRoomClaim) {
+      return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+    }
+    return {};
+  });
+
+  At(1020);
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x4444, 0x5555, kRoomSid);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] {
+    Frame(1030);
+    return fake.count_type(wire::kTypeRoomClaim) == 1;
+  }, 500));
+  QuietMs(30);
+  Frame(1040);  // enters kWaitRetry
+
+  // Another room join moves r.sid to kOtherSid.
+  const uint64_t kOtherSid = 0x8000000000000099ull;
+  const uint32_t jt2 = live::BeginJoin(kOtherSid);
+  CHECK(jt2 != 0 && live::CurrentSid() == kOtherSid);
+  Frame(1050);
+  CHECK(live::Ready(call.ticket));
+  CHECK(live::FinishGameCreate(call.ticket) == live::kRefusedResult);
+  CHECK(live::CurrentSid() == kOtherSid);
+  CHECK(fake.count_type(wire::kTypeRoomCreate) == 0);
+  live::Abandon(jt2);
+  live::ResetForTest();
+
+  // 2. Overlapping ROOM_CLAIM on the same sid: claim #1 succeeds and promotes r.hosting = true
+  //    (r.member = false); claim #2 falling back must NOT clobber the live hosted room or
+  //    submit a fresh ROOM_CREATE. Also BeginClaim rejects fallback_sid == 0.
+  {
+    FakeServer fake2({});
+    CHECK(fake2.Start());
+    GateFresh();
+    CHECK(StartOnline(fake2));
+    CHECK(live::BeginClaim(kRoomSid, 0, doa4::rp::meet::Record{{"host", "3"}}, {}, 4, 0) == 0);
+
+    At(1000);
+    const uint32_t jt_ov = live::BeginJoin(kRoomSid);
+    CHECK(jt_ov != 0 && WaitUntil([&] { return live::Ready(jt_ov); }, 500));
+    CHECK(live::FinishJoin(jt_ov) == 0);
+
+    std::atomic<int> claim_n{0};
+    fake2.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        if (++claim_n == 1) {
+          return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+        }
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall c1 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6001, 0x7001, kRoomSid);
+    const live::CreateCall c2 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6002, 0x7002, kRoomSid);
+    CHECK(c1.ticket != 0 && c2.ticket != 0);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return live::Ready(c1.ticket) && claim_n.load() == 2;
+    }, 500));
+    CHECK(live::FinishGameCreate(c1.ticket) == 0);
+    CHECK(live::CurrentSid() == kRoomSid && live::Hosting());
+
+    // Advance so c2 (now in kWaitRetry or handling its refusal) attempts transition_to_fallback.
+    CHECK(WaitUntil([&] {
+      Frame(1040);
+      return live::Ready(c2.ticket);
+    }, 500));
+    CHECK(live::FinishGameCreate(c2.ticket) == live::kRefusedResult);
+    CHECK(live::CurrentSid() == kRoomSid && live::Hosting());
+    CHECK(fake2.count_type(wire::kTypeRoomCreate) == 0);
+    CHECK(fake2.count_type(wire::kTypeRoomLeave) == 0);
+    CHECK(live::Counters().claim_fallbacks == 0);
+    live::ResetForTest();
+  }
+}
+
+// Review Focus #3 + Step 7 + UndeliveredCreate + EvictedHost ACK 6:
+static void ClaimAbandonUndeliveredAndEvictedAck6() {
+  // 1. Abandon AFTER OnFrame consumed ROOM_CREATED(0) -> immediate ROOM_DELETE + gate OFF.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && gate::InRoom());
+
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x1010, 0x2020, kRoomSid);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return live::Ready(call.ticket);
+    }, 500));
+    live::Abandon(call.ticket);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomDelete) == 1; }, 500));
+    CHECK(live::Counters().late_deleted == 1);
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+    live::ResetForTest();
+  }
+  // 2. Abandon in-flight retried claim -> late ROOM_CREATED(0) in Step 7 (past call_ms+kExpireMs
+  //    but within sub_call_ms+kExpireMs) posts ROOM_DELETE and turns gate OFF.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && gate::InRoom());
+
+    std::atomic<int> claim_n{0};
+    std::atomic<uint32_t> seq2{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        if (++claim_n == 1) {
+          return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+        }
+        seq2.store(r.seq);
+        return {};  // hold attempt #2
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x3030, 0x4040, kRoomSid);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return claim_n.load() == 1;
+    }, 500));
+    QuietMs(30);
+    Frame(1040);  // enters kWaitRetry
+    // Trigger retry #2 at t = 1500 (sub_call_ms = 1500, call_ms = 1020); handler holds its reply.
+    CHECK(WaitUntil([&] {
+      Frame(1500);
+      return claim_n.load() == 2 && seq2.load() != 0;
+    }, 500));
+    // Abandon while attempt #2 is waiting: stays in kRoomSid until late reply arrives.
+    live::Abandon(call.ticket);
+    CHECK(live::CurrentSid() == kRoomSid && gate::InRoom());
+    // Send attempt #2's late reply at t = 9200 (> call_ms+8000 = 9020, but < sub_call_ms+8000 = 9500!).
+    fake.SendFrame(wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{seq2.load(), 0, Tok77()}));
+    CHECK(WaitUntil([&] {
+      Frame(9200);
+      return fake.count_type(wire::kTypeRoomDelete) == 1;
+    }, 500));
+    CHECK(live::Counters().late_deleted == 1 && live::CurrentSid() == 0 && !gate::InRoom());
+    live::ResetForTest();
+  }
+  // 3. UndeliveredCreate after claim success posts ROOM_DELETE and turns gate OFF;
+  //    evicted host receiving heartbeat ACK 6 does NOT recreate (unlike ACK 3).
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      if (r.type == wire::kTypeRoomHeartbeat) {
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 6})}};  // StatusNotHost
+      }
+      return {};
+    });
+    At(1020);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x5050, 0x6060, kRoomSid);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return live::Ready(call.ticket);
+    }, 500));
+    CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+    // Heartbeat at +5000 gets ACK 6 (StatusNotHost): must NOT recreate!
+    Frame(6040);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomHeartbeat) == 1; }, 500));
+    QuietMs(40);
+    Frame(6050);
+    CHECK(live::Counters().recreates == 0 && fake.count_type(wire::kTypeRoomCreate) == 0);
+    // UndeliveredCreate cleans up claimed room.
+    live::UndeliveredCreate(call.ticket);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomDelete) == 1; }, 500));
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+    live::ResetForTest();
+  }
+}
+
+// Regression test for DOA4 host migration self-disconnect:
+// During promotion, DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+// XSessionCreate(HOST). While ROOM_CLAIM for kRoomSid is held (in kClaiming or kWaitRetry), ClaimingSid(kRoomSid)
+// must be true and live::Report(kTypeRoomLeave, kRoomSid) must NOT post ROOM_LEAVE, must NOT clear the room/gate/
+// catalog/carrier, and must allow the in-flight/retrying ROOM_CLAIM to complete successfully.
+// Explicit kTypeRoomDelete must still tear down the room, and after Abandon/Finish, ClaimingSid becomes false and
+// normal leaves work again.
+static void ClaimIgnoresLeaveWhileInFlight() {
+  namespace cat = doa4::rpo::catalog;
+  // 1. Leave during kClaiming and kWaitRetry is suppressed; claim completes cleanly.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    const uint32_t peer_c = 0x0A0B0D;
+    const cat::Catalog peer_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xCC);
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && !live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(!live::ClaimingSid(kRoomSid));
+    CHECK(!live::ClaimingSid(0));
+
+    wire::Members absent;
+    absent.sid = live::SidBytes(kRoomSid);
+    absent.token = Tok77();
+    absent.members = {M(0x010203, "ME", 0), M(peer_c, "PEER", 0)};
+    fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), peer_c, cat::Encode(peer_cat)});
+    fake.PushMembers(absent);
+    CHECK(WaitUntil([&] {
+      Frame(1005);
+      const auto m = live::CurrentMembers();
+      return m && m->members.size() == 2 && live::MemberCatalogCopy(peer_c).has_value();
+    }, 500));
+
+    std::atomic<int> claim_n{0};
+    std::atomic<uint32_t> held_seq{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        const int n = ++claim_n;
+        if (n == 1) {
+          held_seq.store(r.seq);
+          return {};  // hold attempt #1 so leave arrives while in kClaiming
+        }
+        wire::Members promoted;
+        promoted.sid = live::SidBytes(kRoomSid);
+        promoted.token = Tok77();
+        promoted.members = {M(0x010203, "ME", 1), M(peer_c, "PEER", 0)};
+        return {{wire::kTypeMembers, wire::Encode(promoted)},
+                {wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7171, 0x8181, kRoomSid);
+    CHECK(call.ticket != 0);
+    CHECK(WaitUntil([&] { return held_seq.load() != 0; }, 500));
+    CHECK(live::ClaimingSid(kRoomSid));
+    CHECK(!live::ClaimingSid(0x8099999999999999ull));
+
+    // Leave arrives in the same frame while ROOM_CLAIM attempt #1 is in flight (kClaiming).
+    g_log.Take();
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(live::CurrentSid() == kRoomSid && !live::Hosting() && gate::InRoom());
+    CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+    const auto lines1 = g_log.Take();
+    CHECK(AnyHolds(lines1, "rooms: leave ignored while claiming "));
+    CHECK(!AnyHolds(lines1, "gate: retail only off"));
+
+    // Reply attempt #1 with StatusRefused(2) -> transitions to kWaitRetry.
+    fake.SendFrame(wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{held_seq.load(), 2, {}}));
+    CHECK(WaitUntil([&] {
+      Frame(1040);
+      return !live::Ready(call.ticket);
+    }, 500));
+    QuietMs(30);
+    Frame(1050);
+    CHECK(live::ClaimingSid(kRoomSid));
+
+    // Leave arriving during kWaitRetry is also suppressed.
+    g_log.Take();
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(AnyHolds(g_log.Take(), "rooms: leave ignored while claiming "));
+
+    // After kClaimRetryMs (150ms), attempt #2 fires and succeeds!
+    CHECK(WaitUntil([&] {
+      Frame(1250);
+      return live::Ready(call.ticket);
+    }, 500));
+    CHECK(claim_n.load() == 2);
+    CHECK(fake.count_type(wire::kTypeRoomLeave) == 0);
+    CHECK(live::FinishGameCreate(call.ticket) == 0);
+    CHECK(!live::ClaimingSid(kRoomSid));
+    CHECK(live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+    live::ResetForTest();
+  }
+  // 2. Explicit ROOM_DELETE is NOT suppressed during a held claim; after Abandon, normal ROOM_LEAVE works again.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && gate::InRoom());
+
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) return {};  // hold reply
+      if (r.type == wire::kTypeRoomJoin) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall c1 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7272, 0x8282, kRoomSid);
+    CHECK(c1.ticket != 0 && live::ClaimingSid(kRoomSid));
+    // Abandon clears ClaimingSid -> subsequent leave proceeds normally.
+    live::Abandon(c1.ticket);
+    CHECK(!live::ClaimingSid(kRoomSid));
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLeave) == 1; }, 500));
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+
+    // Re-join, start another held claim, and send explicit ROOM_DELETE -> must NOT be suppressed.
+    At(1100);
+    const uint32_t jt2 = live::BeginJoin(kRoomSid);
+    CHECK(jt2 != 0 && WaitUntil([&] { return live::Ready(jt2); }, 500));
+    CHECK(live::FinishJoin(jt2) == 0 && gate::InRoom());
+    At(1120);
+    const live::CreateCall c2 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7373, 0x8383, kRoomSid);
+    CHECK(c2.ticket != 0 && live::ClaimingSid(kRoomSid));
+    live::Report(wire::kTypeRoomDelete, kRoomSid);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomDelete) == 1; }, 500));
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+    live::Abandon(c2.ticket);
+    live::ResetForTest();
+  }
+}
+
+// ---- Friends, Presence & Invites (Task 7) ----
+
+static void LookupFailureDoesNotQueueNotify() {
+  struct Case {
+    uint8_t status;
+    uint8_t flags;
+    uint8_t pub_slots;
+    uint8_t priv_slots;
+    uint8_t filled_pub;
+    uint8_t filled_priv;
+    uint8_t effective_cap;
+    const char* want_notice;
+  };
+  const Case cases[] = {
+      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 2, 4, "That lobby is full."},
+      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 0, 4, "That lobby has private slots only."},
+      {wire::kRoomLookupStatusFull, wire::kLookupFlagHasInvite, 2, 2, 2, 0, 4, "That lobby is full."},
+      {wire::kRoomLookupStatusInviteOnly, wire::kLookupFlagInviteOnly, 2, 2, 1, 0, 4, "That lobby is invite-only."},
+      {wire::kRoomLookupStatusNoRoom, 0, 0, 0, 0, 0, 0, "That lobby is no longer open."},
+  };
+  for (const Case& tc : cases) {
+    FakeServer fake({});
+    wire::RoomLookupResult fail_res;
+    fail_res.status = tc.status;
+    fail_res.flags = tc.flags;
+    fail_res.pub_slots = tc.pub_slots;
+    fail_res.priv_slots = tc.priv_slots;
+    fail_res.filled_pub = tc.filled_pub;
+    fail_res.filled_priv = tc.filled_priv;
+    fail_res.effective_cap = tc.effective_cap;
+    fake.set_room_lookup_result(fail_res);
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLookup) == 1; }, 500));
+    CHECK(WaitUntil([&] {
+      live::PollFriends();
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    std::array<uint8_t, doa4::rpo::friends::kXInviteInfoSize> info{};
+    CHECK(!live::TakePendingInviteInfo(&info));
+    wire::RoomEntry entry;
+    CHECK(!live::PeekPendingInviteRoom(kRoomSid, &entry));
+    const doa4::rpo::friends::Snapshot snap = live::FriendsSnapshot();
+    CHECK(snap.notice_is_error && snap.notice_text == tc.want_notice);
+    live::ResetForTest();
+  }
+}
+
+// I-1: FinishSearch preserves the server's authoritative live public/private slot breakdown
+// when filled_public + filled_private == entry.filled, and falls back to public-first fill
+// when the record carries static/stale counts.
+static void SearchPreservesLivePublicPrivateSlotBreakdown() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  std::vector<wire::RoomEntry> rooms;
+  std::mutex rooms_mu;
+  fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type != wire::kTypeRoomSearch) return FakeServer::DefaultReply(r);
+    std::lock_guard<std::mutex> l(rooms_mu);
+    return {{wire::kTypeRoomList, wire::Encode(wire::RoomList{r.seq, rooms})}};
+  });
+  CHECK(StartOnline(fake));
+
+  session::CreateRequest mixed_req = HostCreate();
+  mixed_req.public_slots = 2;
+  mixed_req.private_slots = 2;
+
+  // Live server record: pub=2, priv=2, filled_public=1, open_public=1, filled_private=1, open_private=1, entry.filled=2
+  doa4::rp::meet::Record live_rec = session::SessionRecord(int(kHostNumber), mixed_req, 11, SomeSettings());
+  live_rec["filled_public"] = "1";
+  live_rec["open_public"] = "1";
+  live_rec["filled_private"] = "1";
+  live_rec["open_private"] = "1";
+  wire::RoomEntry live_entry = Entry(0x80000000000000A1ull, kHostNumber, wire::EncodeRecord(live_rec));
+  live_entry.filled = 2;
+  live_entry.total = 4;
+
+  // Static/legacy record: filled_public=0, open_public=2, filled_private=0, open_private=2, entry.filled=2
+  doa4::rp::meet::Record static_rec = session::SessionRecord(int(kHostNumber), mixed_req, 12, SomeSettings());
+  wire::RoomEntry static_entry = Entry(0x80000000000000A2ull, kHostNumber, wire::EncodeRecord(static_rec));
+  static_entry.filled = 2;
+  static_entry.total = 4;
+
+  {
+    std::lock_guard<std::mutex> l(rooms_mu);
+    rooms = {live_entry, static_entry};
+  }
+  At(1000);
+  const uint32_t t = live::BeginSearch();
+  CHECK(t != 0 && WaitUntil([&] { return live::Ready(t); }, 500));
+  uint32_t code = 99;
+  const auto got = live::FinishSearch(t, &code);
+  CHECK(code == 0 && got.size() == 2);
+  if (got.size() == 2) {
+    CHECK(got[0].id == 0x80000000000000A1ull);
+    CHECK(got[0].record.at("filled_public") == "1" && got[0].record.at("open_public") == "1" &&
+          got[0].record.at("filled_private") == "1" && got[0].record.at("open_private") == "1");
+    CHECK(got[1].id == 0x80000000000000A2ull);
+    CHECK(got[1].record.at("filled_public") == "2" && got[1].record.at("open_public") == "0" &&
+          got[1].record.at("filled_private") == "0" && got[1].record.at("open_private") == "2");
+  }
+  live::ResetForTest();
+}
+
+// I-2: PollFriends re-checks T0-4 join guards right before arming XN_LIVE_INVITE_ACCEPTED
+// and calling on_ready_close_menu().
+static void PollFriendsRechecksJoinGuardsBeforeNotify() {
+  const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+  auto make_ok_lookup = [&](uint32_t seq, uint64_t sid) {
+    wire::RoomEntry want_room;
+    want_room.sid = live::SidBytes(sid);
+    want_room.host_number = kHostNumber;
+    want_room.filled = 2;
+    want_room.total = 8;
+    want_room.host_rtt_ms = 24;
+    want_room.record =
+        wire::EncodeRecord(session::SessionRecord(int(kHostNumber), HostCreate(), 0x1234, SomeSettings()));
+    want_room.qos = {0x11, 0x22};
+    wire::RoomLookupResult ok_res;
+    ok_res.req = seq;
+    ok_res.status = wire::kRoomLookupStatusOk;
+    ok_res.flags = wire::kLookupFlagHasRoom;
+    ok_res.pub_slots = 6;
+    ok_res.priv_slots = 2;
+    ok_res.filled_pub = 2;
+    ok_res.filled_priv = 0;
+    ok_res.effective_cap = 8;
+    ok_res.room = want_room;
+    return ok_res;
+  };
+
+  // Subcase A: SetP2pSessionActive(true) happens while ROOM_LOOKUP is in flight.
+  {
+    FakeServer fake({});
+    std::atomic<uint32_t> held_seq{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        held_seq.store(r.seq);
+        return {};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] { return held_seq.load() != 0; }, 500));
+    CHECK(live::FriendsSnapshot().join_busy);
+
+    live::SetP2pSessionActive(true);
+    fake.SendFrame(wire::kTypeRoomLookupResult, wire::Encode(make_ok_lookup(held_seq.load(), kRoomSid)));
+    CHECK(WaitUntil([&] {
+      live::PollFriends();
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    std::array<uint8_t, doa4::rpo::friends::kXInviteInfoSize> info{};
+    CHECK(!live::TakePendingInviteInfo(&info));
+    wire::RoomEntry entry;
+    CHECK(!live::PeekPendingInviteRoom(kRoomSid, &entry));
+    const auto snap = live::FriendsSnapshot();
+    CHECK(snap.notice_is_error &&
+          snap.notice_text == "Leave your current 1v1 session before joining a DOA ONLINE lobby.");
+    live::ResetForTest();
+  }
+
+  // Subcase B: Entering an online match happens while ROOM_LOOKUP is in flight.
+  {
+    FakeServer fake({});
+    std::atomic<uint32_t> held_seq{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        held_seq.store(r.seq);
+        return {};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+
+    bool closed = false;
+    const uint64_t target_sid = kRoomSid + 1;
+    live::FriendsBeginJoin(target_sid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] { return held_seq.load() != 0; }, 500));
+
+    live::Report(wire::kTypeRoomStart, kRoomSid);
+    fake.SendFrame(wire::kTypeRoomLookupResult, wire::Encode(make_ok_lookup(held_seq.load(), target_sid)));
+    CHECK(WaitUntil([&] {
+      live::PollFriends();
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    const auto snap = live::FriendsSnapshot();
+    CHECK(snap.notice_is_error &&
+          snap.notice_text == "Finish or leave your current online match before joining another lobby.");
+    live::ResetForTest();
+  }
+
+  // Subcase C: LiveNotifyReady becomes false while ROOM_LOOKUP is in flight.
+  {
+    FakeServer fake({});
+    std::atomic<uint32_t> held_seq{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        held_seq.store(r.seq);
+        return {};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] { return held_seq.load() != 0; }, 500));
+
+    live::SetLiveNotifyReady(false);
+    fake.SendFrame(wire::kTypeRoomLookupResult, wire::Encode(make_ok_lookup(held_seq.load(), kRoomSid)));
+    CHECK(WaitUntil([&] {
+      live::PollFriends();
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    const auto snap = live::FriendsSnapshot();
+    CHECK(snap.notice_is_error &&
+          snap.notice_text == "Wait until the game finishes loading to join a lobby.");
+    live::ResetForTest();
+  }
+}
+
+static void LookupSuccessCachesInviteAndClosesMenu() {
+  FakeServer fake({});
+  const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+  wire::RoomEntry want_room;
+  want_room.sid = live::SidBytes(kRoomSid);
+  want_room.host_number = kHostNumber;
+  want_room.filled = 2;
+  want_room.total = 8;
+  want_room.host_rtt_ms = 24;
+  want_room.record = wire::EncodeRecord(session::SessionRecord(int(kHostNumber), HostCreate(), 0x1234, SomeSettings()));
+  want_room.qos = {0x11, 0x22, 0x33, 0x44};
+
+  wire::RoomLookupResult ok_res;
+  ok_res.status = wire::kRoomLookupStatusOk;
+  ok_res.flags = wire::kLookupFlagHasRoom;
+  ok_res.pub_slots = 6;
+  ok_res.priv_slots = 2;
+  ok_res.filled_pub = 2;
+  ok_res.filled_priv = 0;
+  ok_res.effective_cap = 8;
+  ok_res.room = want_room;
+  fake.set_room_lookup_result(ok_res);
+
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  // Ruling T0-4: block while Live notify listener is not ready yet
+  At(1000);
+  bool closed = false;
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 0);
+  CHECK(live::FriendsSnapshot().notice_text == "Wait until the game finishes loading to join a lobby.");
+
+  // Ruling T0-4: block while in P2P session
+  live::SetLiveNotifyReady(true);
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, true, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 0);
+  CHECK(live::FriendsSnapshot().notice_text == "Leave your current 1v1 session before joining a DOA ONLINE lobby.");
+
+  // Now proceed cleanly
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLookup) == 1; }, 500));
+  CHECK(WaitUntil([&] {
+    live::PollFriends();
+    return closed;
+  }, 500));
+
+  CHECK(closed);
+  CHECK(!live::FriendsSnapshot().join_busy);
+  CHECK(live::TakeInviteAcceptedNotify());
+  CHECK(!live::TakeInviteAcceptedNotify());  // consumed once
+
+  std::array<uint8_t, doa4::rpo::friends::kXInviteInfoSize> got_info{};
+  CHECK(live::TakePendingInviteInfo(&got_info));
+  const auto want_info = doa4::rpo::friends::BuildXInviteInfo(live::Xuid(), inviter_xuid, kRoomSid, kHostNumber);
+  CHECK(got_info == want_info);
+  CHECK(!live::TakePendingInviteInfo(&got_info));  // consumed once
+
+  wire::RoomEntry got_room;
+  CHECK(live::PeekPendingInviteRoom(kRoomSid, &got_room));
+  CHECK(got_room == want_room);
+  CHECK(!live::PeekPendingInviteRoom(kRoomSid + 1, &got_room));
+  // QoS data for the invited room is also cached for XNetQosLookup
+  CHECK(live::QosDataFor(kRoomSid).has_value() && *live::QosDataFor(kRoomSid) == want_room.qos);
+
+  // Joining that room -> CurrentRoomHasOpenSlot, block join to same sid, block join during active match
+  At(1100);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(live::CurrentRoomHasOpenSlot());
+
+  closed = false;
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 1);
+  CHECK(live::FriendsSnapshot().notice_text == "You are already in this lobby.");
+
+  // Active online match blocks joining another lobby
+  live::Report(wire::kTypeRoomStart, kRoomSid);
+  live::FriendsBeginJoin(kRoomSid + 1, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 1);
+  CHECK(live::FriendsSnapshot().notice_text ==
+        "Finish or leave your current online match before joining another lobby.");
+
+  live::ResetForTest();
+}
+
+static void PresenceSetSentOnlyOnActivityChange() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+
+  // Two identical context updates send only 1 PRESENCE_SET (TimeAttack)
+  live::SetLocalPresenceContext(0x00008001u, 3u);
+  live::SetLocalPresenceContext(0x00008001u, 3u);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 1; }, 500));
+  QuietMs(80);
+  CHECK(fake.count_type(wire::kTypePresenceSet) == 1);
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[0].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kTimeAttack) && ps->privacy_flags == 0);
+  }
+
+  // Changing mode sends a 2nd PRESENCE_SET (Survival)
+  live::SetLocalPresenceContext(0x00008001u, 4u);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[1].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kSurvival) && ps->privacy_flags == 0);
+  }
+
+  // Enter a DOA ONLINE room -> sends kOnlineLobby (3rd PRESENCE_SET)
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 3; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[2].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineLobby) && ps->privacy_flags == 0);
+  }
+
+  // Brief 0x8001=0 flicker while in room does NOT send kMenus (count stays 3)
+  live::SetLocalPresenceContext(0x00008001u, 0u);
+  live::SetLocalPresenceContext(0x00000002u, 0u);
+  QuietMs(80);
+  CHECK(fake.count_type(wire::kTypePresenceSet) == 3);
+
+  // Starting a match sends kOnlineMatch (4th PRESENCE_SET)
+  live::Report(wire::kTypeRoomStart, kRoomSid);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 4; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[3].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineMatch) && ps->privacy_flags == 0);
+  }
+
+  // Ending match sends kOnlineLobby (5th PRESENCE_SET)
+  live::Report(wire::kTypeRoomEnd, kRoomSid);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 5; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[4].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineLobby) && ps->privacy_flags == 0);
+  }
+
+  live::ResetForTest();
+}
+
+// I-3: InOnlineMatch() mirrors FriendsBeginJoin's rule: true iff in an active RPO room
+// AND either ROOM_START is active or local presence context is 8, 9, or 10.
+static void InOnlineMatchTracksRoomStartAndPresenceCtx() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+
+  CHECK(!live::InOnlineMatch());
+  // Outside a room, presence_ctx 8/9/10 does NOT count as InOnlineMatch().
+  live::SetLocalPresenceContext(0x00008001u, 8u);
+  CHECK(!live::InOnlineMatch());
+  live::SetLocalPresenceContext(0x00008001u, 0u);
+
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(!live::InOnlineMatch());
+
+  // ROOM_START / ROOM_END toggles InOnlineMatch().
+  live::Report(wire::kTypeRoomStart, kRoomSid);
+  CHECK(live::InOnlineMatch());
+  live::Report(wire::kTypeRoomEnd, kRoomSid);
+  CHECK(!live::InOnlineMatch());
+
+  // Presence contexts 8, 9, 10 while in room report InOnlineMatch() == true; 7 reports false.
+  for (uint32_t ctx : {8u, 9u, 10u}) {
+    live::SetLocalPresenceContext(0x00008001u, ctx);
+    CHECK(live::InOnlineMatch());
+  }
+  live::SetLocalPresenceContext(0x00008001u, 7u);
+  CHECK(!live::InOnlineMatch());
+
+  // Leaving the room clears InOnlineMatch() even while presence_ctx is still 8.
+  live::SetLocalPresenceContext(0x00008001u, 8u);
+  CHECK(live::InOnlineMatch());
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(!live::InOnlineMatch());
+
+  live::ResetForTest();
+}
+
+// Task 6: ConnType auto-posting on sign-in/reconnect, MEMBERS flag decoding, Max Ping join & probe flows,
+// StatusProbeRequired fallback, TakePingRefusal, Step 6 TypeRoomRejoin, and Friends preflight probe.
+struct ProbeResponder {
+  SOCKET s = INVALID_SOCKET;
+  uint16_t port = 0;
+  bool wsa = false;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> reply{true};
+  std::atomic<int> delay_ms{0};
+  std::atomic<int> received{0};
+  std::thread th;
+
+  bool Start(bool do_reply = true, int d_ms = 0) {
+    WSADATA wd{};
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    wsa = true;
+    reply.store(do_reply);
+    delay_ms.store(d_ms);
+    s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+      WSACleanup();
+      wsa = false;
+      return false;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+      closesocket(s);
+      s = INVALID_SOCKET;
+      WSACleanup();
+      wsa = false;
+      return false;
+    }
+    int len = sizeof a;
+    getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+    port = ntohs(a.sin_port);
+    th = std::thread([this] {
+      while (!stop.load()) {
+        fd_set r;
+        FD_ZERO(&r);
+        FD_SET(s, &r);
+        timeval tv{0, 10000};
+        if (select(0, &r, nullptr, nullptr, &tv) != 1) continue;
+        char buf[256];
+        sockaddr_in from{};
+        int fl = sizeof from;
+        int n = recvfrom(s, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        if (n <= 0) continue;
+        std::vector<uint8_t> d(buf, buf + n);
+        auto pp = wire::DecodePreProbe(d);
+        if (!pp) continue;
+        ++received;
+        if (!reply.load()) continue;
+        const int dm = delay_ms.load();
+        if (dm > 0) std::this_thread::sleep_for(std::chrono::milliseconds(dm));
+        wire::PrePong pong{pp->probe_token, pp->to, pp->from, pp->id, pp->t_ms};
+        auto out = wire::Encode(pong);
+        sendto(s, reinterpret_cast<const char*>(out.data()), int(out.size()), 0,
+               reinterpret_cast<const sockaddr*>(&from), sizeof from);
+      }
+    });
+    return true;
+  }
+  void Stop() {
+    stop.store(true);
+    if (th.joinable()) th.join();
+    if (s != INVALID_SOCKET) closesocket(s), s = INVALID_SOCKET;
+    if (wsa) WSACleanup(), wsa = false;
+  }
+  ~ProbeResponder() { Stop(); }
+};
+
+static Bytes RecordForMaxPing(uint32_t host, uint16_t max_ping_ms) {
+  session::CreateRequest c = HostCreate();
+  doa4::rp::meet::Record r = session::SessionRecord(int(host), c, 9, SomeSettings());
+  doa4::rpo::WriteRecordMaxPing(&r, max_ping_ms);
+  return wire::EncodeRecord(r);
+}
+
+static void ConnTypeAutoPostAndMembersFlags() {
+  using doa4::rpo::ConnType;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  std::atomic<int> detect_calls{0};
+  live::SetConnTypeDetectorForTest([&](uint32_t, uint16_t) {
+    return detect_calls.fetch_add(1) == 0 ? ConnType::kWired : ConnType::kWifi;
+  });
+  CHECK(StartOnline(fake));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeConnTypeSet).size() == 1; }, 500));
+  {
+    const auto ct = wire::DecodeConnTypeSet(fake.received_of(wire::kTypeConnTypeSet)[0].body);
+    CHECK(ct && ct->conn_type == wire::kConnWired);
+  }
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWired);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kUnknown);
+
+  // Reconnect re-runs detector and re-posts ConnTypeSet.
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeConnTypeSet).size() == 2; }, 500));
+  {
+    const auto ct = wire::DecodeConnTypeSet(fake.received_of(wire::kTypeConnTypeSet)[1].body);
+    CHECK(ct && ct->conn_type == wire::kConnWifi);
+  }
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWifi);
+
+  // MEMBERS flags bits 1..2 populate ConnTypeOfXuid (while preserving host bit 0).
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.members = {
+      M(kHostNumber, "HOST", doa4::rpo::EncodeConnTypeInFlags(wire::kMemberFlagHost, ConnType::kWired)),
+      M(0x010203, "ME", doa4::rpo::EncodeConnTypeInFlags(0, ConnType::kWifi)),
+      M(0x0A0B0D, "UNK", 0),
+  };
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] {
+    Frame(1001);
+    return live::CurrentMembers().has_value();
+  }, 500));
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kWired);
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWifi);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(0x0A0B0D)) == ConnType::kUnknown);
+
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kUnknown);
+  live::SetConnTypeDetectorForTest({});
+  live::ResetForTest();
+}
+
+static void CreateMaxPingAndJoinPaths() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+
+  constexpr uint64_t kSidOff = 0x8000000000000101ull;
+  constexpr uint64_t kSidCap = 0x8000000000000102ull;
+  constexpr uint64_t kSidStale = 0x8000000000000103ull;
+  constexpr uint64_t kSidHigh = 0x8000000000000104ull;
+  const wire::Token kProbeTok = Tok77();
+
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeRoomSearch) {
+      return {{wire::kTypeRoomList,
+               wire::Encode(wire::RoomList{r.seq,
+                                           {Entry(kSidOff, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                            Entry(kSidCap, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                            Entry(kSidStale, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                            Entry(kSidHigh, kHostNumber, RecordForMaxPing(kHostNumber, 100))}})}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      auto j = wire::DecodeRoomJoin(r.body);
+      if (j && live::SidValue(j->sid) == kSidStale) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+      }
+      return FakeServer::DefaultReply(r);
+    }
+    if (r.type == wire::kTypeRoomProbeReq) {
+      return {{wire::kTypeRoomProbeGrant,
+               wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+    }
+    if (r.type == wire::kTypeRoomJoinPing) {
+      auto jp = wire::DecodeRoomJoinPing(r.body);
+      if (jp && live::SidValue(jp->sid) == kSidHigh) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusPingTooHigh, {}})}};
+      }
+      if (jp && jp->probe_token == kProbeTok && jp->path == doa4::rpo::PreJoinProbePlanner::kPathDirect) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+    }
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+
+  // SetCreateMaxPing sanitizes invalid values and BeginCreate writes/omits "rpo_max_ping".
+  live::SetCreateMaxPing(123);
+  CHECK(live::CreateMaxPing() == 0);
+  live::SetCreateMaxPing(150);
+  CHECK(live::CreateMaxPing() == 150);
+  At(1000);
+  const auto c1 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7001, 1);
+  CHECK(c1.ticket != 0 && WaitUntil([&] { return live::Ready(c1.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c1.ticket) == 0);
+  {
+    const auto rc = wire::DecodeRoomCreate(fake.received_of(wire::kTypeRoomCreate)[0].body);
+    const auto rec = rc ? wire::DecodeRecord(rc->record) : std::nullopt;
+    CHECK(rec && rec->count(doa4::rpo::kRecordKeyMaxPing) == 1 && rec->at(doa4::rpo::kRecordKeyMaxPing) == "150");
+  }
+  live::Report(wire::kTypeRoomDelete, c1.sid);
+
+  live::SetCreateMaxPing(0);
+  const auto c2 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7002, 2);
+  CHECK(c2.ticket != 0 && WaitUntil([&] { return live::Ready(c2.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c2.ticket) == 0);
+  {
+    const auto rc = wire::DecodeRoomCreate(fake.received_of(wire::kTypeRoomCreate)[1].body);
+    const auto rec = rc ? wire::DecodeRecord(rc->record) : std::nullopt;
+    CHECK(rec && rec->count(doa4::rpo::kRecordKeyMaxPing) == 0);
+  }
+  live::Report(wire::kTypeRoomDelete, c2.sid);
+
+  // Search populates max_ping_ms cache.
+  const uint32_t st = live::BeginSearch();
+  CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+  uint32_t scode = 99;
+  const auto list = live::FinishSearch(st, &scode);
+  CHECK(scode == 0 && list.size() == 4);
+
+  // 1. max_ping_ms == 0 skips probing completely.
+  At(2000);
+  const uint32_t j_off = live::BeginJoin(kSidOff);
+  CHECK(j_off != 0 && WaitUntil([&] { return live::Ready(j_off); }, 500));
+  CHECK(live::FinishJoin(j_off) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).empty());
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1);
+  live::Report(wire::kTypeRoomLeave, kSidOff);
+
+  // 2. max_ping_ms > 0 runs probe -> ROOM_JOIN_PING directly.
+  auto drive_join = [&](uint32_t ticket, uint32_t start_ms) {
+    uint32_t now = start_ms;
+    return WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return live::Ready(ticket);
+    }, 500);
+  };
+  At(3000);
+  const uint32_t j_cap = live::BeginJoin(kSidCap);
+  CHECK(j_cap != 0);
+  CHECK(live::HeldUntil(j_cap) > 3000u + live::kHoldMs);
+  CHECK(drive_join(j_cap, 3000));
+  CHECK(live::FinishJoin(j_cap) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+  CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+  live::Report(wire::kTypeRoomLeave, kSidCap);
+
+  // 3. Stale-list fallback: ROOM_JOIN returns StatusProbeRequired (12) -> transparently probes and joins!
+  At(5000);
+  const uint32_t j_stale = live::BeginJoin(kSidStale);
+  CHECK(j_stale != 0);
+  CHECK(drive_join(j_stale, 5000));
+  CHECK(live::FinishJoin(j_stale) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 2);
+  CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 2);
+  live::Report(wire::kTypeRoomLeave, kSidStale);
+
+  // 4. StatusPingTooHigh (11) latches one-shot TakePingRefusal().
+  At(7000);
+  const uint32_t j_high = live::BeginJoin(kSidHigh);
+  CHECK(j_high != 0);
+  CHECK(drive_join(j_high, 7000));
+  CHECK(live::FinishJoin(j_high) == live::kRefusedResult);
+  const auto refusal = live::TakePingRefusal();
+  CHECK(refusal.has_value() && refusal->max_ping_ms == 100 && refusal->measured_rtt_ms != 0xFFFF);
+  CHECK(!live::TakePingRefusal().has_value());
+
+  // 5. A ping refusal on a stale/superseded join (r.sid != h.sid) must not latch TakePingRefusal().
+  At(9000);
+  const uint32_t j_sup = live::BeginJoin(kSidHigh);
+  CHECK(j_sup != 0);
+  CHECK(drive_join(j_sup, 9000));
+  const uint32_t j_new = live::BeginJoin(kSidOff);
+  CHECK(j_new != 0 && WaitUntil([&] { return live::Ready(j_new); }, 500));
+  CHECK(live::FinishJoin(j_new) == 0);
+  CHECK(live::FinishJoin(j_sup) == live::kRefusedResult);
+  CHECK(!live::TakePingRefusal().has_value());
+  live::Report(wire::kTypeRoomLeave, kSidOff);
+
+  host_udp.Stop();
+  live::ResetForTest();
+}
+
+static void FriendsPreflightProbeAndInviteBypass() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+
+  const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+  const wire::Token kProbeTok = Tok77();
+
+  auto make_lookup = [&](uint32_t seq, uint64_t sid, uint16_t max_ping_ms, uint8_t flags) {
+    wire::RoomEntry room;
+    room.sid = live::SidBytes(sid);
+    room.host_number = kHostNumber;
+    room.filled = 1;
+    room.total = 8;
+    room.record = RecordForMaxPing(kHostNumber, max_ping_ms);
+    wire::RoomLookupResult res;
+    res.req = seq;
+    res.status = wire::kRoomLookupStatusOk;
+    res.flags = uint8_t(wire::kLookupFlagHasRoom | flags);
+    res.pub_slots = 8;
+    res.effective_cap = 8;
+    res.room = room;
+    return res;
+  };
+
+  // Subcase A: uninvited ping-capped room, probe fails (no UDP reply) -> aborts before on_ready_close_menu().
+  {
+    host_udp.reply.store(false);
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, kRoomSid, 50, 0))}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 50, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 1000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 10;
+      return fake.received_of(wire::kTypeRoomProbeReq).size() == 1;
+    }, 500));
+    // Carrier uses steady_clock for the 1000 ms pre-join probe timeout; poll PollFriends until it completes.
+    for (int round = 0; round < 5 && live::FriendsSnapshot().join_busy; ++round) {
+      WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return !live::FriendsSnapshot().join_busy;
+      }, 400);
+    }
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    const auto snap = live::FriendsSnapshot();
+    CHECK(!snap.join_busy && snap.notice_is_error &&
+          snap.notice_text == doa4::rpo::FormatPingRefusalMessage(0xFFFF, 50));
+    live::ResetForTest();
+  }
+
+  // Subcase B: uninvited ping-capped room, probe passes -> closes menu and BeginJoin consumes stashed preflight.
+  {
+    host_udp.reply.store(true);
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, kRoomSid, 100, 0))}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(2000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 2000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return closed;
+    }, 500));
+    CHECK(live::TakeInviteAcceptedNotify());
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+    // Subsequent BeginJoin consumes stashed preflight and submits ROOM_JOIN_PING directly (no second PROBE_REQ).
+    At(2500);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0);
+    CHECK(WaitUntil([&] {
+      Frame(2510);
+      return live::Ready(jt);
+    }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+    live::ResetForTest();
+  }
+
+  // Subcase C: invited ping-capped room (kLookupFlagHasInvite) bypasses preflight probe completely.
+  {
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult,
+                 wire::Encode(make_lookup(r.seq, kRoomSid, 50, wire::kLookupFlagHasInvite))}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(3000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] {
+      Frame(3005);
+      return closed;
+    }, 500));
+    CHECK(live::TakeInviteAcceptedNotify());
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).empty());
+    live::ResetForTest();
+  }
+
+  host_udp.Stop();
+}
+
+static void ReviewFixJoinAndPreflightCases() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+
+  auto make_tok = [](uint8_t b) {
+    wire::Token t{};
+    t[0] = b;
+    return t;
+  };
+
+  // (a)-(d): Ready() race closure, Abandon() during kProbing, grant.max_ping_ms==0 bypass, kJoinPing StatusProbeRequired retry once.
+  {
+    ProbeResponder host_udp;
+    CHECK(host_udp.Start(true, 0));
+    constexpr uint64_t kSidStale = 0x8000000000000201ull;
+    constexpr uint64_t kSidAbandon = 0x8000000000000202ull;
+    constexpr uint64_t kSidBypass = 0x8000000000000203ull;
+    constexpr uint64_t kSidMigOk = 0x8000000000000204ull;
+    constexpr uint64_t kSidMigLoop = 0x8000000000000205ull;
+    const wire::Token kTokRace = make_tok(0xA1);
+    const wire::Token kTokAb = make_tok(0xA2);
+    const wire::Token kTokMig1 = make_tok(0xA3);
+    const wire::Token kTokMig2 = make_tok(0xA4);
+
+    std::atomic<int> mig_ok_jp{0};
+    std::atomic<int> mig_loop_jp{0};
+    std::atomic<int> mig_ok_pr{0};
+    std::atomic<int> mig_loop_pr{0};
+    std::atomic<uint64_t> active_probe_sid{0};
+
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch) {
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{r.seq,
+                                             {Entry(kSidStale, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                              Entry(kSidAbandon, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidBypass, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidMigOk, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidMigLoop, kHostNumber, RecordForMaxPing(kHostNumber, 100))}})}};
+      }
+      if (r.type == wire::kTypeRoomJoin) {
+        auto j = wire::DecodeRoomJoin(r.body);
+        if (j && live::SidValue(j->sid) == kSidStale) {
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+        }
+        return FakeServer::DefaultReply(r);
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        auto pr = wire::DecodeRoomProbeReq(r.body);
+        const uint64_t sid = pr ? live::SidValue(pr->sid) : 0;
+        active_probe_sid.store(sid);
+        if (sid == kSidBypass) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 0, kHostNumber, {127, 0, 0, 1}, host_udp.port, {}})}};
+        }
+        if (sid == kSidAbandon) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTokAb})}};
+        }
+        if (sid == kSidMigOk) {
+          const int n = ++mig_ok_pr;
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port,
+                                                     n == 1 ? kTokMig1 : kTokMig2})}};
+        }
+        if (sid == kSidMigLoop) {
+          const int n = ++mig_loop_pr;
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port,
+                                                     n == 1 ? kTokMig1 : kTokMig2})}};
+        }
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTokRace})}};
+      }
+      if (r.type == wire::kTypeRoomJoinPing) {
+        auto jp = wire::DecodeRoomJoinPing(r.body);
+        const uint64_t sid = jp ? live::SidValue(jp->sid) : 0;
+        if (sid == kSidMigOk) {
+          const int n = ++mig_ok_jp;
+          if (n == 1) {
+            return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+          }
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+        }
+        if (sid == kSidMigLoop) {
+          ++mig_loop_jp;
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+        }
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+
+    const uint32_t st = live::BeginSearch();
+    CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+    uint32_t scode = 99;
+    CHECK(live::FinishSearch(st, &scode).size() == 5 && scode == 0);
+
+    auto drive_join = [&](uint32_t ticket, uint32_t start_ms) {
+      uint32_t now = start_ms;
+      for (int round = 0; round < 5; ++round) {
+        if (WaitUntil([&] {
+              Frame(now);
+              now += 15;
+              return live::Ready(ticket);
+            }, 400)) {
+          return true;
+        }
+      }
+      return live::Ready(ticket);
+    };
+
+    // (a) Ready() returns false when kPlainJoin receives StatusProbeRequired (12) before Frame() runs;
+    //     Frame() transitions to kProbeReq and extends HeldUntil().
+    At(1000);
+    const uint32_t j_race = live::BeginJoin(kSidStale);
+    CHECK(j_race != 0);
+    const uint32_t held_before = live::HeldUntil(j_race);
+    CHECK(held_before == 1000u + live::kHoldMs);
+    CHECK(WaitUntil([&] { return live::ProcessClient()->Ready(j_race); }, 500));
+    CHECK(!live::Ready(j_race));  // race closed: TakeDue must not fire before OnFrame transitions to kProbeReq
+    Frame(5500);
+    CHECK(WaitUntil([&] {
+      Frame(5500);
+      return fake.received_of(wire::kTypeRoomProbeReq).size() == 1;
+    }, 500));
+    CHECK(live::HeldUntil(j_race) == 5500u + live::kProbeHoldExtraMs);
+    CHECK(live::HeldUntil(j_race) > held_before);
+    CHECK(drive_join(j_race, 5510));
+    CHECK(live::FinishJoin(j_race) == 0);
+    live::Report(wire::kTypeRoomLeave, kSidStale);
+
+    // (b) Abandon() cancels an active kProbing join (no further KindPreProbe packets leave).
+    host_udp.reply.store(false);
+    host_udp.received.store(0);
+    At(3000);
+    const uint32_t j_ab = live::BeginJoin(kSidAbandon);
+    CHECK(j_ab != 0);
+    uint32_t ab_now = 3000;
+    CHECK(WaitUntil([&] {
+      Frame(ab_now);
+      ab_now += 10;
+      return host_udp.received.load() >= 1;
+    }, 500));
+    live::Abandon(j_ab);
+    const int after_abandon = host_udp.received.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(host_udp.received.load() == after_abandon);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);  // only j_race above
+    host_udp.reply.store(true);
+
+    // (c) grant.max_ping_ms == 0 bypass path: skips UDP probe, submits ROOM_JOIN directly.
+    const size_t before_jp = fake.received_of(wire::kTypeRoomJoinPing).size();
+    const size_t before_join = fake.received_of(wire::kTypeRoomJoin).size();
+    At(5000);
+    const uint32_t j_bypass = live::BeginJoin(kSidBypass);
+    CHECK(j_bypass != 0);
+    CHECK(drive_join(j_bypass, 5000));
+    CHECK(live::FinishJoin(j_bypass) == 0);
+    CHECK(fake.received_of(wire::kTypeRoomJoin).size() == before_join + 1);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == before_jp);
+    live::Report(wire::kTypeRoomLeave, kSidBypass);
+
+    // (d1) kJoinPing receiving StatusProbeRequired (12) retries once and succeeds.
+    At(7000);
+    const uint32_t j_mig_ok = live::BeginJoin(kSidMigOk);
+    CHECK(j_mig_ok != 0);
+    CHECK(drive_join(j_mig_ok, 7000));
+    CHECK(live::FinishJoin(j_mig_ok) == 0);
+    CHECK(mig_ok_pr.load() == 2 && mig_ok_jp.load() == 2);
+    live::Report(wire::kTypeRoomLeave, kSidMigOk);
+
+    // (d2) kJoinPing repeatedly receiving StatusProbeRequired (12) stops after 1 retry (no loop).
+    At(10000);
+    const uint32_t j_mig_loop = live::BeginJoin(kSidMigLoop);
+    CHECK(j_mig_loop != 0);
+    CHECK(drive_join(j_mig_loop, 10000));
+    CHECK(live::FinishJoin(j_mig_loop) == live::kRefusedResult);
+    CHECK(mig_loop_pr.load() == 2 && mig_loop_jp.load() == 2);
+
+    host_udp.Stop();
+    live::ResetForTest();
+  }
+
+  // (e) Concurrent FriendsBeginJoin preflight + BeginJoin probe complete independently without deadlock.
+  {
+    ProbeResponder host_a, host_b;
+    CHECK(host_a.Start(false, 0) && host_b.Start(true, 0));
+    constexpr uint64_t kSidA = 0x8000000000000301ull;
+    constexpr uint64_t kSidB = 0x8000000000000302ull;
+    const wire::Token kTokA = make_tok(0xB1);
+    const wire::Token kTokB = make_tok(0xB2);
+    const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+    std::atomic<uint64_t> jp_sid{0};
+    std::optional<wire::Token> jp_tok;
+    std::mutex jp_mu;
+
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch) {
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{r.seq, {Entry(kSidB, kHostNumber, RecordForMaxPing(kHostNumber, 200))}})}};
+      }
+      if (r.type == wire::kTypeRoomLookup) {
+        wire::RoomEntry room;
+        room.sid = live::SidBytes(kSidA);
+        room.host_number = kHostNumber;
+        room.filled = 1;
+        room.total = 8;
+        room.record = RecordForMaxPing(kHostNumber, 200);
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        res.status = wire::kRoomLookupStatusOk;
+        res.flags = wire::kLookupFlagHasRoom;
+        res.pub_slots = 8;
+        res.effective_cap = 8;
+        res.room = room;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        auto pr = wire::DecodeRoomProbeReq(r.body);
+        const uint64_t sid = pr ? live::SidValue(pr->sid) : 0;
+        const bool is_a = (sid == kSidA);
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 200, kHostNumber, {127, 0, 0, 1},
+                                                   is_a ? host_a.port : host_b.port, is_a ? kTokA : kTokB})}};
+      }
+      if (r.type == wire::kTypeRoomJoinPing) {
+        if (auto jp = wire::DecodeRoomJoinPing(r.body)) {
+          jp_sid.store(live::SidValue(jp->sid));
+          std::lock_guard<std::mutex> l(jp_mu);
+          jp_tok = jp->probe_token;
+        }
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    const uint32_t st = live::BeginSearch();
+    CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+    uint32_t scode = 99;
+    CHECK(live::FinishSearch(st, &scode).size() == 1 && scode == 0);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kSidA, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 1000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 10;
+      return host_a.received.load() >= 1;
+    }, 500));
+
+    // Repeated FriendsBeginJoin click while preflight is active is ignored (no duplicate lookup/probe).
+    live::FriendsBeginJoin(kSidA, inviter_xuid, false, [&] {});
+    CHECK(fake.received_of(wire::kTypeRoomLookup).size() == 1);
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+    // Start room-browser BeginJoin(kSidB) while Friends preflight (kSidA) is actively probing.
+    const uint32_t jb = live::BeginJoin(kSidB);
+    CHECK(jb != 0);
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return live::Ready(jb);
+    }, 1000));
+    CHECK(live::FinishJoin(jb) == 0);
+    {
+      std::lock_guard<std::mutex> l(jp_mu);
+      CHECK(jp_sid.load() == kSidB && jp_tok.has_value() && *jp_tok == kTokB);
+    }
+    // Friends preflight for kSidA must still be alive (not cancelled/wiped by kSidB completing).
+    CHECK(live::FriendsSnapshot().join_busy && !closed);
+    // Re-enable host_a so probes 3 & 4 answer with direct replies (quorum >= 2 -> kPathDirect at 1000 ms).
+    host_a.reply.store(true);
+    for (int round = 0; round < 6 && live::FriendsSnapshot().join_busy; ++round) {
+      WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return !live::FriendsSnapshot().join_busy;
+      }, 400);
+    }
+    CHECK(closed && !live::FriendsSnapshot().join_busy && !live::FriendsSnapshot().notice_is_error);
+
+    host_a.Stop();
+    host_b.Stop();
+    live::ResetForTest();
+  }
+
+  // (f) Friends preflight measured RTT exceeding max_ping_ms + expired stashed preflight causing BeginJoin re-probe.
+  {
+    ProbeResponder host_udp;
+    CHECK(host_udp.Start(true, 80));
+    const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+    const wire::Token kTok = make_tok(0xC1);
+
+    auto make_lookup = [&](uint32_t seq, uint16_t max_ping_ms) {
+      wire::RoomEntry room;
+      room.sid = live::SidBytes(kRoomSid);
+      room.host_number = kHostNumber;
+      room.filled = 1;
+      room.total = 8;
+      room.record = RecordForMaxPing(kHostNumber, max_ping_ms);
+      wire::RoomLookupResult res;
+      res.req = seq;
+      res.status = wire::kRoomLookupStatusOk;
+      res.flags = wire::kLookupFlagHasRoom;
+      res.pub_slots = 8;
+      res.effective_cap = 8;
+      res.room = room;
+      return res;
+    };
+
+    // Measured RTT (~80 ms) > max_ping_ms (50 ms) -> aborts before closing menu with measured refusal copy.
+    {
+      FakeServer fake({});
+      fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+        if (r.type == wire::kTypeRoomLookup) {
+          return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, 50))}};
+        }
+        if (r.type == wire::kTypeRoomProbeReq) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 50, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTok})}};
+        }
+        return FakeServer::DefaultReply(r);
+      });
+      CHECK(fake.Start());
+      GateFresh();
+      CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+      live::SetLiveNotifyReady(true);
+
+      At(1000);
+      bool closed = false;
+      live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+      uint32_t now = 1000;
+      for (int round = 0; round < 6 && live::FriendsSnapshot().join_busy; ++round) {
+        WaitUntil([&] {
+          Frame(now);
+          now += 15;
+          return !live::FriendsSnapshot().join_busy;
+        }, 400);
+      }
+      const auto snap = live::FriendsSnapshot();
+      CHECK(!closed && !snap.join_busy && snap.notice_is_error);
+      const size_t ping_pos = snap.notice_text.find("(Your ping: ");
+      const size_t sep_pos = snap.notice_text.find(" ms / Max: 50 ms)");
+      CHECK(ping_pos != std::string::npos && sep_pos != std::string::npos && sep_pos > ping_pos + 12);
+      if (ping_pos != std::string::npos && sep_pos != std::string::npos && sep_pos > ping_pos + 12) {
+        const uint16_t measured = uint16_t(std::stoul(snap.notice_text.substr(ping_pos + 12, sep_pos - (ping_pos + 12))));
+        CHECK(measured > 50 && measured != 0xFFFF);
+        CHECK(snap.notice_text == doa4::rpo::FormatPingRefusalMessage(measured, 50));
+      }
+      live::ResetForTest();
+    }
+
+    // Expired stashed preflight (> 9 s TTL) causes BeginJoin to re-probe instead of reusing stale token.
+    {
+      host_udp.delay_ms.store(0);
+      FakeServer fake({});
+      fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+        if (r.type == wire::kTypeRoomLookup) {
+          return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, 100))}};
+        }
+        if (r.type == wire::kTypeRoomProbeReq) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTok})}};
+        }
+        return FakeServer::DefaultReply(r);
+      });
+      CHECK(fake.Start());
+      GateFresh();
+      CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+      live::SetLiveNotifyReady(true);
+
+      At(2000);
+      bool closed = false;
+      live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+      uint32_t now = 2000;
+      CHECK(WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return closed;
+      }, 1000));
+      CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+      // Advance past the 9 s stash TTL before calling BeginJoin.
+      At(12000);
+      const uint32_t jt = live::BeginJoin(kRoomSid);
+      CHECK(jt != 0);
+      uint32_t jnow = 12000;
+      CHECK(WaitUntil([&] {
+        Frame(jnow);
+        jnow += 15;
+        return live::Ready(jt);
+      }, 1500));
+      CHECK(live::FinishJoin(jt) == 0);
+      CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 2);
+      CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+      live::ResetForTest();
+    }
+
+    host_udp.Stop();
+  }
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -2591,6 +4545,22 @@ int main() {
   CatalogLocalIndexStartupAndLive();
   CatalogSurvivesTcpSplitBehindOlderMembers();
   CatalogHostVsNonHostLeaveReport();
+  ClaimHappyPathAndCatalogSurvival();
+  ClaimRaceRetryAndNoTightLoop();
+  ClaimFallbackOnNoRoomAndTimeout();
+  ClaimFallbackAbortsIfSidMoved();
+  ClaimAbandonUndeliveredAndEvictedAck6();
+  ClaimIgnoresLeaveWhileInFlight();
+  LookupFailureDoesNotQueueNotify();
+  SearchPreservesLivePublicPrivateSlotBreakdown();
+  PollFriendsRechecksJoinGuardsBeforeNotify();
+  LookupSuccessCachesInviteAndClosesMenu();
+  PresenceSetSentOnlyOnActivityChange();
+  InOnlineMatchTracksRoomStartAndPresenceCtx();
+  ConnTypeAutoPostAndMembersFlags();
+  CreateMaxPingAndJoinPaths();
+  FriendsPreflightProbeAndInviteBypass();
+  ReviewFixJoinAndPreflightCases();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

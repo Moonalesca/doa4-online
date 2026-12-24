@@ -30,6 +30,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "doa4_alpha_colours.h"
@@ -52,7 +53,8 @@ inline constexpr uint32_t kOtherCalls[14] = {0x82740E2C, 0x82740F00, 0x827410B8,
                                              0x8274373C, 0x827437F8, 0x827439A8, 0x82743A6C};
 // The block (plan D1-D3, ruling TC5): kMaxLightSets sets of kSetStride bytes; in a set, the 128x128 texture's data at
 // +0x0000 (8 KiB), the 128x256's at +0x2000 (16 KiB), descriptor k (tex[k]'s copy) at kDescPage + kDescStride * k.
-inline constexpr uint32_t kMaxLightSets = 8;
+inline constexpr uint32_t kMaxLightSets = 15;
+inline constexpr uint32_t kAlphaRecipeStride = 5;  // alpha_red=0, alpha_blue=1, alpha_lilac=2, alpha_light_blue=3, alpha_fallen_angel=4
 inline constexpr uint32_t kSetStride = 0x7000;
 inline constexpr uint32_t kDataOffset[2] = {0x0000, 0x2000};
 inline constexpr uint32_t kDataBytes[2] = {0x2000, 0x4000};
@@ -322,30 +324,68 @@ struct SetKey {
   bool operator==(const SetKey&) const = default;
 };
 
-// The places of the block, given out in order of first need. Get returns the key's set, building it with `build` (its
-// place's index) the first time the key is asked for; a build that fails (or throws) marks its place failed, and that
-// key gets nullopt from then on, never a second build. A key that finds no free place gets nullopt and sets Full(). A
-// built set is never built again (D9's rewrite writes the same bytes, outside the store). One mutex: a second caller of a
-// key being built waits and gets the same set. `build` runs under it and must not call Get. When a set is returned and
-// index_out is given, *index_out is its place's index (the set's address is the block's + kSetStride * index).
+// The places of the block. By default, places are given out in order of first need; with `deterministic_per_recipe`
+// enabled (used in production for rollback determinism), each `(desc0, desc1)` source group reserves a fixed stride of
+// `kAlphaRecipeStride` places (`group * kAlphaRecipeStride + recipe`) so speculative rollbacks in mixed-colour
+// Alpha-152 mirrors never assign different block indices / descriptor VAs across peers.
+//
+// Get returns the key's set, building it with `build` (its place's index) the first time the key is asked for; a build
+// that fails (or throws) marks its place failed, and that key gets nullopt from then on, never a second build. A key
+// that finds no free place gets nullopt and sets Full(). A built set is never built again (D9's rewrite writes the same
+// bytes, outside the store). One mutex: a second caller of a key being built waits and gets the same set. `build` runs
+// under it and must not call Get. When a set is returned and index_out is given, *index_out is its place's index (the
+// set's address is the block's + kSetStride * index).
 class SetStore {
  public:
   using Build = std::function<bool(uint32_t set_index, LightSet* out)>;
+  explicit SetStore(bool deterministic_per_recipe = false) : deterministic_per_recipe_(deterministic_per_recipe) {}
   std::optional<LightSet> Get(const SetKey& key, const Build& build, uint32_t* index_out = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (uint32_t i = 0; i < places_.size(); ++i) {
+    for (uint32_t i = 0; i < kMaxLightSets; ++i) {
       const Place& p = places_[i];
-      if (!(p.key == key)) continue;
+      if (!p.occupied || !(p.key == key)) continue;
       if (!p.built) return std::nullopt;
       if (index_out) *index_out = i;
       return p.set;
     }
-    if (places_.size() >= kMaxLightSets) {
-      full_ = true;
-      return std::nullopt;
+    uint32_t index = kMaxLightSets;
+    if (!deterministic_per_recipe_) {
+      if (next_seq_ >= kMaxLightSets) {
+        full_ = true;
+        return std::nullopt;
+      }
+      index = next_seq_++;
+    } else {
+      uint32_t group_idx = uint32_t(source_groups_.size());
+      for (uint32_t g = 0; g < source_groups_.size(); ++g) {
+        if (source_groups_[g].first == key.desc0 && source_groups_[g].second == key.desc1) {
+          group_idx = g;
+          break;
+        }
+      }
+      const uint32_t preferred =
+          (key.recipe < kAlphaRecipeStride && group_idx < (kMaxLightSets / kAlphaRecipeStride + 1))
+              ? group_idx * kAlphaRecipeStride + key.recipe
+              : kMaxLightSets;
+      if (preferred < kMaxLightSets && !places_[preferred].occupied) {
+        index = preferred;
+      } else {
+        for (uint32_t j = kMaxLightSets; j > 0; --j) {
+          if (!places_[j - 1].occupied) {
+            index = j - 1;
+            break;
+          }
+        }
+        if (index >= kMaxLightSets) {
+          full_ = true;
+          return std::nullopt;
+        }
+      }
+      if (group_idx == source_groups_.size()) {
+        source_groups_.emplace_back(key.desc0, key.desc1);
+      }
     }
-    places_.push_back(Place{key});
-    const uint32_t index = uint32_t(places_.size() - 1);
+    places_[index] = Place{key, /*occupied=*/true, /*built=*/false, {}};
     LightSet s{};
     const bool ok = build(index, &s);
     places_[index].built = ok;
@@ -362,12 +402,16 @@ class SetStore {
 
  private:
   struct Place {
-    SetKey key;
+    SetKey key{};
+    bool occupied = false;
     bool built = false;
     LightSet set{};
   };
   mutable std::mutex mutex_;
-  std::vector<Place> places_;
+  bool deterministic_per_recipe_ = false;
+  std::array<Place, kMaxLightSets> places_{};
+  uint32_t next_seq_ = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> source_groups_;
   bool full_ = false;
 };
 

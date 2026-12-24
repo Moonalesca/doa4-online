@@ -357,6 +357,22 @@ static void TestEncodeLimits() {
   CHECK(Encode(Type(0), 1, {}).empty());                            // a packet Decode would drop is not built
   CHECK(Encode(Type(12), 1, {}).empty());
   CHECK(Encode(Type(255), 1, {}).empty());
+  // EncodeTo: the same bytes into a buffer of exactly the size or more, 0 and nothing written otherwise.
+  {
+    const Bytes body = {9, 8, 7};
+    const Bytes want = {'D', 'O', 'A', '4', kProto, uint8_t(Type::kGekko), 3, 0, 0x04, 0x03, 0x02, 0x01, 9, 8, 7};
+    Bytes buf(16, 0xCC);
+    CHECK(EncodeTo(Type::kGekko, 0x01020304u, S(body), buf) == 15 && Bytes(buf.begin(), buf.begin() + 15) == want && buf[15] == 0xCC);
+    Bytes exact(15);
+    CHECK(EncodeTo(Type::kGekko, 0x01020304u, S(body), exact) == 15 && exact == want);
+    Bytes small(14, 0xCC);
+    CHECK(EncodeTo(Type::kGekko, 1, S(body), small) == 0 && small == Bytes(14, 0xCC));
+    Bytes big(2000, 0xCC);
+    CHECK(EncodeTo(Type::kGekko, 1, S(Bytes(1388, 0)), big) == 1400);
+    big.assign(2000, 0xCC);
+    CHECK(EncodeTo(Type::kGekko, 1, S(Bytes(1389, 0)), big) == 0 && big == Bytes(2000, 0xCC));
+    CHECK(EncodeTo(Type(0), 1, {}, big) == 0 && EncodeTo(Type(12), 1, {}, big) == 0);
+  }
 
   Group("encode.roundtrip");
   const Bytes body = Pattern(100, 42);

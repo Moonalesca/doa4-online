@@ -50,6 +50,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "../doa4_freecam_runtime.h"
 #include <mutex>
 #include <optional>
 #include <string>
@@ -62,11 +66,14 @@
 
 #include "../net/np_digest.h"
 #include "rp_hash.h"
+#include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_costume_gate.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
+#include "rpo_rollback_runtime.h"
 #include "rpo_match_hooks.h"
+#include "rollback/rb_announce.h"
 
 // The game's recvfrom thunk and its datagram handler, by their public names, so a hook on either still runs (none is
 // hooked today). Called by MwTake as the game's own receive loop calls them (sub_82449EA8, generated/default/
@@ -76,10 +83,21 @@ REX_EXTERN(sub_8242BD10);
 REX_EXTERN(__imp__sub_8242BD10);
 REX_EXTERN(sub_824060A8);
 REX_EXTERN(sub_8242D1B0);
+REX_EXTERN(__imp__sub_8242D1B0);
+REX_EXTERN(sub_8242EF30);
+REX_EXTERN(__imp__sub_8242CCD0);
+REX_EXTERN(__imp__sub_82447020);
 REX_EXTERN(sub_82449BC8);
+REX_EXTERN(sub_8244B248);
 REX_EXTERN(__imp__sub_8242F558);
 REX_EXTERN(__imp__sub_82434D48);
 REX_EXTERN(__imp__sub_824F59B0);
+REX_EXTERN(__imp__sub_824F5F48);
+REX_EXTERN(__imp__sub_824F60B8);
+REX_EXTERN(__imp__sub_824395E0);
+REX_EXTERN(__imp__sub_8243ADF8);
+REX_EXTERN(sub_823EB618);
+REX_EXTERN(sub_823EB758);
 REX_EXTERN(__imp__sub_82965258);
 
 // The scheduler that runs the slots, the match step among them; one caller (dead_or_alive_4_recomp.17.cpp:71829).
@@ -101,6 +119,7 @@ namespace mt = doa4::rpo::match;
 namespace live = doa4::rpo::live;
 
 constexpr uint32_t kMwNetmatch = doa4::rp::hash::kNetmatch;  // 0x830C1CB0
+constexpr uint32_t kSpectatorStream = 0x833F9F00u;           // spectator 4-slot stream ring & state
 constexpr uint32_t kMwFightCaller = 0x82403E8C;              // MW-12: the fight handler's call of the step
 constexpr int64_t kMwLateUs = 25000;                         // a frame gap above this counts `late`
 
@@ -125,6 +144,14 @@ mt::ScopeLatch g_latch;
 // Custom costumes Task 7: per-match scene-generator resync tracker (guarded by g_scene_gen_mu; never held across logs).
 std::mutex g_scene_gen_mu;
 mt::SceneGenTracker g_scene_gen;
+
+// Spectator smoothness: per-stream playback high-water tracker (guarded by g_spec_mu; never held across guest calls).
+std::mutex g_spec_mu;
+mt::SpectatorPlayTracker g_spec_tracker;
+
+// Online lobby departure reconciliation (guarded by g_depart_mu; never held across guest calls).
+std::mutex g_depart_mu;
+mt::MemberDepartureTracker g_depart_tracker;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -189,6 +216,7 @@ uint64_t MwLoad64(const uint8_t* base, uint32_t address) {
   return rex::memory::load_and_swap<uint64_t>(base + address);
 }
 void MwStore32(uint8_t* base, uint32_t address, uint32_t value) {
+  DOA4_RB_ANNOUNCE(base + address, 4);
   rex::memory::store_and_swap<uint32_t>(base + address, value);
 }
 
@@ -255,6 +283,9 @@ REX_HOOK_RAW(sub_8242F270) {
     return;
   }
   __imp__sub_8242F270(ctx, base);
+  if (g_in_room.load(std::memory_order_relaxed)) {
+    doa4::rpo::rollback::OnLocalInputStored(base);
+  }
 }
 
 REX_HOOK_RAW(sub_8242F368) {
@@ -273,6 +304,9 @@ REX_HOOK_RAW(sub_8242F368) {
 REX_HOOK_RAW(sub_8242FA90) {
   const uint32_t pkt = ctx.r4.u32;
   if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    if (doa4::rpo::rollback::OnType9Receive(base, pkt, ctx.r5.u32)) {
+      return;
+    }
     const uint32_t raw_frame = MwLoad32(base, pkt + 21);
     const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
     if ((raw_frame & 0x80000000u) == 0) {
@@ -367,6 +401,237 @@ REX_HOOK_RAW(sub_8242BD10) {
   __imp__sub_8242BD10(ctx, base);
 }
 
+// Same-SID ROOM_CLAIM host migration fix (sub_8242CCD0, recomp.137.cpp:4358):
+// When a surviving guest receives 0x0C with new_sid == old_sid, retail replies 0x0D and returns early without calling
+// sub_824480D8 -> sub_824486C8, leaving *(mgr + 104) (session_obj + 80, cached host in_addr) pointed at the departed
+// old host. Update *(mgr + 104), XSESSION_INFO.hostAddress (mgr + 40..75), and reset heartbeat counters so future
+// 0x06 clean-leave packets and 0x08 roster ACKs reach the new host.
+REX_HOOK_RAW(sub_8242CCD0) {
+  const uint32_t pkt = ctx.r3.u32;
+  const uint32_t from_in_addr = ctx.r4.u32;
+  const uint32_t len = ctx.r5.u32;
+  bool update_host_addr = false;
+  uint32_t mgr = 0;
+  uint32_t host_num = 0;
+  if (live::Online() && pkt != 0 && len >= 58u && len <= 1210u) {
+    mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0) {
+      if (const auto num = doa4::rpo::NumberOfGameAddress(from_in_addr)) {
+        if (mt::ShouldUpdateMigratedHostAddr(std::span<const uint8_t>(base + pkt, len), from_in_addr,
+                                             MwLoad64(base, mgr + 32u), MwLoad32(base, mgr + 468u),
+                                             MwLoad32(base, mgr + 472u), MwLoad32(base, mgr + 100u),
+                                             MwLoad32(base, mgr + 96u))) {
+          update_host_addr = true;
+          host_num = *num;
+        }
+      }
+    }
+  }
+  __imp__sub_8242CCD0(ctx, base);
+  if (update_host_addr) {
+    const uint32_t old_addr = MwLoad32(base, mgr + 104u);
+    MwStore32(base, mgr + 104u, from_in_addr);
+    const std::array<uint8_t, 36> xn = doa4::rpo::XnAddrOf(host_num);
+    std::memcpy(base + mgr + 40u, xn.data(), xn.size());
+    // Match sub_824486C8 (recomp.157.cpp:4199-4215): reset member heartbeat silence/error counters on host handoff.
+    const uint32_t count = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t entry = 0x833F81D0u + i * 396u;
+      MwStore32(base, entry + 384u, 0u);
+      MwStore32(base, entry + 388u, 0u);
+      MwStore32(base, entry + 392u, 0u);
+    }
+    if (old_addr != from_in_addr) {
+      REXLOG_INFO("[doa4][RPO] same-SID 0x0C migration: updated guest host in_addr {:#010x} -> {:#010x} (player {})",
+                  old_addr, from_in_addr, host_num);
+    }
+  }
+}
+
+// Keep host-migration 0x0C/0x0D wait-list in sync when a member is removed from 0x833F81D0 (sub_8242D1B0):
+// Retail never removes departed peers from session_obj + 4104, forcing sub_82446588 to stall the lobby for 10s.
+REX_HOOK_RAW(sub_8242D1B0) {
+  const uint64_t removed_xuid = ctx.r4.u64;
+  __imp__sub_8242D1B0(ctx, base);
+  if (live::Online() && removed_xuid != 0u) {
+    const uint32_t mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0 && MwLoad32(base, mgr + 4264u) == 6u) {
+      const PPCContext saved = ctx;
+      const uint32_t host_csr = ctx.fpscr.GetCSR();
+      ctx.r3.u64 = removed_xuid;
+      sub_8244B248(ctx, base);
+      ctx = saved;
+      ctx.fpscr.SetCSR(host_csr);
+    }
+  }
+}
+
+// Reconcile authoritative server MEMBERS departures into DOA4's roster (0x833F81D0) and migration wait-list before
+// sub_82447020 ticks the lobby (sub_8243C2C8) and host-migration probe state (sub_82446588).
+REX_HOOK_RAW(sub_82447020) {
+  const uint32_t session_obj = ctx.r3.u32;
+  if (!live::InRoom()) {
+    std::lock_guard<std::mutex> lk(g_depart_mu);
+    g_depart_tracker.Reset();
+    __imp__sub_82447020(ctx, base);
+    return;
+  }
+  if (session_obj != 0) {
+    const uint32_t mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0 && session_obj == mgr + 24u && MwLoad32(base, session_obj + 448u) != 0 &&
+        MwLoad32(base, mgr + 16u) != 16u) {
+      const std::optional<doa4::rpo::wire::Members> members = live::CurrentMembers();
+      if (!members || members->members.empty()) {
+        std::lock_guard<std::mutex> lk(g_depart_mu);
+        g_depart_tracker.Reset();
+      } else {
+        const uint64_t local_xuid = MwLocalId(base);
+        if (local_xuid != 0u) {
+          std::vector<uint64_t> server_xuids;
+          server_xuids.reserve(members->members.size());
+          for (const auto& m : members->members) {
+            if (doa4::rpo::ValidNumber(m.number)) server_xuids.push_back(doa4::rpo::XuidOf(m.number));
+          }
+          const uint32_t rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+          std::vector<uint64_t> roster_xuids;
+          roster_xuids.reserve(rcount);
+          for (uint32_t i = 0; i < rcount; ++i) {
+            roster_xuids.push_back(MwLoad64(base, 0x833F81D0u + i * 396u + 18u));
+          }
+          const uint32_t mig_state = MwLoad32(base, session_obj + 4240u);
+          std::vector<uint64_t> waitlist_xuids;
+          if (mig_state == 6u) {
+            const uint32_t wcount = std::min<uint32_t>(MwLoad32(base, session_obj + 4224u), 15u);
+            waitlist_xuids.reserve(wcount);
+            for (uint32_t i = 0; i < wcount; ++i) {
+              waitlist_xuids.push_back(MwLoad64(base, session_obj + 4104u + i * 8u));
+            }
+          }
+          const bool is_host =
+              MwLoad32(base, session_obj + 444u) != 0 && !roster_xuids.empty() && roster_xuids[0] == local_xuid;
+          const uint64_t now_ms = static_cast<uint64_t>(MwNowUs() / 1000);
+          mt::DepartureReconcile res;
+          {
+            std::lock_guard<std::mutex> lk(g_depart_mu);
+            res = g_depart_tracker.Tick(now_ms, members->token, server_xuids, local_xuid, is_host, roster_xuids,
+                                        waitlist_xuids);
+          }
+          if (!res.evict_roster.empty() || !res.prune_waitlist.empty()) {
+            const PPCContext saved = ctx;
+            const uint32_t host_csr = ctx.fpscr.GetCSR();
+            for (const uint64_t xuid : res.evict_roster) {
+              REXLOG_INFO("[doa4][RPO] member {:#018x} absent from server MEMBERS: evicting from DOA4 roster (host={})",
+                          xuid, is_host ? 1 : 0);
+              ctx.r3.u64 = 0x833F81D0u;
+              ctx.r4.u64 = xuid;
+              sub_8242D1B0(ctx, base);
+            }
+            if (!res.evict_roster.empty()) {
+              if (is_host) {
+                ctx.r3.u64 = 0x833F81D0u;
+                sub_8242EF30(ctx, base);
+              } else {
+                ctx.r3.u64 = session_obj;
+                sub_82449BC8(ctx, base);
+              }
+            }
+            for (const uint64_t xuid : res.prune_waitlist) {
+              if (std::find(res.evict_roster.begin(), res.evict_roster.end(), xuid) != res.evict_roster.end()) {
+                continue;
+              }
+              REXLOG_INFO("[doa4][RPO] pruning departed member {:#018x} from host-migration wait-list", xuid);
+              ctx.r3.u64 = xuid;
+              sub_8244B248(ctx, base);
+            }
+            ctx = saved;
+            ctx.fpscr.SetCSR(host_csr);
+          }
+
+          // Room-keepalive resilience + dual-silence fast eviction:
+          // 1. Refresh DOA4's keepalive silence_frames (+384) when active kChanGame traffic from that peer proves
+          //    their game loop is alive despite lost 0x15 keepalives (prevents false 20s sub_8242DFE8 evictions).
+          // 2. Dual-silence fast eviction catches rage-quits / hard disconnects / hung peers before retail's 20s
+          //    sub_8242DFE8 timeout even when server MEMBERS has not dropped the peer yet.
+          if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+            const uint32_t live_rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+            for (uint32_t i = 0; i < live_rcount; ++i) {
+              const uint32_t entry = 0x833F81D0u + i * 396u;
+              const uint64_t xuid = MwLoad64(base, entry + 18u);
+              if (xuid == 0u || xuid == local_xuid) continue;
+              const uint32_t frames = MwLoad32(base, entry + 384u);
+              if (frames < mt::kKeepaliveRefreshFrames) continue;
+              const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(xuid);
+              if (!num) continue;
+              if (mt::ShouldRefreshKeepaliveSilence(frames, carrier->MemberGameSilenceMs(*num))) {
+                MwStore32(base, entry + 384u, 0u);
+              }
+            }
+            const std::optional<uint32_t> server_silence_ms = carrier->ServerSilenceMs();
+            if (server_silence_ms && *server_silence_ms < mt::kSilentServerFreshMs) {
+              const bool live_is_host =
+                  MwLoad32(base, session_obj + 444u) != 0 && live_rcount > 0 &&
+                  MwLoad64(base, 0x833F81D0u + 18u) == local_xuid;
+              const mt::NetmatchView nm = mt::ReadNetmatch(base + kMwNetmatch);
+              const bool local_in_match = (nm.state == 3u) && mt::FindLocal(nm, local_xuid).is_member;
+              const uint32_t nm_count = local_in_match ? std::min<uint32_t>(nm.members, 4u) : 0u;
+              struct SilentEvict {
+                uint64_t xuid = 0;
+                uint32_t frames = 0;
+                uint32_t carrier_ms = 0;
+                bool is_opp = false;
+              };
+              std::vector<SilentEvict> evict_silent;
+              for (uint32_t i = 0; i < live_rcount; ++i) {
+                const uint32_t entry = 0x833F81D0u + i * 396u;
+                const uint64_t xuid = MwLoad64(base, entry + 18u);
+                if (xuid == 0u || xuid == local_xuid) continue;
+                const uint32_t frames = MwLoad32(base, entry + 384u);
+                if (frames < mt::kSilentHostFrames) continue;
+                const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(xuid);
+                if (!num) continue;
+                const std::optional<uint32_t> carrier_ms = carrier->MemberSilenceMs(*num);
+                bool is_opp = false;
+                for (uint32_t m = 0; m < nm_count; ++m) {
+                  if (nm.ids[m] == xuid) {
+                    is_opp = true;
+                    break;
+                  }
+                }
+                if (mt::ShouldEvictSilentPeer(live_is_host, i == 0u, is_opp, frames, carrier_ms, server_silence_ms)) {
+                  evict_silent.push_back(SilentEvict{xuid, frames, *carrier_ms, is_opp});
+                }
+              }
+              if (!evict_silent.empty()) {
+                const PPCContext saved = ctx;
+                const uint32_t host_csr = ctx.fpscr.GetCSR();
+                for (const auto& ev : evict_silent) {
+                  REXLOG_INFO(
+                      "[doa4][RPO] peer {:#018x} silent (doa4={}f, carrier={}ms): evicting from DOA4 roster (host={} "
+                      "opp={})",
+                      ev.xuid, ev.frames, ev.carrier_ms, live_is_host ? 1 : 0, ev.is_opp ? 1 : 0);
+                  ctx.r3.u64 = 0x833F81D0u;
+                  ctx.r4.u64 = ev.xuid;
+                  sub_8242D1B0(ctx, base);
+                }
+                if (live_is_host) {
+                  ctx.r3.u64 = 0x833F81D0u;
+                  sub_8242EF30(ctx, base);
+                } else {
+                  ctx.r3.u64 = session_obj;
+                  sub_82449BC8(ctx, base);
+                }
+                ctx = saved;
+                ctx.fpscr.SetCSR(host_csr);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_82447020(ctx, base);
+}
+
 // Fast-path 60 Hz XUserMuteListQuery (sub_82965258) in Retail DOA ONLINE: mute list is always empty, avoiding
 // per-frame XAM marshaling and mutex locks for every room member.
 REX_HOOK_RAW(sub_82965258) {
@@ -393,16 +658,154 @@ REX_HOOK_RAW(sub_824F59B0) {
     const float cur_z = rex::memory::load_and_swap<float>(base + z_addr);
     float out_x = 0.0f, out_z = 0.0f;
     if (mt::ConvergeSpectatorXZ(cur_x, cur_z, pkt_x, pkt_z, &out_x, &out_z)) {
+      DOA4_RB_ANNOUNCE(base + x_addr, 4);
       rex::memory::store_and_swap<float>(base + x_addr, out_x);
+      DOA4_RB_ANNOUNCE(base + z_addr, 4);
       rex::memory::store_and_swap<float>(base + z_addr, out_z);
     }
   }
 }
 
+// Tag spectator stage/camera sync (Host packer, sub_824F5F48; single caller sub_823EACB8 with r3 = record+76):
+// sub_823EAA68 already wrote Stage 6/8's 2-byte timer to buf+10..11 before sub_824F5F48 overwrites buf+0..11.
+// Pack the skipped stage-sync data into the unused 11-byte trailer at buf+12..22 (record+88..98).
+REX_HOOK_RAW(sub_824F5F48) {
+  const uint32_t buf = ctx.r3.u32;
+  const bool in_room = g_in_room.load(std::memory_order_relaxed) && buf != 0;
+  uint8_t saved_s8[2] = {0, 0};
+  if (in_room) {
+    saved_s8[0] = base[buf + 10u];
+    saved_s8[1] = base[buf + 11u];
+  }
+  __imp__sub_824F5F48(ctx, base);
+  if (!in_room) return;
+
+  static std::atomic<uint32_t> s_tag_stage_seq{0};
+  const mt::TagStageKind kind = mt::ClassifyRelayStage(base[0x83035CC0u], base[0x83035CC6u]);
+  const uint32_t seq = s_tag_stage_seq.fetch_add(1u, std::memory_order_relaxed);
+  const uint8_t magic = mt::SelectTagStageMagic(kind, seq);
+
+  std::memset(base + buf + mt::kTagStageTrailerOffset, 0, mt::kTagStageTrailerBytes);
+  base[buf + mt::kTagStageTrailerOffset] = magic;
+  if (magic == mt::kTagStageMagicTier) {
+    const PPCContext saved_ctx = ctx;
+    const uint32_t host_csr = ctx.fpscr.GetCSR();
+    ctx.r3.u64 = buf + mt::kTagStageTrailerOffset + 1u;
+    sub_823EB618(ctx, base);
+    ctx = saved_ctx;
+    ctx.fpscr.SetCSR(host_csr);
+  } else if (magic == mt::kTagStageMagicStage8) {
+    base[buf + mt::kTagStageTrailerOffset + 1u] = saved_s8[0];
+    base[buf + mt::kTagStageTrailerOffset + 2u] = saved_s8[1];
+  } else if (magic == mt::kTagStageMagicStage6) {
+    std::memcpy(base + buf + mt::kTagStageTrailerOffset + 1u, base + 0x830AD3E4u, 10u);
+  }
+}
+
+// Tag spectator stage/camera sync (Spectator unpacker, sub_824F60B8; single caller sub_823EAF18 with r3 = slot+76):
+// Apply the stage trailer BEFORE __imp__sub_824F60B8 so tier/sub-stage collision & camera bounds (82550B00/B80)
+// are already switched before sub_824F60B8 and sub_824F59B0 resolve fighter ground heights.
+REX_HOOK_RAW(sub_824F60B8) {
+  const uint32_t buf = ctx.r3.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && buf != 0) {
+    const mt::TagStageKind kind = mt::ClassifyRelayStage(base[0x83035CC0u], base[0x83035CC6u]);
+    const uint8_t magic = base[buf + mt::kTagStageTrailerOffset];
+    if (mt::AcceptTagStageMagic(magic, kind)) {
+      if (magic == mt::kTagStageMagicTier) {
+        const PPCContext saved_ctx = ctx;
+        const uint32_t host_csr = ctx.fpscr.GetCSR();
+        ctx.r3.u64 = buf + mt::kTagStageTrailerOffset + 1u;
+        sub_823EB758(ctx, base);
+        ctx = saved_ctx;
+        ctx.fpscr.SetCSR(host_csr);
+      } else if (magic == mt::kTagStageMagicStage6) {
+        std::memcpy(base + 0x830AD3E4u, base + buf + mt::kTagStageTrailerOffset + 1u, 10u);
+      } else if (magic == mt::kTagStageMagicStage8) {
+        const int32_t view = static_cast<int8_t>(base[0x8321AF6Eu]);
+        if (static_cast<uint32_t>(view) <= 4u) {
+          const uint32_t entry = 0x8320D110u + static_cast<uint32_t>(view) * 4336u;
+          if (base[entry + 3836u] != 0) {
+            base[entry + 3876u] = base[buf + mt::kTagStageTrailerOffset + 1u];
+            base[entry + 3877u] = base[buf + mt::kTagStageTrailerOffset + 2u];
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_824F60B8(ctx, base);
+}
+
+// Spectator smoothness (sub_8243ADF8): after retail steps the 4-slot spectator ring, skip past a missing chunk
+// once the short grace window elapses if a newer chunk is already buffered, avoiding 400 ms freezes and 500 ms
+// full-ring wipes. Also records active chunk playback for the late-duplicate rewind guard below.
+REX_HOOK_RAW(sub_8243ADF8) {
+  __imp__sub_8243ADF8(ctx, base);
+  if (!g_in_room.load(std::memory_order_relaxed)) return;
+  mt::SpectatorRingView r;
+  r.state = MwLoad32(base, kSpectatorStream + 0u);
+  r.cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
+  r.sub_frame = MwLoad32(base, kSpectatorStream + 8u);
+  r.record_idx = MwLoad32(base, kSpectatorStream + 12u);
+  r.stream_key = MwLoad32(base, kSpectatorStream + 2440u);
+  r.stall_frames = MwLoad32(base, kSpectatorStream + 2464u);
+  for (uint32_t i = 0; i < 4u; ++i) {
+    r.slot_state[i] = MwLoad32(base, kSpectatorStream + 2420u + i * 4u);
+  }
+  if (mt::RecoverSpectatorRing(&r)) {
+    MwStore32(base, kSpectatorStream + 4u, r.cur_chunk);
+    MwStore32(base, kSpectatorStream + 8u, r.sub_frame);
+    MwStore32(base, kSpectatorStream + 12u, r.record_idx);
+    MwStore32(base, kSpectatorStream + 2464u, r.stall_frames);
+    MwStore32(base, kSpectatorStream + 2420u + (r.cur_chunk & 3u) * 4u, r.slot_state[r.cur_chunk & 3u]);
+  }
+  std::lock_guard<std::mutex> lk(g_spec_mu);
+  g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+}
+
+// Spectator smoothness (sub_824395E0): block retail's loc_82439720 backward rewind when a late duplicate of an
+// already-played or skipped chunk arrives while cur_chunk is not playing, preventing backward jerks and
+// preventing the stale packet from overwriting a buffered future slot sharing (pkt_seq & 3).
+REX_HOOK_RAW(sub_824395E0) {
+  const uint32_t pkt = ctx.r4.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    const uint32_t state = MwLoad32(base, kSpectatorStream + 0u);
+    if (state == 5u) {
+      const uint32_t pkt_kind = MwLoad32(base, pkt + 29u);
+      const uint32_t kind_masked = pkt_kind & 0x7FFFFFFFu;
+      if (kind_masked == 4u || kind_masked == 5u) {
+        const uint32_t stream_key = MwLoad32(base, kSpectatorStream + 2440u);
+        const uint32_t cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
+        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (cur_chunk & 3u) * 4u);
+        const uint32_t pkt_key = MwLoad32(base, pkt + 21u);
+        const uint32_t pkt_seq = MwLoad32(base, pkt + 33u);
+        bool drop = false;
+        {
+          std::lock_guard<std::mutex> lk(g_spec_mu);
+          drop = g_spec_tracker.ShouldDropLateRewind(state, stream_key, cur_chunk, cur_slot_state, pkt_kind, pkt_key,
+                                                     pkt_seq);
+        }
+        if (drop) return;
+      }
+    }
+  }
+  __imp__sub_824395E0(ctx, base);
+}
+
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
+  const auto fiber_pass = doa4::freecam::runtime::BeginFiberSchedulerPass(base);
   __imp__sub_824F31E8(ctx, base);
+  doa4::freecam::runtime::EndFiberSchedulerPass(base, fiber_pass);
+  if (doa4::freecam::runtime::ShouldDoubleStep()) {
+    static std::atomic<bool> s_in_double{false};
+    if (!s_in_double.exchange(true, std::memory_order_acq_rel)) {
+      const uint64_t saved_lr = ctx.lr;
+      __imp__sub_824F31E8(ctx, base);
+      ctx.lr = saved_lr;
+      s_in_double.store(false, std::memory_order_release);
+    }
+  }
 }
 
 // The match step: send-before-wait (pre-sends local T + delay BEFORE blocking for remote T), early MwTake (2..4
@@ -420,7 +823,7 @@ REX_HOOK_RAW(sub_8242F6E0) {
   const uint64_t local_id = MwLocalId(base);
   const int cap_ms = g_cap_ms.load(std::memory_order_relaxed);
   const int scope = g_scope.load(std::memory_order_relaxed);
-  const bool step_in_scope = (scope >= 1) || fight || (v.delay == 1);
+  const bool step_in_scope = mt::ShouldStepInScope(scope, fight, v.delay);
 
   {
     std::lock_guard<std::mutex> lk(g_step_mu);
@@ -436,100 +839,109 @@ REX_HOOK_RAW(sub_8242F6E0) {
   const uint32_t mode_word = MwLoad32(base, 0x830C1B70u);
   const bool can_step_advance = (mode_word & 0x80000001u) == 0 && copy_count == 1 && consumed >= 1;
 
-  if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
-    const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
-      return carrier->InputArrived(v.match_id, sender, frame);
-    };
-    cls = mt::ClassifyStep(v, local_id, true, has_input);
+  bool rb_skip_store_send = false;
+  bool rb_is_resim = false;
+  const bool rb_handled = doa4::rpo::rollback::OnMatchStepPre(ctx, base, fight, ctx.r4.u32, ctx.r5.u32,
+                                                              &rb_skip_store_send, &rb_is_resim);
 
-    if (cls == mt::StepClass::kTable) {
-      if (mt::ShouldTake(cls, v, step_in_scope, cap_ms)) {
-        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
-      }
-    } else if (cls == mt::StepClass::kNeither && can_step_advance && v.end_armed == 0 && v.delay >= 1 &&
-               step_in_scope && cap_ms > 0) {
-      // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
-      // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
-      bool do_pre_send = false;
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        do_pre_send = g_pre_send.ShouldPreSend(id_before, next_tick);
-      }
-      if (do_pre_send) {
-        struct Restore {
-          PPCContext& ctx;
-          PPCContext saved;
-          uint32_t host;
-          ~Restore() {
-            ctx = saved;
-            ctx.fpscr.SetCSR(host);
+  if (!rb_handled) {
+    const mt::NetmatchView v_wait = mt::ReadNetmatch(base + kMwNetmatch);
+    if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+      const auto has_input = [carrier, &v_wait](uint64_t sender, uint32_t frame) {
+        return carrier->InputArrived(v_wait.match_id, sender, frame);
+      };
+      cls = mt::ClassifyStep(v_wait, local_id, true, has_input);
+
+      if (cls == mt::StepClass::kTable) {
+        if (mt::ShouldTakeArrived(cls, v_wait, cap_ms)) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v_wait.match_id)), std::memory_order_relaxed);
+        }
+      } else if (cls == mt::StepClass::kNeither && can_step_advance && v_wait.end_armed == 0 && v_wait.delay >= 1 &&
+                 step_in_scope && cap_ms > 0) {
+        // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
+        // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
+        bool do_pre_send = false;
+        if (!rb_skip_store_send) {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          do_pre_send = g_pre_send.ShouldPreSend(id_before, next_tick);
+        }
+        if (do_pre_send) {
+          struct Restore {
+            PPCContext& ctx;
+            PPCContext saved;
+            uint32_t host;
+            ~Restore() {
+              ctx = saved;
+              ctx.fpscr.SetCSR(host);
+            }
+          } restore{ctx, ctx, ctx.fpscr.GetCSR()};
+          const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
+          const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
+          const uint64_t pad_buttons = ctx.r4.u64;
+          const uint64_t pad_floats = ctx.r5.u64;
+          MwStore32(base, kMwNetmatch + 64, next_tick);
+          MwStore32(base, kMwNetmatch + 60, 0);
+          ctx.r3.u64 = kMwNetmatch;
+          ctx.r4.u64 = pad_buttons;
+          ctx.r5.u64 = pad_floats;
+          __imp__sub_8242F270(ctx, base);
+          ctx.r3.u64 = kMwNetmatch;
+          ctx.r4.u64 = (next_tick + v_wait.delay) & 0x1Fu;
+          __imp__sub_8242F368(ctx, base);
+          MwStore32(base, kMwNetmatch + 64, saved_tick);
+          MwStore32(base, kMwNetmatch + 60, saved_written);
+        }
+
+        // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
+        const mt::LocalMember me = mt::FindLocal(v_wait, local_id);
+        const mt::WaitInputs w = mt::ReadWaitInputs(v_wait, local_id, true, step_in_scope, cap_ms, has_input);
+        mt::GiveUp giveup_copy;
+        {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          giveup_copy = g_step_giveup;
+        }
+        const mt::FrameWaitOut fw = mt::FrameWait(
+            w, v_wait, me, giveup_copy,
+            [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
+            [&] {
+              return mt::WaitForOthers(
+                  cap_ms, MwNowUs,
+                  [&] { return mt::ReadWaitInputs(v_wait, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
+                  [carrier](int64_t remaining_us) {
+                    return carrier->WaitInput(std::chrono::microseconds(remaining_us));
+                  });
+            });
+        {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          g_step_giveup = giveup_copy;
+        }
+        if (fw.waited) {
+          g_waits.fetch_add(1, std::memory_order_relaxed);
+          g_wait_us_total.fetch_add(fw.waited_us, std::memory_order_relaxed);
+          uint32_t prev = g_wait_us_max.load(std::memory_order_relaxed);
+          while (fw.waited_us > prev &&
+                 !g_wait_us_max.compare_exchange_weak(prev, fw.waited_us, std::memory_order_relaxed)) {
           }
-        } restore{ctx, ctx, ctx.fpscr.GetCSR()};
-        const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
-        const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
-        const uint64_t pad_buttons = ctx.r4.u64;
-        const uint64_t pad_floats = ctx.r5.u64;
-        MwStore32(base, kMwNetmatch + 64, next_tick);
-        MwStore32(base, kMwNetmatch + 60, 0);
-        ctx.r3.u64 = kMwNetmatch;
-        ctx.r4.u64 = pad_buttons;
-        ctx.r5.u64 = pad_floats;
-        __imp__sub_8242F270(ctx, base);
-        ctx.r3.u64 = kMwNetmatch;
-        ctx.r4.u64 = (next_tick + v.delay) & 0x1Fu;
-        __imp__sub_8242F368(ctx, base);
-        MwStore32(base, kMwNetmatch + 64, saved_tick);
-        MwStore32(base, kMwNetmatch + 60, saved_written);
-      }
-
-      // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
-      const mt::LocalMember me = mt::FindLocal(v, local_id);
-      const mt::WaitInputs w = mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input);
-      mt::GiveUp giveup_copy;
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        giveup_copy = g_step_giveup;
-      }
-      const mt::FrameWaitOut fw = mt::FrameWait(
-          w, v, me, giveup_copy,
-          [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
-          [&] {
-            return mt::WaitForOthers(
-                cap_ms, MwNowUs,
-                [&] { return mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
-                [carrier](int64_t remaining_us) {
-                  return carrier->WaitInput(std::chrono::microseconds(remaining_us));
-                });
-          });
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        g_step_giveup = giveup_copy;
-      }
-      if (fw.waited) {
-        g_waits.fetch_add(1, std::memory_order_relaxed);
-        g_wait_us_total.fetch_add(fw.waited_us, std::memory_order_relaxed);
-        uint32_t prev = g_wait_us_max.load(std::memory_order_relaxed);
-        while (fw.waited_us > prev && !g_wait_us_max.compare_exchange_weak(prev, fw.waited_us, std::memory_order_relaxed)) {
+          if (fw.hit_cap) g_capped.fetch_add(1, std::memory_order_relaxed);
+          if (fw.gave_up) {
+            g_gave_up.fetch_add(1, std::memory_order_relaxed);
+            MwLog(mt::GaveUpLine(next_tick));
+          }
         }
-        if (fw.hit_cap) g_capped.fetch_add(1, std::memory_order_relaxed);
-        if (fw.gave_up) {
-          g_gave_up.fetch_add(1, std::memory_order_relaxed);
-          MwLog(mt::GaveUpLine(next_tick));
+        // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
+        if (mt::ClassifyStep(v_wait, local_id, true, has_input) == mt::StepClass::kTable) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v_wait.match_id)), std::memory_order_relaxed);
         }
+      } else if (cls == mt::StepClass::kBit) {
+        // Already in time: reset give-up streak just as FrameWait would on an in-time frame.
+        std::lock_guard<std::mutex> lk(g_step_mu);
+        g_step_giveup.OnFrameWithoutWait(true);
       }
-      // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
-      if (mt::ClassifyStep(v, local_id, true, has_input) == mt::StepClass::kTable) {
-        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
-      }
-    } else if (cls == mt::StepClass::kBit) {
-      // Already in time: reset give-up streak just as FrameWait would on an in-time frame.
-      std::lock_guard<std::mutex> lk(g_step_mu);
-      g_step_giveup.OnFrameWithoutWait(true);
     }
   }
 
-  bool skip_dup = false;
-  if (can_step_advance) {
+  bool skip_dup = rb_skip_store_send;
+  if (!skip_dup && can_step_advance) {
     std::lock_guard<std::mutex> lk(g_step_mu);
     skip_dup = g_pre_send.WasPreSent(id_before, next_tick);
   }
@@ -550,6 +962,9 @@ REX_HOOK_RAW(sub_8242F6E0) {
   } skip_guard(skip_dup);
 
   __imp__sub_8242F6E0(ctx, base);
+  doa4::rpo::rollback::OnMatchStepPost(base, rb_is_resim);
+
+  if (rb_is_resim) return;
 
   const uint64_t id_after = MwLoad64(base, kMwNetmatch + mt::kNmMatchId);
   const uint32_t tick_after = MwLoad32(base, kMwNetmatch + mt::kNmTick);
@@ -579,12 +994,13 @@ namespace doa4::rpo::match {
 void OnFightMainMtReseeded(uint8_t* base) {
   const bool in_room = doa4::rpo::gate::InRoom();
   if (!in_room) return;
-  const bool custom_sync = doa4::rpo::gate::MatchCustomSync();
+  const bool custom_sync = doa4::rpo::gate::MatchCustomSync() || doa4::rpo::rollback::Active();
   const uint64_t match_id = MwLoad64(base, kMwNetmatch + kNmMatchId);
   bool resynced = false;
   bool locked = false;
   if (ShouldResyncSceneGenerator(in_room, custom_sync)) {
     const uint32_t netmatch_frame = MwLoad32(base, kMwNetmatch + kNmTick);
+    DOA4_RB_ANNOUNCE(base + doa4::np::kSceneMt, doa4::np::kMtBytes);
     if (doa4::np::ResyncSceneGenerator(base + doa4::np::kMainMt, netmatch_frame, base + doa4::np::kSceneMt)) {
       resynced = true;
     } else {
@@ -623,6 +1039,10 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       std::lock_guard<std::mutex> lk(g_step_mu);
       g_step_giveup.Reset();
       g_pre_send.Reset();
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_spec_mu);
+      g_spec_tracker.Reset();
     }
     std::optional<SceneGenSummary> finished_scene_gen;
     {

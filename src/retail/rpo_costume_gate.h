@@ -215,6 +215,15 @@ FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std
 // characters (Mode 3 main select RANDOM at lr == 0x82525914). Null/empty catalog matches FixedRandomPick identically.
 FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
                          const std::function<uint32_t()>& draw);
+// Return address of Mode 3 main select RANDOM inside sub_82525848 (dead_or_alive_4_recomp.39.cpp:7886).
+inline constexpr uint32_t kMode3RandomReturn = 0x82525914u;
+// Dispatches sub_82523638 inside a DOA ONLINE room:
+// - lr == kMode3RandomReturn: Mode 3 main select RANDOM -> local room catalog + host_draw (HostDraw31, avoiding the
+//   boot-timebase-seeded scene MT sub_8276B770).
+// - any other lr (e.g. 0x825238A0 missing-fighter stand-in): retail-only FixedRandomPick + guest_draw.
+FixedPick SelectStandInOrRandomPick(uint32_t lr, const RetailSelect& s, const RetailMax& max,
+                                    const catalog::Catalog* cat, const std::function<uint32_t()>& host_draw,
+                                    const std::function<uint32_t()>& guest_draw);
 
 // Shared-select remote commit variant preservation (sub_82525848): decides the byte to write to
 // kCommittedVariants[team*15+idx], or std::nullopt to keep what the game wrote.

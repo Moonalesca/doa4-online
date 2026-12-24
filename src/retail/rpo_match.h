@@ -45,6 +45,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -661,5 +662,178 @@ inline bool ConvergeSpectatorXZ(float cur_x, float cur_z, float pkt_x, float pkt
   if (out_z) *out_z = cur_z + dz * 0.25f;
   return true;
 }
+
+// 5. Tag spectator stage/camera sync trailer (sub_824F5F48 / sub_824F60B8):
+//    Retail DOA4 forbade multi-tier and special stages in Tag, so sub_823EACB8 / sub_823EAF18 reused the
+//    12-byte stage-sync slot (record+76..87) for Tag partner data and skipped stage sync entirely.
+//    With doa4_tag_all_stages, Tag matches on tiered/special stages leave spectators stuck on tier 0 /
+//    sub-stage 0 with wrong floor heights and camera framing. Bytes +88..+98 of the 99-byte relay record
+//    (buf+12..22 relative to sub_824F5F48/sub_824F60B8's r3) are unused and zeroed by the game; we carry
+//    a magic-tagged stage trailer there (backwards-compatible with older hosts that leave buf+12 == 0).
+inline constexpr uint32_t kTagStageTrailerOffset = 12u;
+inline constexpr uint32_t kTagStageTrailerBytes = 11u;
+inline constexpr uint8_t kTagStageMagicTier = 0xA5u;    // +13..15: 3 bytes from sub_823EB618
+inline constexpr uint8_t kTagStageMagicStage6 = 0xA6u;  // +13..22: 10 bytes from 0x830AD3E4..ED
+inline constexpr uint8_t kTagStageMagicStage8 = 0xA8u;  // +13..14: 2 bytes for DAT_8320E034 (Stage 6 & 8)
+
+enum class TagStageKind : uint8_t { kTiered = 0, kStage6 = 1, kStage8 = 2 };
+
+inline TagStageKind ClassifyRelayStage(uint8_t stage_id, uint8_t sub_stage) {
+  if (stage_id == 6u || (stage_id == 21u && sub_stage == 4u)) return TagStageKind::kStage6;
+  if (stage_id == 8u || (stage_id == 21u && sub_stage == 3u)) return TagStageKind::kStage8;
+  return TagStageKind::kTiered;
+}
+
+// Selects which trailer magic a Tag host emits for this relay packet. Stage 6 needs both the 10-byte traffic
+// block (0xA6) and the 2-byte ambient timer (0xA8) in an 11-byte trailer, so it sends 0xA8 every 4th packet
+// and 0xA6 on the other 3 packets.
+inline uint8_t SelectTagStageMagic(TagStageKind kind, uint32_t seq) {
+  switch (kind) {
+    case TagStageKind::kStage6: return (seq & 3u) == 0u ? kTagStageMagicStage8 : kTagStageMagicStage6;
+    case TagStageKind::kStage8: return kTagStageMagicStage8;
+    case TagStageKind::kTiered: return kTagStageMagicTier;
+  }
+  return 0u;
+}
+
+// Validates that an incoming trailer magic byte matches the spectator's locally loaded stage.
+inline bool AcceptTagStageMagic(uint8_t magic, TagStageKind local_kind) {
+  switch (local_kind) {
+    case TagStageKind::kTiered: return magic == kTagStageMagicTier;
+    case TagStageKind::kStage6: return magic == kTagStageMagicStage6 || magic == kTagStageMagicStage8;
+    case TagStageKind::kStage8: return magic == kTagStageMagicStage8;
+  }
+  return false;
+}
+
+// 6. Spectator smoothness under packet loss (sub_8243ADF8, sub_824395E0, and rpo_carrier staggered resend):
+//    Retail DOA4 sends one 669-byte (0x29D) type-0x10 kind 4/5 spectator block every 6 frames (100 ms) into a
+//    4-slot ring (0x833F9F00). Under packet loss:
+//      - sub_8243ADF8 stalls for 24 frames (400 ms) on any missing slot even when future slots are already filled,
+//        which also lets subsequent packets collide and trigger a 500 ms full-ring wipe in sub_824395E0.
+//      - sub_824395E0 (loc_82439720) rewinds cur_chunk backward onto an already-played chunk if a late duplicate
+//        arrives while cur_chunk is not playing, jerking playback backward and overwriting a future slot.
+inline constexpr size_t kSpectatorBlockSize = 0x29Du;       // 669 bytes
+inline constexpr uint32_t kSpectatorSkipGraceFrames = 4u;   // ~83 ms grace (frame 0..4) before skipping missing chunk
+
+struct SpectatorBlockInfo {
+  uint64_t sender_id = 0;   // +0x0D u64 BE
+  uint32_t stream_key = 0;  // +0x15 u32 BE
+  uint32_t kind = 0;        // +0x1D u32 BE & 0x7FFFFFFF (4 or 5)
+  uint32_t block_seq = 0;   // +0x21 u32 BE
+  uint64_t group_head = 0;  // +0x27D u64 BE
+};
+
+// Parses a plain retail DOA4 type-0x10 kind 4/5 spectator frame block (669 bytes). Returns nullopt for any
+// non-spectator packet, stream-close (kind 10), viewer-group table (kind 11), or malformed header length.
+std::optional<SpectatorBlockInfo> ParseSpectatorBlock(std::span<const uint8_t> datagram);
+
+struct SpectatorRingView {
+  uint32_t state = 0;          // 0x833F9F00 (5 = spectating)
+  uint32_t cur_chunk = 0;      // 0x833F9F04
+  uint32_t sub_frame = 0;      // 0x833F9F08
+  uint32_t record_idx = 0;     // 0x833F9F0C
+  uint32_t stream_key = 0;     // 0x833FA888
+  uint32_t stall_frames = 0;   // 0x833FA8A0
+  uint32_t slot_state[4] = {}; // 0x833FA874..80 (0 = empty, 1 = filled, 2 = playing)
+};
+
+// Called after sub_8243ADF8: when spectating (state == 5), stalled on an empty current slot for at least
+// kSpectatorSkipGraceFrames, and a future slot (cur_chunk + 1..3) is already filled (state == 1), skips
+// cur_chunk forward to the earliest filled slot and begins playing it immediately. Leaves the ring untouched
+// when no future slot is filled (preserving retail's stall_frames > 60 end-of-stream timeout).
+bool RecoverSpectatorRing(SpectatorRingView* ring);
+
+// Tracks the highest chunk sequence that has actively played for the current spectator stream so sub_824395E0
+// cannot rewind playback backward onto an already-played or skipped chunk when a late duplicate arrives.
+class SpectatorPlayTracker {
+ public:
+  void Reset();
+  void ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
+  bool ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state,
+                            uint32_t pkt_kind, uint32_t pkt_key, uint32_t pkt_seq) const;
+
+ private:
+  bool active_ = false;
+  bool has_played_ = false;
+  uint32_t stream_key_ = 0;
+  uint32_t max_played_ = 0;
+};
+
+// 7. Online lobby leave / host-migration stall fixes (sub_8242CCD0, sub_8242D1B0, sub_82447020):
+//    - Same-SID ROOM_CLAIM host migration: sub_8242CCD0 compares pkt+29 (new_sid) with *(mgr+32) (old_sid); when equal
+//      it replies 0x0D and returns early without calling sub_824480D8 -> sub_824486C8, leaving *(mgr+104) (session_obj+80,
+//      cached host in_addr) pointing at the departed old host. Future 0x06 leaves and 0x08 roster ACKs are then sent to
+//      the dead old host and silently dropped.
+//    - UDP/TCP clean-leave race & unclean disconnects: when 0x06/0x0A/0x0B is lost, server MEMBERS already removed the
+//      departed player from the room while DOA4's roster (0x833F81D0) and host-migration wait-list (session_obj+4104)
+//      still hold them, blocking reliable lobby-state ACKs (sub_824373B8) for up to 20s and stalling sub_82446588 for 10s.
+inline constexpr uint64_t kDepartSeenHostGraceMs = 500u;     // host (or guest observing slot 0 leave) after MEMBERS drop
+inline constexpr uint64_t kDepartSeenGuestGraceMs = 1500u;   // guest observing non-host leave (lets host 0x0A arrive first)
+inline constexpr uint64_t kDepartUnseenGraceMs = 2000u;      // peer never seen in MEMBERS (lets joiner TCP MEMBERS catch up)
+
+// True when `pkt` is a valid DOA4 0x0C migration probe accepted by retail guest sub_8242CCD0 that takes the
+// memcmp(new_sid, old_sid) == 0 early-return path and therefore skips updating *(mgr + 104).
+bool ShouldUpdateMigratedHostAddr(std::span<const uint8_t> pkt, uint32_t from_in_addr, uint64_t current_sid_be,
+                                  uint32_t is_host, uint32_t in_session, uint32_t substate, uint32_t session_state);
+
+struct DepartureReconcile {
+  std::vector<uint64_t> evict_roster;
+  std::vector<uint64_t> prune_waitlist;
+};
+
+// Reconciles DOA4's local roster (0x833F81D0) and migration 0x0C/0x0D wait-list against authoritative server MEMBERS.
+// Pure and deterministic: callers pass steady-clock milliseconds and current snapshots each frame.
+class MemberDepartureTracker {
+ public:
+  void Reset();
+  DepartureReconcile Tick(uint64_t now_ms, const std::array<uint8_t, 16>& token,
+                          std::span<const uint64_t> server_member_xuids, uint64_t local_xuid, bool is_host,
+                          std::span<const uint64_t> roster_xuids, std::span<const uint64_t> waitlist_xuids);
+
+ private:
+  struct Pending {
+    uint64_t xuid = 0;
+    uint64_t first_absent_ms = 0;
+    bool was_seen = false;
+  };
+  bool active_ = false;
+  std::array<uint8_t, 16> token_{};
+  std::vector<uint64_t> seen_xuids_;
+  std::vector<Pending> pending_;
+};
+
+// 8. Dual-silence fast peer eviction (sub_82447020 / sub_8242DFE8):
+//    Retail DOA4's peer silence timeout (sub_8242DFE8) waits 1200 frames (20s) before the host evicts a peer who
+//    rage-quit or froze without a clean 0x06 leave. Requiring BOTH DOA4 game-thread silence (>= 360f / 6s, > 1.5
+//    keepalive cycles) AND carrier I/O-thread silence (>= 6000ms with zero DIRECT/RELAY game/probe/answer datagrams)
+//    while our own server link is fresh (ServerSilenceMs < 4000ms) evicts dead peers cleanly without false positives
+//    on loading-screen hitches (carrier I/O thread keeps answering probes) or local Wi-Fi drops (server PONG stops).
+inline constexpr uint32_t kSilentServerFreshMs = 4000u;
+inline constexpr uint32_t kSilentHostFrames = 360u;         // 6.0s at 60 Hz (host, or guest observing slot 0)
+inline constexpr uint32_t kSilentHostCarrierMs = 6000u;     // 6.0s (24 missed 250ms carrier probes)
+inline constexpr uint32_t kSilentGuestOppFrames = 450u;     // 7.5s (guest observing active match opponent)
+inline constexpr uint32_t kSilentGuestOppCarrierMs = 7500u;
+
+bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, uint32_t doa4_silence_frames,
+                           std::optional<uint32_t> carrier_silence_ms, std::optional<uint32_t> server_silence_ms);
+
+// 9. Lobby room-keepalive resilience (sub_8242DFE8 / sub_82447020):
+//    Retail DOA4 sends its 21-byte type-5 keepalive (0x15) once every 240 frames (4s) with zero retries and evicts
+//    a peer when silence_frames (+384) exceeds 1200 frames (20s = 5 lost keepalives). Under ~20% UDP loss, 5 in a
+//    row drop even while active kChanGame traffic (0xFFB3, inputs, lobby packets) is flowing continuously.
+inline constexpr uint32_t kKeepaliveRefreshFrames = 600u;  // 10.0s (2.5 keepalive intervals, well below 1200f)
+inline constexpr uint32_t kKeepaliveGameFreshMs = 4000u;   // recent kChanGame packet proves peer's game loop is alive
+
+bool IsRoomKeepalivePacket(std::span<const uint8_t> d);
+bool ShouldRefreshKeepaliveSilence(uint32_t doa4_silence_frames, std::optional<uint32_t> game_silence_ms);
+
+// Whether send-before-wait / frame-top wait applies to this match step: fights always, scope=1 everywhere,
+// and low-delay (1..2) select scenes so character/stage select runs at 60 Hz instead of stalling to ~40 Hz.
+bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay);
+
+// Non-blocking drain of already-arrived inputs sitting in the carrier ring before the match step runs:
+// safe in both fight and select scenes whenever cap_ms > 0 and end_armed == 0 (never blocks).
+bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms);
 
 }  // namespace doa4::rpo::match

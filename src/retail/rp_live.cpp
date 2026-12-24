@@ -19,6 +19,7 @@
 // so a restart or a cancel from another thread during the completion completes nothing twice; a request shorter than
 // the structure its answer reads is not copied, and the answer refuses it.
 #include "rp_live.h"
+#include "rollback/rb_announce.h"
 
 #include <algorithm>  // M1 B3: std::find over the board holds' lists
 #include <array>
@@ -39,6 +40,7 @@
 #include <thread>
 #include <vector>
 
+#include <rex/kernel/guest_allocator.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/notification_broadcaster.h>
@@ -58,6 +60,7 @@
 
 #include "../doa4_intro_skip.h"
 #include "../doa4_sdk.h"
+#include "../doa4_ta_tag_all.h"
 
 // Mirrors sdk/src/xam/enumerator_object.h (not yet installed in include/rex/xam/; all symbols are
 // REX_XAM_API exported by rexxam).
@@ -106,6 +109,7 @@ const char* TestSwitch(const char* name);
 #include "rp_stats.h"
 #include "rp_storage.h"
 #include "rp_verify.h"
+#include "rpo_addr.h"
 #include "rpo_live.h"
 #include "rpo_match_hooks.h"  // match-wait Task 5: OnFrameTop
 #include "rpo_sessions.h"
@@ -200,6 +204,9 @@ struct State {
   // (rpo::live::BoardWantFirst), the kernel's object table (LookupObject), the memory's lock (Mapped) and
   // CompleteOverlappedEx: never mu, never a store or rooms call, never a log write.
   std::mutex overlapped_mu;
+  // Live in-place XNQOS RTT refresh (never taken with mu or overlapped_mu held).
+  std::mutex live_qos_mu;
+  net::LiveQosTracker live_qos;
   // Task 7 round 3b. The meeting store (rp_meet.h): one per process, opened by Install under `on` only, before guest
   // code, on the switch's DOA4_RP_DIR; never destroyed, never replaced, so it is read without a lock. Its methods block
   // on file I/O under the store's own mutex (round 3a: about 20 ms per file another process holds, a put that reads
@@ -447,8 +454,14 @@ void Emit(const std::vector<std::string>& lines) {
 }
 
 // The answer a notification belongs to, for its log line.
+constexpr uint32_t kNotifyLiveInviteAccepted = 0x02000002u;
+constexpr uint32_t kInviteAcceptedInfoMsg = 0x00058023u;
+constexpr uint32_t kMarshalArgsSize = 516u;
+
 const char* Source(const Notification& n) {
-  return n.id == kNotifyLiveConnection ? "live_connection" : "XamShowSigninUI";
+  if (n.id == kNotifyLiveConnection) return "live_connection";
+  if (n.id == kNotifyLiveInviteAccepted) return "invite_accepted";
+  return "XamShowSigninUI";
 }
 
 void Broadcast(const std::vector<Notification>& notes, const std::string& why) {
@@ -606,6 +619,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     const bool online = g_online.load(std::memory_order_relaxed);
     const bool xn_ok = r->consoles == 0 || (r->xnaddrs != 0 && Readable(r->xnaddrs, 4 * r->consoles));
     std::vector<uint32_t> pings;
+    std::vector<net::LiveQosEntry> tracked_entries;
     std::string pinged;
     for (uint32_t i = 0; i < r->consoles; ++i) {
       std::optional<uint64_t> id;
@@ -621,6 +635,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
         }
         const rpo::live::PingAnswer a = rpo::live::PingFor(xn);
         pings.push_back(a.ms);
+        if (const std::optional<uint32_t> num = rpo::NumberOfXnAddr(xn); num && *num != rpo::live::Number()) {
+          tracked_entries.push_back(net::LiveQosEntry{net::kQosHeaderSize + net::kQosInfoSize * i, *num,
+                                                      uint16_t(std::min<uint32_t>(a.ms, 65535u))});
+        }
         pinged += (i ? "," : "") + std::to_string(a.ms) + " " + rpo::live::SourceText(a.source);
         if (id) data[i] = rpo::live::QosDataFor(*id);
       } else if (id && s.store) {
@@ -647,10 +665,15 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
       rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
       return session::kFail;
     }
+    DOA4_RB_ANNOUNCE(Host(block), bytes.size());
     std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
     const uint32_t handed = block;
     block = 0;  // B5: the game's from here (XNetQosRelease)
+    if (online) {
+      std::lock_guard<std::mutex> ql(s.live_qos_mu);
+      s.live_qos.Track(handed, std::move(tracked_entries));
+    }
     std::string event = "none";
     if (r->event != 0) {
       auto ev = (rt && rt->IsLoaded()) ? rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(r->event)
@@ -698,6 +721,7 @@ std::optional<uint32_t> XnAddrToInAddr(std::span<const uint32_t> args) {
     rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=@{} -> not answered ({})", Hex8(xn), why));
     return std::nullopt;
   }
+  DOA4_RB_ANNOUNCE(Host(out), in->size());
   std::memcpy(Host(out), in->data(), in->size());
   rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=copy {} -> in_addr {}.{}.{}.{} -> 0x0", net::CopyOf(a),
                           (*in)[0], (*in)[1], (*in)[2], (*in)[3]));
@@ -786,6 +810,13 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
       } else {
         rep.views = stats::DecodeSpecs(
             std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize), r.specs_count);
+        std::vector<uint32_t> guest_view_ids;
+        guest_view_ids.reserve(rep.views->size());
+        const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsEnum();
+        for (stats::View& v : *rep.views) {
+          guest_view_ids.push_back(v.id);
+          v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
+        }
         const uint32_t size = stats_enum::BufferSize(r.rows, *rep.views);
         rep.size = size;
         block = space ? space->SystemHeapAlloc(size) : 0;
@@ -832,6 +863,10 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                      : stats::DescribeStored(hits, none_why, misses);
             std::string cut_text = stats::DescribeCut(reply);
             std::vector<uint8_t> item_bytes = reply.bytes;
+            if (remap_ta_tag_all) {
+              doa4::ta_tag_all::RestoreGuestViewIds(item_bytes, guest_view_ids);
+            }
+            const std::vector<uint8_t> block_bytes = item_bytes;
             rex::kernel::X_HANDLE enum_handle = rex::kernel::kXInvalidHandleValue;
             const rex::kernel::X_STATUS init = rex::xam::CreateEnumerator(
                 &enum_handle,
@@ -844,6 +879,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                         uint32_t* written_count) mutable -> uint32_t {
                       if (delivered) return rex::kernel::X_ERROR_NO_MORE_FILES;
                       delivered = true;
+                      DOA4_RB_ANNOUNCE(buffer_data, item.size());
                       std::memcpy(buffer_data, item.data(), item.size());
                       if (written_count) *written_count = 1;
                       return rex::kernel::X_ERROR_SUCCESS;
@@ -874,15 +910,17 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->own_row = row;
                 hold->request = r;
                 hold->views = *rep.views;
+                hold->guest_view_ids = guest_view_ids;
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
                 hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
-                // M1 U16b-1 (R358, G1): a vote-totals board (no server tally) fails at the first frame step with its
-                // own mark kind (Decide's row 0); the block stays the own-row block (never 0 rows, rp_enum.h).
-                hold->no_world = rpo::board_hold::HasVoteTotalView(*rep.views);
+                // World-aggregate views 0x12-0x15 (Popularity / Strength) are fetched from the server like other
+                // boards; an older server returning an empty page falls back to FailKind::kNoWorld in Decide.
+                hold->no_world = false;
                 hold_ref = std::move(e);
               }
-              std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
+              DOA4_RB_ANNOUNCE(Host(block), block_bytes.size());
+              std::memcpy(Host(block), block_bytes.data(), block_bytes.size());  // == size bytes
               const uint32_t results = block;
               {  // R168: kept for this handle pointer; the create-before-last's block (m4) is freed below (an
                  // allocation that throws here keeps nothing: the catch frees this block, and nothing is freed)
@@ -999,6 +1037,7 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
     if (s.answers.Skipped("xnaddr") || args.size() < 2) return std::nullopt;
     if (!Mapped(args[1], 36, rex::memory::PageAccess::kReadWrite)) return std::nullopt;  // the SDK's own path
     const auto bytes = XnAddrBytes(s.index);
+    DOA4_RB_ANNOUNCE(Host(args[1]), bytes.size());
     std::memcpy(Host(args[1]), bytes.data(), bytes.size());
     return kXnAddrStatus;
   }
@@ -1006,6 +1045,23 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
   // takes the SDK's path). This hook may call the store with neither State::mu nor State::overlapped_mu held (R92).
   if (name == "NetDll_XNetQosListen" && !s.answers.Skipped("qos_listen") && args.size() >= 6) return QosListen(args);
   if (name == "NetDll_XNetQosLookup" && !s.answers.Skipped("qos_lookup")) return QosLookup(args);
+  if (name == "NetDll_XNetQosRelease" && args.size() >= 2) {
+    bool was_tracked = false;
+    {
+      std::lock_guard<std::mutex> ql(s.live_qos_mu);
+      was_tracked = s.live_qos.Release(args[1]);
+    }
+    if (args[1] != 0u && !was_tracked && g_online.load(std::memory_order_relaxed)) {
+      // Guard against duplicate XNetQosRelease after a rollback rewind resurrects an already-freed member's XNQOS ptr.
+      return 0u;
+    }
+    return std::nullopt;  // let SDK free the system-heap XNQOS block
+  }
+  if (name == "NetDll_XNetCleanup") {
+    std::lock_guard<std::mutex> ql(s.live_qos_mu);
+    s.live_qos.Clear();
+    return std::nullopt;
+  }
   if (name == "NetDll_XNetXnAddrToInAddr" && !s.answers.Skipped("xnaddr_inaddr")) return XnAddrToInAddr(args);
   // Task 13: the stats enumerator (a synchronous call's hook: the store may be called here, R92)
   if (stats_enum::Takes(name, s.answers)) return StatsEnum(args);
@@ -1092,6 +1148,13 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
       ids = stats::DecodeIds(std::span<const uint8_t>(Host(r.xuids_ptr), r.xuids_count * 8), r.xuids_count);
       views = stats::DecodeSpecs(std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize),
                                  r.specs_count);
+      std::vector<uint32_t> guest_view_ids;
+      guest_view_ids.reserve(views.size());
+      const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsRead();
+      for (stats::View& v : views) {
+        guest_view_ids.push_back(v.id);
+        v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
+      }
       // The buffer is checked first: a size the guest has not mapped is never allocated here.
       if (!Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
         code = stats::kInvalidArg;
@@ -1108,7 +1171,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           };
         }
         stats::StoreOutcome outcome = stats::StoreOutcome::kAnswer;
-        const stats::Reply reply =
+        stats::Reply reply =
             stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses, &outcome));
         code = reply.code;
         if (outcome == stats::StoreOutcome::kUnreadableRetry && t_may_retry) {
@@ -1128,6 +1191,10 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           why = "the result does not fit";
           hits.clear();  // nothing was written: no row was given
         } else {
+          if (remap_ta_tag_all) {
+            doa4::ta_tag_all::RestoreGuestViewIds(reply.bytes, guest_view_ids);
+          }
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
           cut = stats::DescribeCut(reply);  // Task 11 cols round: rows or column arrays left out for want of room
         }
@@ -1199,7 +1266,9 @@ uint32_t StatsWrite(uint32_t buffer) {
         bool online = false;  // Task 16a: the result is the online write's, set after the loop
       };
       std::vector<ViewLine> view_lines;
-      for (const stats::WriteView& v : views) {
+      const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsWrite();
+      for (stats::WriteView v : views) {
+        v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
         const uint32_t n = stats::TakenProperties(v.properties_count);
         std::vector<stats::Property> properties;
         stats::StoreResult result;
@@ -1342,6 +1411,7 @@ uint32_t StoragePath(uint32_t buffer) {
           why = "path or length not writable";
         } else {
           if (!reply.path_bytes.empty()) {
+            DOA4_RB_ANNOUNCE(Host(r.server_path_ptr), reply.path_bytes.size());
             std::memcpy(Host(r.server_path_ptr), reply.path_bytes.data(), reply.path_bytes.size());
           }
           rex::memory::store_and_swap<uint32_t>(Host(r.server_path_length_ptr), *reply.length);
@@ -1354,6 +1424,27 @@ uint32_t StoragePath(uint32_t buffer) {
                           reply.length && reply.code == storage::kSuccess ? std::to_string(*reply.length) : "-",
                           reply.code, why.empty() ? "" : " (" + why + ")"));
   return reply.code;
+}
+
+// Async XLiveBase (0xFC) tasks (XStorageEnumerate 0x0005000A, XStringVerify 0x0005000D) allocate their
+// XLIVE_ASYNC_TASK block (~12-36 KB) from the 384 KB title workspace via XamAlloc(0, ...) and skip XamFree when
+// XMsgStartIORequest returns ERROR_IO_PENDING; XLiveBase owns freeing the block on completion. Free it here so
+// repeated chat verifications and storage enumerations never exhaust the title workspace (E_OUTOFMEMORY -> censored
+// lobby chat).
+bool IsAsyncTaskMessage(uint32_t app, uint32_t message) {
+  return app == verify::kApp && (message == storage::kEnumerate || message == verify::kMessage);
+}
+
+void FreeTaskBlock(uint32_t task_ptr) {
+  if (task_ptr == 0) return;
+  if (auto* rt = doa4::sdk::Runtime(); rt && rt->IsLoaded()) {
+    rt->GetGuestWorkspace().Free(task_ptr);
+  }
+}
+
+void FreeDroppedTask(const async::Request& r) {
+  if (!IsAsyncTaskMessage(r.app, r.message) || r.copy == 0) return;
+  if (const std::optional<uint32_t> task_ptr = Read32(r.copy)) FreeTaskBlock(*task_ptr);
 }
 
 // XStorageEnumerate (built-in answer storage_enum; rp_storage.h). The message's first word (the task), the task's 0x4C
@@ -1396,13 +1487,17 @@ uint32_t StorageEnum(uint32_t buffer) {
     if (readable) {
       const storage::EnumReply reply = storage::Enumerate(task, marshalled);
       code = reply.code;
-      if (code == storage::kSuccess) std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());
+      if (code == storage::kSuccess) {
+        DOA4_RB_ANNOUNCE(Host(task->results_ptr), reply.bytes.size());
+        std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());
+      }
     }
   }
   rp::LogLine(fmt::format("stand-in storage_enum: path={} start={} max={} results={:#x} at=@{} -> {:#x}{}",
                           req ? storage::Ascii(req->path) : "-", req ? req->starting_index : 0,
                           req ? req->max_results : 0, task ? task->results_size : 0,
                           Hex8(task ? task->results_ptr : 0), code, why.empty() ? "" : " (" + why + ")"));
+  if (task_ptr && *task_ptr != 0) FreeTaskBlock(*task_ptr);
   return code;
 }
 
@@ -1422,13 +1517,14 @@ uint32_t StringVerify(uint32_t buffer) {
   std::string why;
   std::optional<uint16_t> strings;
   std::string req = "-";  // fix round 1 (LR34): verify::RequestText once the request range is readable
+  std::optional<uint32_t> task_ptr;
   storage::Task task;
   // The look-around fix round (M6 of 2a's review, R-g): verify::BuildReply allocates results_size host bytes, a size the
   // guest sets, so the whole answer runs under a catch, as StatsEnum's (an allocation failure never leaves through the
   // hook, R52 m2): X_E_FAIL (session::kFail), the reason "internal error", nothing written (the only guest write is the
   // last statement of the success branch, after which nothing throws).
   try {
-    const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
+    task_ptr = buffer ? Read32(buffer) : std::nullopt;
     if (!task_ptr) {
       why = "message @" + Hex8(buffer) + " not readable";
     } else if (*task_ptr == 0 || !Readable(*task_ptr, storage::kTaskSize)) {
@@ -1460,6 +1556,7 @@ uint32_t StringVerify(uint32_t buffer) {
             why = records;
           } else if (const std::optional<std::vector<uint8_t>> reply =
                          verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
+            DOA4_RB_ANNOUNCE(Host(task.results_ptr), reply->size());
             std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
             code = verify::kSuccess;
           } else {
@@ -1476,6 +1573,7 @@ uint32_t StringVerify(uint32_t buffer) {
   rp::LogLine(fmt::format("stand-in string_verify: strings={} req={} results=@{} size={} -> {:#x}{}",
                           strings ? std::to_string(*strings) : std::string("-"), req, Hex8(task.results_ptr),
                           task.results_size, code, why.empty() ? "" : " (" + why + ")"));
+  if (task_ptr && *task_ptr != 0) FreeTaskBlock(*task_ptr);
   return code;
 }
 
@@ -1524,8 +1622,14 @@ uint32_t SessionContext(uint32_t buffer) {
     r = session::DecodeContext(std::span<const uint8_t, session::kContextRequestSize>(Host(buffer),
                                                                                     session::kContextRequestSize));
     if (OwnUser(r.user_index, r.xuid)) {
-      std::lock_guard<std::mutex> lock(s.mu);
-      s.settings.contexts[r.id] = r.value;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.settings.contexts[r.id] = r.value;
+      }
+      if (g_online.load(std::memory_order_relaxed) && rpo::live::Online() &&
+          (r.id == 0x00008001u || r.id == 0x00000002u)) {
+        rpo::live::SetLocalPresenceContext(r.id, r.value);
+      }
     } else {
       kept = " (not kept: another user)";
     }
@@ -1596,6 +1700,32 @@ std::vector<uint64_t> SessionsLeaveJoinedBefore(uint32_t object) {
   std::lock_guard<std::mutex> lock(s.sessions_mu);
   return s.sessions.LeaveJoinedBefore(object);
 }
+bool SessionsHasActiveJoined(uint32_t exclude_object, uint64_t sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.HasActiveJoined(exclude_object, sid);
+}
+std::optional<uint64_t> SessionsActiveJoinedSid(uint32_t object) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.ActiveJoinedSid(object);
+}
+std::vector<uint64_t> SessionsLeaveJoinedExcept(uint32_t object, uint64_t keep_sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.LeaveJoinedExcept(object, keep_sid);
+}
+void SessionsMarkJoinedLeft(uint32_t exclude_object, uint64_t sid) {
+  if (sid == 0) return;
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.MarkJoinedLeft(exclude_object, sid);
+}
+void SessionsFinishHostCreate(uint32_t object, uint32_t ticket, uint64_t final_sid, uint64_t mark_left_sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.FinishHostCreate(object, ticket, final_sid, mark_left_sid);
+}
 rpo::sessions::Route SessionsReport(uint32_t object, rpo::sessions::Kind kind) {
   State& s = St();
   std::lock_guard<std::mutex> lock(s.sessions_mu);
@@ -1637,8 +1767,15 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
   uint32_t code = rpo::live::kRefusedResult;
   std::string what = "not held", why;
   std::optional<session::CreateRequest> local;  // R298: a local create's request
+  std::optional<rpo::live::CreateCall> call;
+  uint32_t create_obj = 0;
   try {
-    const std::optional<rpo::live::CreateCall> call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
+    call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
+    if (buffer != 0 && Readable(buffer, session::kCreateRequestSize)) {
+      create_obj = session::DecodeCreate(
+                       std::span<const uint8_t, session::kCreateRequestSize>(Host(buffer), session::kCreateRequestSize))
+                       .object;
+    }
     if (call) {
       code = rpo::live::FinishGameCreate(ticket);  // first: the ticket is taken whatever follows
       what = std::string(call->host ? "host" : "join") + " id=" + session::IdText(call->sid);
@@ -1653,14 +1790,18 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
         }
         if (!ok) {
           rpo::live::Report(rpo::wire::kTypeRoomDelete, call->sid);
+          if (call->claim_orig_sid != 0) SessionsMarkJoinedLeft(create_obj, call->claim_orig_sid);
           code = session::kInvalidArg;
           why = "info or nonce not writable: the room is deleted again";
         } else {
           const std::array<uint8_t, 8> nonce = session::NonceBytes(call->nonce);
           const std::array<uint8_t, session::kInfoSize> info =
               session::InfoBytes(call->sid, int(rpo::live::Number()), session::HostForm::kPlayer);
+          DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), nonce.size());
           std::memcpy(Host(c.nonce_ptr), nonce.data(), nonce.size());
+          DOA4_RB_ANNOUNCE(Host(c.info_ptr), info.size());
           std::memcpy(Host(c.info_ptr), info.data(), info.size());
+          SessionsFinishHostCreate(c.object, ticket, call->sid, call->claim_orig_sid);
         }
       }
     } else if (ticket != 0) {
@@ -1686,7 +1827,12 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
     rp::LogLine(
         fmt::format("stand-in session_create: online {} -> {:#x}{}", what, code, why.empty() ? "" : " (" + why + ")"));
   }
-  if (code != 0) SessionsDropTicket(ticket);  // R298: no success for the game, no session entry
+  if (code != 0) {
+    if (call && call->left_previous && call->claim_orig_sid != 0) {
+      SessionsMarkJoinedLeft(create_obj, call->claim_orig_sid);
+    }
+    SessionsDropTicket(ticket);  // R298: no success for the game, no session entry
+  }
   return code;
 }
 
@@ -1737,7 +1883,9 @@ uint32_t SessionCreate(uint32_t buffer) {
                                                         : r.existed ? std::string(" (removed)")
                                                                     : std::string(" (not there)"));
         }
+        DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), a.nonce_bytes.size());
         std::memcpy(Host(c.nonce_ptr), a.nonce_bytes.data(), a.nonce_bytes.size());
+        DOA4_RB_ANNOUNCE(Host(c.info_ptr), a.info.size());
         std::memcpy(Host(c.info_ptr), a.info.data(), a.info.size());
         {
           std::lock_guard<std::mutex> lock(s.mu);
@@ -1815,7 +1963,9 @@ uint32_t SessionSearchOnline(uint32_t buffer) {
         reply = session::BuildSearch(r, sessions, int(rpo::live::Number()), session::HostForm::kPlayer);
         code = reply.code;
         if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
           std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
         } else {
           why = "refused by the reply's checks";
@@ -1880,7 +2030,9 @@ uint32_t SessionSearch(uint32_t buffer) {
         reply = session::BuildSearch(r, sessions, s.index);
         code = reply.code;
         if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
           std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
         } else {
           why = "refused by the reply's checks";
@@ -1898,6 +2050,125 @@ uint32_t SessionSearch(uint32_t buffer) {
                           reply.no_room, r.num_results, r.results_size, Hex8(r.results_ptr),
                           missed || t_retries ? fmt::format(" missed={} tries={}", missed, t_retries + 1) : "", code,
                           why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XSessionSearchByID (0xFB / 0x000B001B; built-in answer session_search_by_id).
+// DOA4 allocates exactly 180 bytes (0xB4) for the result buffer; BuildSearchById emits only compact contexts
+// {3, 4, 5, 0x0000800A} and prop[0x10000001] (<= 160 B <= 180 B), omitting ctx[8] and rank props.
+uint32_t SessionSearchById(uint32_t buffer) {
+  session::SearchByIdRequest r;
+  session::SearchReply reply;
+  uint32_t code = session::kInvalidArg;
+  std::string why;
+  bool found_room = false;
+  try {
+    if (buffer == 0 || !Readable(buffer, session::kSearchByIdRequestSize)) {
+      why = "request @" + Hex8(buffer) + " not readable";
+    } else {
+      r = session::DecodeSearchById(std::span<const uint8_t, session::kSearchByIdRequestSize>(
+          Host(buffer), session::kSearchByIdRequestSize));
+      if (r.results_ptr == 0 || r.results_size < session::kHeaderSize ||
+          !Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
+        why = "result buffer not writable";
+      } else {
+        std::optional<session::Session> sess;
+        if (g_online.load(std::memory_order_relaxed)) {
+          rpo::wire::RoomEntry entry;
+          if (rpo::live::PeekPendingInviteRoom(r.sid, &entry)) {
+            found_room = true;
+            if (std::optional<meet::Record> rec = rpo::wire::DecodeRecord(entry.record)) {
+              std::string w;
+              if (rpo::live::RecordFollowsMeetRules(*rec)) {
+                sess = session::FromRecord(r.sid, *rec, w, session::HostForm::kPlayer);
+                if (sess && sess->host == int(entry.host_number)) {
+                  const uint32_t pub_cap = sess->open_public + sess->filled_public;
+                  const uint32_t priv_cap = sess->open_private + sess->filled_private;
+                  const bool has_live_slots =
+                      (uint64_t(pub_cap) + priv_cap) > 0 &&
+                      (uint64_t(sess->filled_public) + sess->filled_private) == uint64_t(entry.filled);
+                  if (!has_live_slots) {
+                    const uint32_t filled_pub = std::min<uint32_t>(entry.filled, pub_cap);
+                    const uint32_t filled_priv =
+                        std::min<uint32_t>(uint32_t(entry.filled) - filled_pub, priv_cap);
+                    sess->filled_public = filled_pub;
+                    sess->open_public = pub_cap - filled_pub;
+                    sess->filled_private = filled_priv;
+                    sess->open_private = priv_cap - filled_priv;
+                  }
+                } else {
+                  why = sess ? "host mismatch" : ("unreadable record: " + w);
+                  sess.reset();
+                }
+              } else {
+                why = "record breaks meet rules";
+              }
+            } else {
+              why = "record decode failed";
+            }
+          }
+        }
+        reply = session::BuildSearchById(r, sess, session::HostForm::kPlayer);
+        code = reply.code;
+        if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
+          std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
+          std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());
+        } else {
+          why = "refused by the reply's checks";
+        }
+      }
+    }
+  } catch (...) {
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_search_by_id: sid={} found={} results={} bytes={} size={:#x} at=@{} -> "
+                          "{:#x}{}",
+                          session::IdText(r.sid), found_room ? 1 : 0, reply.ids.size(), reply.bytes.size(),
+                          r.results_size, Hex8(r.results_ptr), code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XInviteGetAcceptedInfo (0xFC / 0x00058023; built-in answer invite_accepted_info).
+// Called via XMsgInProcessCall(0xFC, 0x00058023, r5=task_ptr, r6=args_ptr), where r6 (`length`) is a guest pointer
+// to a 516-byte XMARSHAL_ARGS struct: +12 = user_index_ptr, +28 = pInviteInfo (84 B), +512 = arg_count (>= 2).
+uint32_t InviteAcceptedInfo(uint32_t args_ptr) {
+  uint32_t code = session::kFail;  // 0x80004005 (E_FAIL)
+  std::string why;
+  uint32_t user_index = 0;
+  uint32_t p_invite_info = 0;
+  if (!g_online.load(std::memory_order_relaxed)) {
+    why = "not online";
+  } else if (args_ptr == 0 || !Readable(args_ptr, kMarshalArgsSize)) {
+    why = "args @" + Hex8(args_ptr) + " not readable";
+  } else {
+    const uint32_t arg_count = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 512));
+    const uint32_t user_index_ptr = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 12));
+    p_invite_info = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 28));
+    if (arg_count < 2) {
+      why = fmt::format("arg_count={} < 2", arg_count);
+    } else if (user_index_ptr == 0 || !Readable(user_index_ptr, 4)) {
+      why = "user_index @" + Hex8(user_index_ptr) + " not readable";
+    } else if (p_invite_info == 0 ||
+               !Mapped(p_invite_info, uint32_t(rpo::friends::kXInviteInfoSize),
+                       rex::memory::PageAccess::kReadWrite)) {
+      why = "pInviteInfo @" + Hex8(p_invite_info) + " not writable";
+    } else {
+      user_index = rex::memory::load_and_swap<uint32_t>(Host(user_index_ptr));
+      std::array<uint8_t, rpo::friends::kXInviteInfoSize> info{};
+      if (!rpo::live::TakePendingInviteInfo(&info)) {
+        why = "no pending invite";
+      } else {
+        DOA4_RB_ANNOUNCE(Host(p_invite_info), info.size());
+        std::memcpy(Host(p_invite_info), info.data(), info.size());
+        code = session::kSuccess;
+      }
+    }
+  }
+  rp::LogLine(fmt::format("stand-in invite_accepted_info: user={} args=@{} out=@{} -> {:#x}{}", user_index,
+                          Hex8(args_ptr), Hex8(p_invite_info), code, why.empty() ? "" : " (" + why + ")"));
   return code;
 }
 
@@ -1931,7 +2202,18 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
         }
         rp::LogLine(fmt::format("stand-in session: leave obj=@{} who={} self={} xuids=[{}]", Hex8(object),
                                 rpo::sessions::LeaveWhoName(who), Hex16(self_xuid), xuid_list));
-        if (who == rpo::sessions::LeaveWho::kRemote) skip_report = true;
+        if (who == rpo::sessions::LeaveWho::kRemote) {
+          skip_report = true;
+        } else if (const std::optional<uint64_t> joined_sid = SessionsActiveJoinedSid(object);
+                   joined_sid && rpo::live::ClaimingSid(*joined_sid)) {
+          // Host migration: DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+          // XSessionCreate(HOST). Suppress it without marking the old entry left so that if the claim is cancelled
+          // before finishing, XSessionDelete(old_obj) still cleans up the room; on claim/fallback completion
+          // SessionsFinishHostCreate marks the old entry left.
+          skip_report = true;
+          rp::LogLine(fmt::format("stand-in session: leave obj=@{} suppressed (claim in flight for {})", Hex8(object),
+                                  session::IdText(*joined_sid)));
+        }
       }
       if (!skip_report) {
         const rpo::sessions::Route route = SessionsReport(object, kind);
@@ -1955,6 +2237,9 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
     if (message == session::kSetProperty && !s.answers.Skipped("session_property")) return SessionProperty(buffer);
     if (message == session::kCreate && !s.answers.Skipped("session_create")) return SessionCreate(buffer);
     if (message == session::kSearch && !s.answers.Skipped("session_search")) return SessionSearch(buffer);
+    if (message == session::kSearchById && !s.answers.Skipped("session_search_by_id")) {
+      return SessionSearchById(buffer);
+    }
   }
   if (app == stats::kApp && message == stats::kMessage) {
     if (const std::optional<stats::Shape> shape =
@@ -1978,6 +2263,11 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
   // the look-around fix round: XStringVerify (DOA4's schema index 0x0D = ordinal 0x0801; see LR1)
   if (app == verify::kApp && message == verify::kMessage && !s.answers.Skipped("string_verify")) {
     return StringVerify(buffer);
+  }
+  // XInviteGetAcceptedInfo (0xFC / 0x00058023): XMsgInProcessCall passes XMARSHAL_ARGS* in r6 (`length`)
+  if (app == kFileXmsgAppXlivebase && message == kInviteAcceptedInfoMsg &&
+      !s.answers.Skipped("invite_accepted_info")) {
+    return InviteAcceptedInfo(length);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   // XLIVEBASE 0x0005800E (XUserMuteListQuery, sub_82965258):
@@ -2029,13 +2319,25 @@ uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
     settings = s.settings;
   }
   const bool host = rpo::sessions::ShapeOf(c.flags) == rpo::sessions::Shape::kHost;  // R298
+  std::optional<uint64_t> claim_sid;
   if (host) {
-    for (const uint64_t sid : SessionsLeaveJoinedBefore(c.object)) {
-      rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
-      rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+    const uint64_t cur = rpo::live::CurrentSid();
+    if (cur != 0 && !rpo::live::Hosting() && SessionsHasActiveJoined(c.object, cur)) {
+      claim_sid = cur;
+      for (const uint64_t sid : SessionsLeaveJoinedExcept(c.object, cur)) {
+        rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
+        rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+      }
+      rp::LogLine(fmt::format("stand-in session: claiming {} for host migration", session::IdText(*claim_sid)));
+    } else {
+      for (const uint64_t sid : SessionsLeaveJoinedBefore(c.object)) {
+        rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
+        rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+      }
     }
   }
-  const rpo::live::CreateCall call = rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64());
+  const rpo::live::CreateCall call =
+      rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64(), claim_sid);
   if (call.ticket != 0) SessionsPutRoom(c.object, call.sid, host, call.ticket);  // R298
   return call.ticket;
 }
@@ -2074,11 +2376,13 @@ constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
   if (app == session::kApp && message == session::kSetProperty) return session::kPropertyRequestSize;
   if (app == session::kApp && message == session::kCreate) return session::kCreateRequestSize;
   if (app == session::kApp && message == session::kSearch) return session::kSearchRequestSize;
+  if (app == session::kApp && message == session::kSearchById) return session::kSearchByIdRequestSize;
   // Task 11: XGI_STATS_WRITE for both (the arrays it points to are read from guest memory by the answer)
   if (app == stats::kApp && message == stats::kWriteMessage) return stats::kWriteRequestSize;
   if (app == stats::kApp && message == stats::kFlushMessage) return stats::kWriteRequestSize;
   // the look-around fix round: XStringVerify reads the task pointer, its first word, as storage_enum does
   if (app == verify::kApp && message == verify::kMessage) return 4;
+  if (app == kFileXmsgAppXlivebase && message == kInviteAcceptedInfoMsg) return 4;
   return 0;
 }
 // True when kBuiltIns holds the answer `name` and it answers app:message.
@@ -2095,21 +2399,25 @@ static_assert(BuiltInAnswers("session_context", session::kApp, session::kSetCont
 static_assert(BuiltInAnswers("session_property", session::kApp, session::kSetProperty));
 static_assert(BuiltInAnswers("session_create", session::kApp, session::kCreate));
 static_assert(BuiltInAnswers("session_search", session::kApp, session::kSearch));
+static_assert(BuiltInAnswers("session_search_by_id", session::kApp, session::kSearchById));
+static_assert(BuiltInAnswers("invite_accepted_info", 0xFC, 0x00058023));
 static_assert(BuiltInAnswers("stats_write", stats::kApp, stats::kWriteMessage));
 static_assert(BuiltInAnswers("stats_flush", stats::kApp, stats::kFlushMessage));
 static_assert(BuiltInAnswers("string_verify", 0xFC, 0x0005000D) &&
               BuiltInAnswers("string_verify", verify::kApp, verify::kMessage));
 static_assert(RequestBytes(0xFC, 0x0005000D) == 4 && RequestBytes(0xFC, 0x0005000C) == 0 &&
-              RequestBytes(0xFC, 0x0005000E) == 0);
+              RequestBytes(0xFC, 0x0005000E) == 0 && RequestBytes(0xFC, 0x00058023) == 4);
 static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
                   RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0 &&
                   RequestBytes(0xFB, 0x000B0006) == 0x18 && RequestBytes(0xFB, 0x000B0007) == 0x20 &&
                   RequestBytes(0xFB, 0x000B0010) == 0x1C && RequestBytes(0xFB, 0x000B0016) == 0x20 &&
+                  RequestBytes(0xFB, 0x000B001B) == 0x14 &&
                   RequestBytes(0xFB, 0x000B0012) == 0 && RequestBytes(0xFB, 0x000B0025) == 0x18 &&
                   RequestBytes(0xFB, 0x000B0026) == 0x18 && RequestBytes(0xFB, 0x000B0024) == 0,
               "the request sizes of rp_async.h CopySize's need (XGI structures: fork src/xenia/kernel/xam/apps/"
               "xgi_app.cc:69-85, src/xenia/kernel/xnet.h:1492-1503, :1580-1589 and :1591-1597)");
-static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy);
+static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy &&
+              session::kSearchByIdRequestSize <= async::kMaxCopy);
 static_assert([] {
   int answered = 0;  // every built-in answer of an application message has its request size here
   for (const BuiltIn& b : kBuiltIns) {
@@ -2117,7 +2425,7 @@ static_assert([] {
     if (RequestBytes(b.app, b.message) == 0) return false;
     ++answered;
   }
-  return answered == 10;  // Task 11: stats_write and stats_flush; the look-around fix round: string_verify
+  return answered == 12;  // + session_search_by_id, invite_accepted_info
 }());
 
 // Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made
@@ -2163,6 +2471,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
       superseded = s.pending.Supersede(overlapped, &dropped);
     }
     if (superseded == async::Superseded::kDropped && dropped) {
+      FreeDroppedTask(*dropped);
       FreeCopy(dropped->copy);
       if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring): its ticket is Taken until done
       SessionsDropTicket(dropped->held);                           // R298: superseded, never told success
@@ -2192,6 +2501,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     auto* space = doa4::sdk::GuestSpace();
     const uint32_t copy = space ? space->SystemHeapAlloc(*n) : 0;
     if (copy != 0) {
+      DOA4_RB_ANNOUNCE(Host(copy), *n);
       std::memcpy(Host(copy), Host(buffer), *n);
       r.copy = copy;
     }
@@ -2242,6 +2552,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     if (added != async::Added::kRefused) MarkPending(overlapped);
   }
   if (added == async::Added::kRefused) {
+    FreeDroppedTask(r);
     FreeCopy(r.copy);
     if (r.held != 0) rpo::live::Abandon(r.held);  // Task 14 (wiring)
     SessionsDropTicket(r.held);                   // R298: refused by the full queue
@@ -2250,6 +2561,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     return async::kRefused;
   }
   if (added == async::Added::kReplaced && dropped) {
+    FreeDroppedTask(*dropped);
     FreeCopy(dropped->copy);
     if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring)
     SessionsDropTicket(dropped->held);                           // R298: replaced, never told success
@@ -2443,6 +2755,7 @@ bool CancelHook(uint32_t overlapped) {
     return here;
   }
   if (!r) return true;
+  FreeDroppedTask(*r);
   FreeCopy(r->copy);
   if (r->held != 0) rpo::live::Abandon(r->held);  // Task 14 (wiring): its ticket is Taken until done
   SessionsDropTicket(r->held);                     // R298: cancelled before its answer, never told success
@@ -2575,6 +2888,7 @@ void BoardStep() {
       rpo::stats::BoardKey key;
       stats_enum::Request request;
       std::vector<stats::View> views;
+      std::vector<uint32_t> guest_view_ids;
       bh::BoardState state;
       std::optional<stats::Reply> built;
     };
@@ -2591,6 +2905,7 @@ void BoardStep() {
         v.key = h.key;
         v.request = h.request;
         v.views = h.views;
+        v.guest_view_ids = h.guest_view_ids;
         seen.push_back(std::move(v));
       }
     }
@@ -2602,6 +2917,9 @@ void BoardStep() {
         const rpo::stats::GuestPage guest = rpo::stats::GuestRows(*v.state.fresh, &skipped);
         v.built = stats_enum::BuildPageResults(v.request, v.views, v.results, v.size, guest.ids,
                                                v.state.fresh->total, guest.rows);
+        if (v.built->code == stats_enum::kSuccess && !v.guest_view_ids.empty()) {
+          doa4::ta_tag_all::RestoreGuestViewIds(v.built->bytes, v.guest_view_ids);
+        }
       }
     }
     released.reserve(bh::kMaxHolds);  // R332, Task 3b: per claimed hold (at most kMaxHolds) its lookup only
@@ -2714,7 +3032,7 @@ void BoardStep() {
           lines.push_back(fmt::format("boards: block @{} kept for the process (its hold completed)", Hex8(results)));
         }
         // for BoardFailedTake, with the hold's kind (M1 U16b-1, R358): a fixed list, no allocation
-        if (path == Path::kFail) MarkBoardFailed(s, ov, rpo::board_hold::FailKindOf(*h));
+        if (path == Path::kFail) MarkBoardFailed(s, ov, rpo::board_hold::FailKindOf(*h, why));
         switch (path) {  // the guest writes and the completion
           case Path::kNoWrite:
             break;
@@ -2730,7 +3048,11 @@ void BoardStep() {
           case Path::kServe: {
             uint32_t consumed = 0;
             e->write_items(0, scratch.data(), &consumed);
-            if (bytes) std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
+            if (bytes) {
+              DOA4_RB_ANNOUNCE(Host(results), size);
+              std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
+            }
+            DOA4_RB_ANNOUNCE(Host(buffer), size);
             std::memcpy(Host(buffer), Host(results), size);              // one item, as XamEnumerate copies it
             CompleteOverlapped(ov, 0, 0, 1);
             break;
@@ -2788,6 +3110,7 @@ std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uin
   if (g_on.load(std::memory_order_relaxed) && name == "XamNotifyCreateListener" && result != 0 && !args.empty() &&
       (args[0] & kNotifyLiveBit) != 0) {
     St().live_listener.store(true, std::memory_order_release);
+    if (g_online.load(std::memory_order_relaxed)) rpo::live::SetLiveNotifyReady(true);
   }
   if (!g_diag.load(std::memory_order_relaxed)) return {};
   if (name == "XNotifyGetNext") {
@@ -3102,7 +3425,22 @@ void OnFrame(uint8_t* base) {
   // Task 14 (wiring, compiled by t14a, run first by Task 18): the rooms' frame step (pushes, heartbeat, re-join, late
   // replies, RTT_REPORT), with no lock of the stand-in held, before the held requests are taken below
   const bool online = g_online.load(std::memory_order_relaxed);
-  if (online) rpo::live::OnFrame(async::NowMs());
+  if (online) {
+    rpo::live::OnFrame(async::NowMs());
+    std::lock_guard<std::mutex> ql(s.live_qos_mu);
+    if (!rpo::live::Online()) {
+      s.live_qos.Clear();
+    } else {
+      const std::vector<net::LiveQosUpdate> qos_updates = s.live_qos.CollectUpdates(rpo::live::LivePingFor);
+      for (const net::LiveQosUpdate& u : qos_updates) {
+        if (Mapped(u.guest_addr, 4, rex::memory::PageAccess::kReadWrite)) {
+          DOA4_RB_ANNOUNCE(Host(u.guest_addr), 4);
+          rex::memory::store_and_swap<uint16_t>(Host(u.guest_addr), u.rtt_ms);
+          rex::memory::store_and_swap<uint16_t>(Host(u.guest_addr + 2), u.rtt_ms);
+        }
+      }
+    }
+  }
   // M1 B3 (R314): the board holds' step, right after the rooms' frame step so this frame's Puts are seen, with no lock
   // of the stand-in held (BoardStep takes overlapped_mu itself, never mu)
   if (online && BoardHoldsOn()) BoardStep();
@@ -3120,7 +3458,7 @@ void OnFrame(uint8_t* base) {
     // Task 14 (wiring): under online a held request is also due when rpo::live::Ready says its reply is in (R83 (d):
     // Ready reads the client's state only; the order is State::mu -> the client's mutex, never the other way)
     if (g_on.load(std::memory_order_relaxed)) {
-      complete = online ? s.pending.TakeDue(frame, async::NowMs(), rpo::live::Ready)
+      complete = online ? s.pending.TakeDue(frame, async::NowMs(), rpo::live::Ready, rpo::live::HeldUntil)
                         : s.pending.TakeDue(frame, async::NowMs());
     }
     if (g_on.load(std::memory_order_relaxed)) {
@@ -3181,9 +3519,16 @@ void OnFrame(uint8_t* base) {
     s.signin_delivered.store(true, std::memory_order_release);
     Broadcast(due, fmt::format(" (+{} frames)", kSigninUiDelay));
   }
+  if (online && rpo::live::TakeInviteAcceptedNotify()) {
+    Broadcast({Notification{kNotifyLiveInviteAccepted, 0u}}, " (friends invite join)");
+  }
 }
 
 bool DiagOn() { return g_diag.load(std::memory_order_relaxed); }
+bool BindRemapped() {
+  return rpo::live::BindRemappedFor(g_on.load(std::memory_order_acquire), g_online.load(std::memory_order_acquire),
+                                    rpo::live::Started());
+}
 void ScreenUpdate(uint32_t r3, uint32_t r4, uint32_t lr) { AtScreenUpdate(r3, r4, lr); }
 void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) { AtEntry(function, r3, r4, lr); }
 void StatsMachine() { AtStatsMachine(); }
@@ -3230,10 +3575,15 @@ REX_HOOK_RAW(sub_82306DF0) {
   __imp__sub_82306DF0(ctx, base);
   const uint32_t dst = ctx.r3.u32;
   if (dst != 0) {
+    DOA4_RB_ANNOUNCE(base + dst + 33, 1);
     base[dst + 33] = 0;  // Match mode: Winner Stays
+    DOA4_RB_ANNOUNCE(base + dst + 34, 1);
     base[dst + 34] = 0;  // Match type: Single Match
+    DOA4_RB_ANNOUNCE(base + dst + 35, 1);
     base[dst + 35] = 3;  // Time limit: 60s
+    DOA4_RB_ANNOUNCE(base + dst + 36, 1);
     base[dst + 36] = 2;  // Match point: 3 rounds (Best of 5)
+    DOA4_RB_ANNOUNCE(base + dst + 37, 1);
     base[dst + 37] = 4;  // Life gauge: Largest
   }
 }

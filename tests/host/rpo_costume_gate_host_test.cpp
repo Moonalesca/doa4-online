@@ -1411,6 +1411,50 @@ static void RandomCostumeSlotRoomInvariant() {
   CHECK(pool_254 == rcs::kMaxRealCostumes);  // strictly 0..253, never 0xFE (254)
 }
 
+// ---- Mode 3 RANDOM vs missing-fighter stand-in RNG dispatch (sub_82523638) ----
+static void Mode3RandomPickDispatchTests() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();  // char 5 is cell 0 with retail_max = kMaxima[5]
+  cat::Catalog custom;
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, kMaxima[5], 21, 1, 1, FakeHash(91), 0});
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, uint8_t(kMaxima[5] + 1), 22, 1, 1, FakeHash(92), 0});
+
+  // Mode 3 main select RANDOM (kMode3RandomReturn == 0x82525914): must use host_draw only,
+  // never guest_draw (boot-timebase scene MT sub_8276B770), and include local room catalog costumes.
+  CHECK(gate::kMode3RandomReturn == 0x82525914u);
+  int host_calls = 0, guest_calls = 0;
+  const uint32_t host_seq[] = {5u, uint32_t(kMaxima[5] + 1)};  // cell 5 = char 5
+  auto host_draw = [&]() -> uint32_t {
+    const uint32_t v = host_seq[host_calls < 2 ? host_calls : 1];
+    ++host_calls;
+    return v;
+  };
+  auto guest_draw = [&]() -> uint32_t {
+    ++guest_calls;
+    return 1u;
+  };
+  const gate::FixedPick mode3 =
+      gate::SelectStandInOrRandomPick(gate::kMode3RandomReturn, s, m, &custom, host_draw, guest_draw);
+  CHECK(host_calls == 2 && guest_calls == 0);
+  CHECK(mode3.character == 5 && mode3.costume == uint32_t(kMaxima[5] + 1));
+
+  // Missing-fighter stand-in (lr == 0x825238A0): must use guest_draw only, never host_draw,
+  // and stay retail-only (ignores local custom costumes).
+  host_calls = 0;
+  guest_calls = 0;
+  const uint32_t guest_seq[] = {5u, uint32_t(kMaxima[5] + 1)};  // cell 5 = char 5
+  auto guest_draw2 = [&]() -> uint32_t {
+    const uint32_t v = guest_seq[guest_calls < 2 ? guest_calls : 1];
+    ++guest_calls;
+    return v;
+  };
+  const gate::FixedPick standin =
+      gate::SelectStandInOrRandomPick(0x825238A0u, s, m, &custom, host_draw, guest_draw2);
+  CHECK(host_calls == 0 && guest_calls == 2);
+  CHECK(standin.character == 5 && standin.costume == uint32_t((kMaxima[5] + 1) % kMaxima[5]));
+}
+
 int main() {
   InitialValues();  // first: before any reset
   HostDraws();      // B2: its range check is the process's first HostDraw31
@@ -1438,6 +1482,7 @@ int main() {
   TeamBattleRosterResolutionTests();
   RoomRandomPickTests();
   RandomCostumeSlotRoomInvariant();
+  Mode3RandomPickDispatchTests();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

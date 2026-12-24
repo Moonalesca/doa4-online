@@ -154,7 +154,8 @@ static void Loop(Side& S, int side, int frames, std::atomic<bool>& abort) {
         break;
       }
       if (f > 0) ++S.held_waits;
-      WaitForSingleObject(arrived, 1);
+      HANDLE hs[2] = {arrived, static_cast<HANDLE>(S.transport.gekko_readable())};  // as np_session.cpp's wait_packet
+      WaitForMultipleObjects(hs[1] ? 2 : 1, hs, FALSE, 1);
     }
     if (S.gave_up) break;
     next_frame += kFrameUs;
@@ -183,6 +184,7 @@ struct RunResult {
   std::vector<DropStall> drops;
   int64_t max_gap_us = 0;  // over the whole run after frame 20, both sides
   int advances[2] = {0, 0};
+  net::Stats stats[2];
 };
 
 static int64_t LongestGap(const std::vector<int64_t>& t, int64_t from, int64_t to) {
@@ -192,7 +194,8 @@ static int64_t LongestGap(const std::vector<int64_t>& t, int64_t from, int64_t t
   return g;
 }
 
-static RunResult RunPair(const char* label, std::vector<uint32_t> drops, int frames, int input_drops = 0, int disturb_at_frame = -1) {
+static RunResult RunPair(const char* label, std::vector<uint32_t> drops, int frames, int input_drops = 0, int disturb_at_frame = -1,
+                         const char* sim = "40,0,0") {
   RunResult out;
   Side a, b;
   Side* sides[2] = {&a, &b};
@@ -202,7 +205,7 @@ static RunResult RunPair(const char* label, std::vector<uint32_t> drops, int fra
     c.loopback = true;
     c.stun = false;
     c.lan_broadcast = false;
-    c.sim = "40,0,0";
+    c.sim = sim;
     c.sim_seed = uint32_t(s + 1);
     if (s == 0) c.sim_drop = drops;
     std::string e;
@@ -237,7 +240,7 @@ static RunResult RunPair(const char* label, std::vector<uint32_t> drops, int fra
             S.next_drop_frame += S.drop_every;
             return;
           }
-          if (!S.transport.PushGekko(Bytes(p.begin(), p.end()))) ++S.send_refused;
+          if (!S.transport.PushGekko(p)) ++S.send_refused;
         },
         [&S](Bytes* out) { return S.transport.PopGekko(out); });
     CHECKF(created, "%s: session %d not created", label, s);
@@ -277,6 +280,11 @@ static RunResult RunPair(const char* label, std::vector<uint32_t> drops, int fra
   CHECKF(out.drops.size() == drops.size() + a.drop_us.size(), "%s: %zu drops seen, %zu + %zu made", label, out.drops.size(),
          drops.size(), a.drop_us.size());
   CHECKF(a.transport.stats().sim_drop_hits == drops.size(), "%s: sim_drop_hits %u", label, a.transport.stats().sim_drop_hits);
+  for (int s = 0; s < 2; ++s) {
+    out.stats[s] = sides[s]->transport.stats();
+    for (const gekko::SessionEvent& ev : sides[s]->session.TakeSessionEvents())
+      CHECKF(ev.kind != gekko::SessionEvent::kDesync, "%s side %d: desync at frame %d", label, s, int(ev.frame));
+  }
   a.transport.Stop();
   b.transport.Stop();
   std::printf("info: %s: advances %d|%d, longest gap after frame 20: %.1f ms\n", label, out.advances[0], out.advances[1],
@@ -324,6 +332,25 @@ static int DisturbRounds() {
   const long n = std::strtol(v, &end, 10);
   if (end == v || *end != '\0' || n < 0) return 0;
   return int(n);
+}
+
+// No simulator: the route the game uses (np_transport.h, direct GekkoNet I/O), then the same session with the kill
+// switch, which must still run on the I/O threads alone. The frames, the checksums and the ends are RunPair's checks.
+static void RunDirect() {
+  const char* was = std::getenv("DOA4_DIRECT_NET");
+  const std::string old = was ? was : "";
+  for (const bool on : {true, false}) {
+    _putenv_s("DOA4_DIRECT_NET", on ? "" : "0");
+    const RunResult r = RunPair(on ? "no simulator, direct I/O" : "no simulator, DOA4_DIRECT_NET=0", {}, 200, 0, -1, "");
+    for (int s = 0; s < 2; ++s) {
+      const net::Stats& t = r.stats[s];
+      std::printf("info: direct %s side %d: sent %u, received %u by the game thread\n", on ? "on" : "off", s, t.direct_sent, t.direct_received);
+      if (on) CHECKF(t.direct_sent >= 200 && t.direct_received > 0, "sent %u, received %u", t.direct_sent, t.direct_received);
+      else CHECKF(t.direct_sent == 0 && t.direct_received == 0, "sent %u, received %u", t.direct_sent, t.direct_received);
+      for (uint32_t d : t.dropped) CHECKF(d == 0, "%u datagrams refused", d);
+    }
+  }
+  _putenv_s("DOA4_DIRECT_NET", old.c_str());
 }
 
 struct Round {
@@ -377,6 +404,7 @@ int main() {
                 disturb_rounds);
   WSADATA w;
   WSAStartup(MAKEWORD(2, 2), &w);
+  RunDirect();
   // The ruling's threshold is 150 ms (GekkoNet's 200 ms re-send would show as >= ~200). The pin is tighter: one or two
   // frames plus scheduling, 100 ms; measured 33.3 ms.
   constexpr int64_t kStallBoundUs = 100'000;

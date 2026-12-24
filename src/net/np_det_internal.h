@@ -13,6 +13,10 @@
 
 #include "../doa4_sdk.h"
 
+#if defined(DOA4_ROLLBACK)
+#include "np_core.h"
+#endif
+
 namespace doa4::np::det {
 
 // Issue #22 at v0.8: a window close killed guest threads asleep on this layer's condition variables, and Stop's wakes
@@ -89,6 +93,12 @@ enum Counter : int {
   kCounterCount
 };
 void Count(Counter c, uint32_t n = 1);
+#if defined(DOA4_ROLLBACK)
+// Save/restore the current thread's virtual clock around middleware passes (CriPass) so skipping
+// CriPass under RerunHold never shifts the main thread's virtual QPC/tick/filetime clock.
+doa4::np::ThreadClock SaveCurrentThreadClock();
+void RestoreCurrentThreadClock(const doa4::np::ThreadClock& saved);
+#endif
 
 // np_det_middleware.cpp
 void MiddlewareStart();
@@ -118,6 +128,7 @@ bool WorkersFixAtStart();
 // creation order; start = its guest entry point, tid = XThread::thread_id().
 void ThreadCreated(uint32_t start, uint32_t tid);
 void WorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp
+void RpoWorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp: boot-time registry for DOA ONLINE lanes
 
 // np_det_trace.cpp (DOA4_NP_TRACE)
 enum ReadKind {

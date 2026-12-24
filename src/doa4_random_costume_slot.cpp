@@ -176,12 +176,21 @@ RetailHairstyles RetailHairstyleVariants(uint8_t character, uint8_t costume, uin
 
 RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<CostumeMeta(uint8_t)>& lookup_meta,
                                        const std::function<uint32_t()>& draw31) {
-  if (in.actual_count == 0) return RollResult{0, 0};
-  const uint32_t pool = std::min(in.actual_count, kMaxRealCostumes);
-
-  uint8_t costume = static_cast<uint8_t>(random_costume::UniformBelow(pool, draw31));
-  if (in.avoid_costume && *in.avoid_costume == costume && pool > 1) {
-    costume = static_cast<uint8_t>((uint32_t(costume) + 1u) % pool);
+  uint8_t costume = 0;
+  if (!in.allowed_costumes.empty()) {
+    const uint32_t pool = static_cast<uint32_t>(std::min<size_t>(in.allowed_costumes.size(), kMaxRealCostumes));
+    uint32_t pick = random_costume::UniformBelow(pool, draw31);
+    costume = in.allowed_costumes[pick];
+    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1u) {
+      costume = in.allowed_costumes[(pick + 1u) % pool];
+    }
+  } else {
+    if (in.actual_count == 0) return RollResult{0, 0};
+    const uint32_t pool = std::min(in.actual_count, kMaxRealCostumes);
+    costume = static_cast<uint8_t>(random_costume::UniformBelow(pool, draw31));
+    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1) {
+      costume = static_cast<uint8_t>((uint32_t(costume) + 1u) % pool);
+    }
   }
 
   const CostumeMeta meta = lookup_meta ? lookup_meta(costume) : CostumeMeta{};
@@ -225,12 +234,36 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     taken.push_back({s.team, s.character, s.costume});
   }
 
-  std::vector<ResolvedRandomSlot> out;
+  struct PendingRandom {
+    CommittedSlot slot;
+    SlotOwnerInfo info;
+    uint32_t eff_pool = 0;
+  };
+  std::vector<PendingRandom> pending;
   for (const CommittedSlot& s : slots) {
     if (s.character >= kCharCount || s.costume != kRandomCostumeSentinel) continue;
-    const SlotOwnerInfo info = owner_for ? owner_for(s) : SlotOwnerInfo{};
+    SlotOwnerInfo info = owner_for ? owner_for(s) : SlotOwnerInfo{};
+    const uint32_t eff_pool =
+        info.actual_count == 0u
+            ? 0u
+            : (info.allowed_costumes.empty()
+                   ? std::min(info.actual_count, kMaxRealCostumes)
+                   : static_cast<uint32_t>(std::min<size_t>(info.allowed_costumes.size(), kMaxRealCostumes)));
+    pending.push_back({s, std::move(info), eff_pool});
+  }
+
+  std::vector<size_t> order(pending.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return pending[a].eff_pool < pending[b].eff_pool;
+  });
+
+  std::vector<ResolvedRandomSlot> out(pending.size());
+  for (size_t idx : order) {
+    const CommittedSlot& s = pending[idx].slot;
+    const SlotOwnerInfo& info = pending[idx].info;
     if (info.actual_count == 0) {
-      out.push_back({s.team, s.idx, s.variant, 0, 0});
+      out[idx] = {s.team, s.idx, s.variant, 0, 0};
       continue;
     }
     std::optional<uint8_t> avoid;
@@ -254,9 +287,10 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     in.retail_max = info.retail_max;
     in.underwear_button = s.variant;
     in.avoid_costume = avoid;
+    in.allowed_costumes = info.allowed_costumes;
     const RollResult rolled = RollRandomCostumeAndVariant(in, info.lookup_meta, draw31);
     taken.push_back({s.team, s.character, rolled.costume});
-    out.push_back({s.team, s.idx, s.variant, rolled.costume, rolled.variant});
+    out[idx] = {s.team, s.idx, s.variant, rolled.costume, rolled.variant};
   }
   return out;
 }

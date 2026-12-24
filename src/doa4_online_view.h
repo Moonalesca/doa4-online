@@ -20,6 +20,7 @@ namespace doa4::online_view {
 struct RoomPing {
   std::string name;
   std::optional<uint32_t> ms;
+  std::optional<uint32_t> delay_ms;  // jitter-aware p90 RTT for RoomAutoDelay; falls back to ms when nullopt
 };
 
 struct In {
@@ -36,6 +37,7 @@ struct In {
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
   bool doa2u_import_busy = false;       // the app's DOA2U import runs or waits for the swap (doa2u_import::Flow::busy)
+  bool doa3_import_busy = false;        // the app's DOA3 import runs or waits for the swap (doa3_import::Flow::busy)
   bool launcher = false;  // RecompLauncher started the game (issue #27; the app's launcher_)
   // Real online Task 12: DOA4_RP=online's one line (rpo_live.h TabLine), or "" (the tab as before). Release plan Task 3
   // (DV3): it is View::rpo_line, drawn as its own line; the status line stays the lobby's and Host, Join, the code, Reach
@@ -47,14 +49,17 @@ struct In {
   // Release plan 3, item 6: the other room members' pings (live::RoomPings), filled by the app only while the Online tab
   // draws. Read when retail_room.
   std::vector<RoomPing> room_pings;
+  // M3: rollback netcode UI & status (true on DOA4_ROLLBACK builds; rollback_window > 0 in an active rollback session).
+  bool rollback_supported = false;
+  uint8_t rollback_window = 0;
 };
 
 struct View {
   std::string status_line;
   std::string rpo_line;  // In::rpo_line, drawn as its own line above the status line; "" = not drawn
   // Release plan 3, item 6: one line per entry of In::room_pings, in its order, only with In::retail_room (whatever the
-  // lobby state or in_session say): "<name>: ping N ms, auto input delay = M frames" with
-  // M = np::rules::RoomAutoDelay(N) (the number the room delay rule uses for that ping; capped at 8), or
+  // lobby state or in_session say): "<name>: ping N ms, auto input delay = M frames" with N = ms (median) and
+  // M = np::rules::RoomAutoDelay(delay_ms.value_or(N)) (the room delay rule's Auto pick, 1-10), or
   // "<name>: measuring" while the ping has no value. Drawn in the tab's own "Current Connections" section (only with
   // lines), wrapped, never measured (UnwrappedNotes leaves it out).
   std::vector<std::string> room_ping_lines;
@@ -68,6 +73,7 @@ struct View {
   bool show_join = false, show_host = false, show_code = false, show_reach_out = false, show_start = false,
        show_leave = false, show_disconnect = false;
   bool start_enabled = false, delay_enabled = false;  // delay locked while starting / in a session
+  bool show_rollback = false, rollback_enabled = false;  // M3: rollback controls (rollback build only; locked in session)
   // Auto delay pick: "For this ping (<ping>), Auto picks N frame(s)." with N = Status::delay_auto_pick (never
   // Status::delay) and the ping as the status line writes it. Read by the host's Online tab under the input delay; set
   // only for the host, lobby Connected, outside a session, once ping_samples > 0; else empty.
@@ -114,7 +120,7 @@ inline constexpr const char* kRetailRoomText = np::online::kRetailRoomText;
 bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_session);
 
 // join_host_note texts for the swimsuit import (the note order is kRetailRoomText, kRestartText, kSuitsRestartText,
-// kBusyText, kSuitsBusyText, then the DOA2U import's doa2u_import::kBusyText).
+// kBusyText, kSuitsBusyText, doa2u_import::kBusyText, then doa3_import::kBusyText).
 inline constexpr const char* kSuitsRestartText = "Restart the game to use the new swimsuits online.";
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 
@@ -123,29 +129,36 @@ inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.
 inline constexpr const char* kQuitSessionLine = "You will leave the online session.";
 inline constexpr const char* kQuitDoa2uImportLine =
     "The DOA2U costume import will stop; it is offered again at the next start.";
+inline constexpr const char* kQuitDoa3ImportLine =
+    "The DOA3 costume import will stop; it is offered again at the next start.";
 inline constexpr const char* kQuitSuitsImportLine =
     "The DOAX2 swimsuit import will stop; it is offered again at the next start.";
 
 // The lines to draw under the confirm's question: kQuitSessionLine when session_locked, kQuitDoa2uImportLine when the
-// DOA2U import is busy (doa2u_import::Flow::busy, kQueued counts), kQuitSuitsImportLine when the Esc menu's swimsuit
-// import is busy (suits_import::Flow::busy); in that order, each at most once; empty when none holds.
-std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy);
+// DOA2U import is busy (doa2u_import::Flow::busy, kQueued counts), kQuitDoa3ImportLine when the DOA3 import is busy,
+// kQuitSuitsImportLine when the Esc menu's swimsuit import is busy (suits_import::Flow::busy); in that order, each at
+// most once; empty when none holds.
+std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy,
+                                          bool doa3_import_busy = false);
 
 View Describe(const In& in);
 
 // The relaunch lock (one-pick spec 11.1, plan-check S9 and N11): a route that ends this lobby process to start its
-// replacement is refused while the DOA2U import is busy, so a relaunch never kills it. MenuDialog::Restart (every
-// "Restart now" button, the update's Restart, the test action "restart") reads it; the relaunch into a session is locked
-// by join_host_enabled (Describe). True = refused: *status (may be null) gets doa2u_import::kBusyText and `log` (may be
-// empty) gets "[doa4][DOA2U-IMPORT] refused <action>: the import is busy".
+// replacement is refused while the DOA2U or DOA3 import is busy, so a relaunch never kills it. MenuDialog::Restart
+// (every "Restart now" button, the update's Restart, the test action "restart") reads it; the relaunch into a session
+// is locked by join_host_enabled (Describe). True = refused: *status (may be null) gets doa2u_import::kBusyText (DOA2U
+// takes precedence if both are true) or doa3_import::kBusyText, and `log` (may be empty) gets
+// "[doa4][DOA2U-IMPORT] refused <action>: the import is busy" or "[doa4][DOA3-IMPORT] refused <action>: the import is busy".
 bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
-                    const std::function<void(const std::string&)>& log);
+                    const std::function<void(const std::string&)>& log, bool doa3_import_busy = false);
 
-// The Esc menu's DOA2U section (plan-check N11, spec 4.6): MenuDialog::SuitsImportEnabled's rules, plus non-Windows.
+// The Esc menu's DOA2U section (plan-check N11, spec 4.6): MenuDialog::SuitsImportEnabled's rules, plus non-Windows
+// and mutual exclusion with DOA3 (shares <exe>/doa2u/ download & lock).
 struct Doa2uImportGate {
   bool flow = false;            // the app's DOA2U Flow exists (MenuHost::doa2u_import)
   bool windows = true;          // doa2u_import::kWindows
   bool busy = false;            // that Flow is busy
+  bool doa3_import_busy = false;  // the DOA3 Flow is busy (mutually exclusive)
   bool vanilla = false;         // vanilla::Running()
   bool session_locked = false;  // LockedInSession(Control::kExtras, SessionLocked())
   const In* online = nullptr;   // the Online tab's In (MenuHost::online.state); null: no online state
@@ -155,11 +168,29 @@ inline constexpr const char* kDoa2uNotLobbyText = "Not in a record or replay run
 // vanilla::kOffText, which doa4_menu.cpp static_asserts equal (doa4_vanilla.h is not for this pure file).
 inline constexpr const char* kDoa2uVanillaText = "off: vanilla mode";
 // "" = enabled; else the text under the disabled buttons. The first that holds, in this order: no flow ("no import in this
-// build"), not Windows (doa2u_import::kUnsupportedLine), busy (doa2u_import::kBusyText), vanilla (kDoa2uVanillaText),
-// session_locked (kLockedText), online play on (!Describe(*online).suits_import_enabled: "online play is on: disconnect
-// first"), then not a lobby process (kDoa2uNotLobbyText: a record or replay run; a session already gave kLockedText).
-// SuitsImportEnabled's texts and order, with non-Windows second: on Linux no other answer could change it.
+// build"), not Windows (doa2u_import::kUnsupportedLine), busy (doa2u_import::kBusyText), doa3_import_busy
+// (doa3_import::kBusyText), vanilla (kDoa2uVanillaText), session_locked (kLockedText), online play on
+// (!Describe(*online).suits_import_enabled: "online play is on: disconnect first"), then not a lobby process
+// (kDoa2uNotLobbyText: a record or replay run; a session already gave kLockedText).
 std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
+
+// The Esc menu's DOA3 section: exact same rules as Doa2uImportGate, mutually exclusive with DOA2U.
+struct Doa3ImportGate {
+  bool flow = false;            // the app's DOA3 Flow exists (MenuHost::doa3_import)
+  bool windows = true;          // doa3_import::kWindows
+  bool busy = false;            // that Flow is busy
+  bool doa2u_import_busy = false;  // the DOA2U Flow is busy (mutually exclusive)
+  bool vanilla = false;         // vanilla::Running()
+  bool session_locked = false;  // LockedInSession(Control::kExtras, SessionLocked())
+  const In* online = nullptr;   // the Online tab's In (MenuHost::online.state); null: no online state
+  bool lobby = false;           // a lobby process (doa3_import::StartAllowed); false fails closed
+};
+std::string Doa3ImportDisabledWhy(const Doa3ImportGate& gate);
+
+// Pure dual-pending startup offer selector: when both DOA2U and DOA3 offers are due on startup (outside first-run),
+// DOA2U runs first (kDoa2u) and DOA3 stays pending for the next launch or Extras.
+enum class StartupOffer : uint8_t { kNone, kDoa2u, kDoa3 };
+StartupOffer PickStartupImportOffer(bool doa2u_due, bool doa3_due);
 
 // The notes Draw shows unwrapped, each on its own line (rows the menu's window must fit, so the menu measures them):
 // diagnostics_line, display_note, session_note, code_note, join_host_note, delay_pick_line, in that order. event_line
@@ -167,10 +198,11 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 // window's right edge (the menu-width design's failure). Release Task 3 fix round 1 (T3-R3): join_host_note is left
 // out while join_host_note_wraps (drawn wrapped inside a DOA ONLINE room), and rpo_line (always wrapped) never measured.
 std::vector<const std::string*> UnwrappedNotes(const View& v);
-// The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
-// '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string
-// goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check is a guard: nothing but a
-// fixed GitHub releases URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+// The repository page ("https://github.com/" + repo) and releases page (".../releases") when repo is "owner/name"
+// (exactly one '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then
+// hidden/disabled). The string goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check
+// is a guard: nothing but a fixed GitHub URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+std::string RepoPageUrl(std::string_view repo);
 std::string ReleasesPageUrl(std::string_view repo);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the
@@ -225,6 +257,8 @@ struct MatchBoxIn {
   uint8_t fight_state = 0;          // np::LastFightState
   int delay = 0;                    // session: LastTiming().delay; room: BoxMatch::delay
   std::optional<uint32_t> ping_ms;  // session: SessionPing(LastTiming().ping_ms); room: BoxPing
+  uint8_t rollback_window = 0;      // M3: 0 = lockstep (unchanged), 1..8 = active rollback window
+  uint8_t rollback_depth = 0;       // M3: recent max rollback depth (frames)
 };
 struct MatchBox {
   bool overlay = false;  // the overlay must exist
@@ -241,7 +275,7 @@ std::string MatchBoxDrawn(const std::string& text, bool banner_up, bool timed_up
 // delay and has_ping are compared only while the box's text is shown; while hidden only the shown flag is compared, and
 // a hidden call stores delay 0 and has_ping false in `last` (amendment A1). A change of the ping's value alone
 // (42 -> 43) is not a change. The first call with the box hidden gives "" (no line at start).
-struct MatchBoxLog { bool shown = false, has_ping = false; int delay = 0; };
+struct MatchBoxLog { bool shown = false, has_ping = false; int delay = 0; uint8_t rollback_window = 0; };
 std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxLog* last);
 // "Last line the tab logs once per change": "[doa4][NET] tab: <state> start=<0|1> leave=<0|1> join_host=<0|1>", then,
 // when the view has a Router line, " router=<rules::RouterName of the lobby's router>" (a word, never an address), and,

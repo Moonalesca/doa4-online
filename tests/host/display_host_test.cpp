@@ -302,6 +302,32 @@ static void TestMatchBoxLayout() {
   CHECK(IsLayout(MatchBoxLayoutFor(640, 360, 13, true), 320, 18, 1.0f, "ml_640x360_floor"));
 }
 
+static void TestFriendToastLayout() {
+  std::printf("-- TestFriendToastLayout\n");
+  CHECK(Near2(kFriendToastBottomMargin * 720.0f, 24.0f));
+  CHECK(Near2(kFriendToastText * 720.0f, 18.0f) && Near2(kFriendToastMinScale, 1.25f));
+  // 1280x720 at 13px font: anchored bottom-center (640, 696), scaled 18/13 (~1.38x)
+  const FriendToastLayout a = FriendToastLayoutFor(1280, 720, 13, true);
+  CHECK(Near2(a.center_x, 640.0f) && Near2(a.bottom_y, 696.0f) && Near2(a.font_scale, 18.0f / 13.0f));
+  CHECK(Near2(a.wrap_w, 1280.0f * 0.45f) && Near2(a.pad_x, 16.0f) && Near2(a.pad_y, 11.0f));
+  // 1920x1080 at 13px font: anchored (960, 1044), scaled 27/13 (~2.08x)
+  const FriendToastLayout b = FriendToastLayoutFor(1920, 1080, 13, true);
+  CHECK(Near2(b.center_x, 960.0f) && Near2(b.bottom_y, 1044.0f) && Near2(b.font_scale, 27.0f / 13.0f));
+  // 2560x1080 pillarboxed (16:9 picture is 1920x1080 at x0=320): centered at 1280
+  const FriendToastLayout c = FriendToastLayoutFor(2560, 1080, 13, true);
+  CHECK(Near2(c.center_x, 1280.0f) && Near2(c.bottom_y, 1044.0f) && Near2(c.font_scale, 27.0f / 13.0f));
+  // 1024x768 letterboxed (16:9 picture is 1024x576 at y0=96): bottom_y above bottom letterbox bar
+  const FriendToastLayout d = FriendToastLayoutFor(1024, 768, 13, true);
+  CHECK(Near2(d.center_x, 512.0f) && Near2(d.bottom_y, 96.0f + 576.0f * (1.0f - kFriendToastBottomMargin)));
+  CHECK(Near2(d.font_scale, std::max(kFriendToastMinScale, 576.0f * kFriendToastText / 13.0f)));
+  // Small window floor: never below kFriendToastMinScale
+  const FriendToastLayout e = FriendToastLayoutFor(640, 360, 13, true);
+  CHECK(Near2(e.font_scale, kFriendToastMinScale) && Near2(e.wrap_w, 288.0f));
+  // 1024x768 non-letterboxed: uses full display rect
+  const FriendToastLayout f = FriendToastLayoutFor(1024, 768, 13, false);
+  CHECK(Near2(f.bottom_y, 768.0f * (1.0f - kFriendToastBottomMargin)));
+}
+
 // The Esc menu's width (Task 12 fix round 2).
 static void TestMenuWidth() {
   // ImGui's radio button / checkbox: square + inner spacing + label; no label, the square alone (NOT square + spacing)
@@ -339,6 +365,19 @@ static void TestMenuWindowXAfterWiden() {
                                                                       //    never returns that, a caller could)
   CHECK(!MenuWindowXAfterWiden(900, 600, 600.7f, 600.7f, 1280));  // h: a fractional minimum ImGui kept as 600
                                                                   //    (IM_TRUNC): no growth, no snap (F1)
+}
+
+static void TestMenuWindowYAfterGrow() {
+  // (y, last_h, new_h, display_h)
+  CHECK(!MenuWindowYAfterGrow(100, 200, 200, 720));                 // no growth
+  CHECK(!MenuWindowYAfterGrow(100, 200, 500, 720));                 // grew, still fits (600 <= 720)
+  CHECK(!MenuWindowYAfterGrow(220, 200, 500, 720));                 // grew to exact bottom edge (720)
+  CHECK(MenuWindowYAfterGrow(300, 200, 500, 720) == 220.0f);        // grew past bottom: shifts up to fit
+  CHECK(MenuWindowYAfterGrow(300, 200, 720, 720) == 0.0f);          // fills display height: top edge 0
+  CHECK(MenuWindowYAfterGrow(300, 200, 800, 720) == 0.0f);          // taller than display: clamped to 0
+  CHECK(!MenuWindowYAfterGrow(600, 200, 200, 720));                 // user dragged past bottom, no growth: leave it
+  CHECK(!MenuWindowYAfterGrow(600, 200, 200.4f, 720));              // sub-pixel jitter: no snap
+  CHECK(!MenuWindowYAfterGrow(300, 500, 200, 720));                 // shrank (collapsed): no move
 }
 
 // ---- The fullscreen step (Part 2 goals 2-4 and 6; the radios' rule, doa4_menu.cpp DrawDisplayRows) ----
@@ -444,6 +483,60 @@ static void screen_step_unknown_last_is_never() {
   CHECK(Is(StepScreenMode(kHotkey, false, false, false, "exclusive ", true), kB, "", true));
 }
 
+static void TestFightConnIconLayout() {
+  std::printf("-- TestFightConnIconLayout\n");
+  // 16:9 1920x1080: exact 1.5x scale, zero offset.
+  const PictureRect p1080 = PictureRectFor(1920, 1080, true);
+  CHECK(Near2(p1080.x, 0.0f) && Near2(p1080.y, 0.0f) && Near2(p1080.w, 1920.0f) && Near2(p1080.h, 1080.0f));
+  const DisplayPos d1080 = VirtualToDisplayPos(295.0f, 102.0f, 1920, 1080, true);
+  CHECK(Near2(d1080.x, 442.5f) && Near2(d1080.y, 153.0f));
+  const FightConnIconLayout i1080 = FightConnIconLayoutFor(985.0f, 102.0f, 18.0f, 1920, 1080, true);
+  CHECK(Near2(i1080.center_x, 1477.5f) && Near2(i1080.center_y, 153.0f) && Near2(i1080.size, 27.0f));
+
+  // 16:10 1280x800 letterboxed: 16:9 picture is 1280x720 at y=40.
+  const PictureRect p1610 = PictureRectFor(1280, 800, true);
+  CHECK(Near2(p1610.x, 0.0f) && Near2(p1610.y, 40.0f) && Near2(p1610.w, 1280.0f) && Near2(p1610.h, 720.0f));
+  const FightConnIconLayout i1610 = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 1280, 800, true);
+  CHECK(Near2(i1610.center_x, 295.0f) && Near2(i1610.center_y, 142.0f) && Near2(i1610.size, 18.0f));
+
+  // 21:9 2560x1080 ultrawide letterboxed (pillarboxed 1920x1080 at x=320).
+  const PictureRect p219 = PictureRectFor(2560, 1080, true);
+  CHECK(Near2(p219.x, 320.0f) && Near2(p219.y, 0.0f) && Near2(p219.w, 1920.0f) && Near2(p219.h, 1080.0f));
+  const FightConnIconLayout i219 = FightConnIconLayoutFor(640.0f, 360.0f, 18.0f, 2560, 1080, true);
+  CHECK(Near2(i219.center_x, 1280.0f) && Near2(i219.center_y, 540.0f) && Near2(i219.size, 27.0f));
+  const FightConnIconLayout i219_left = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 2560, 1080, true);
+  CHECK(Near2(i219_left.center_x, 320.0f + 442.5f) && Near2(i219_left.center_y, 153.0f));
+
+  // 21:9 2560x1080 non-letterboxed: stretches across full display.
+  const PictureRect p219_full = PictureRectFor(2560, 1080, false);
+  CHECK(Near2(p219_full.x, 0.0f) && Near2(p219_full.y, 0.0f) && Near2(p219_full.w, 2560.0f) && Near2(p219_full.h, 1080.0f));
+  const DisplayPos d219_full = VirtualToDisplayPos(320.0f, 180.0f, 2560, 1080, false);
+  CHECK(Near2(d219_full.x, 640.0f) && Near2(d219_full.y, 270.0f));
+
+  // 21:9 2560x1080 with doa4_ultrawide 2D HUD narrowing (letterbox=false, hud_narrow_x_scale=0.75):
+  // virt_x=295 -> eff_x = 295*0.75 + 640*0.25 = 381.25 -> disp_x = (381.25/1280)*2560 = 762.5; icon stays square (27 px).
+  const DisplayPos d219_uw = VirtualToDisplayPos(295.0f, 102.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(d219_uw.x, 762.5f) && Near2(d219_uw.y, 153.0f));
+  const FightConnIconLayout i219_uw = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(i219_uw.center_x, 762.5f) && Near2(i219_uw.center_y, 153.0f) && Near2(i219_uw.size, 27.0f));
+  const DisplayPos d219_uw_center = VirtualToDisplayPos(640.0f, 360.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(d219_uw_center.x, 1280.0f) && Near2(d219_uw_center.y, 540.0f));
+
+  // 32:9 3840x1080 with doa4_ultrawide 2D HUD narrowing (letterbox=false, hud_narrow_x_scale=0.5):
+  // virt_x=295 -> eff_x = 295*0.5 + 640*0.5 = 467.5 -> disp_x = (467.5/1280)*3840 = 1402.5; icon stays square (27 px).
+  const FightConnIconLayout i329_uw = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 3840, 1080, false, 0.5f);
+  CHECK(Near2(i329_uw.center_x, 1402.5f) && Near2(i329_uw.center_y, 153.0f) && Near2(i329_uw.size, 27.0f));
+  const FightConnIconLayout i329_uw_right = FightConnIconLayoutFor(985.0f, 102.0f, 18.0f, 3840, 1080, false, 0.5f);
+  CHECK(Near2(i329_uw_right.center_x, 2437.5f) && Near2(i329_uw_right.center_y, 153.0f) && Near2(i329_uw_right.size, 27.0f));
+  // Invalid non-positive scale falls back safely to 1.0.
+  const DisplayPos d_bad_scale = VirtualToDisplayPos(320.0f, 180.0f, 2560, 1080, false, 0.0f);
+  CHECK(Near2(d_bad_scale.x, 640.0f) && Near2(d_bad_scale.y, 270.0f));
+
+  // Small window floor: size never drops below 8 px.
+  const FightConnIconLayout tiny = FightConnIconLayoutFor(640.0f, 360.0f, 18.0f, 320, 180, true);
+  CHECK(Near2(tiny.size, 8.0f));
+}
+
 int main() {
   screen_step_hotkey_fresh_config_goes_borderless();
   screen_step_hotkey_after_exclusive_pick();
@@ -454,9 +547,12 @@ int main() {
   screen_step_exclusive_unsupported_leave();
   screen_step_unknown_last_is_never();
   TestMenuWindowXAfterWiden();
+  TestMenuWindowYAfterGrow();
   TestMenuWidth();
   TestNoticeLayout();
   TestMatchBoxLayout();
+  TestFriendToastLayout();
+  TestFightConnIconLayout();
   TestRefreshText();
   TestWindowedSizeList();
   TestExclusiveSizeList();

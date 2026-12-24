@@ -7570,12 +7570,12 @@ def test_rp_pair_match_cvars_on_command_line(root):
               f"rp_pair match cvars mw3: copy {n}'s arguments after --cache_path= are exactly {want}: {got} {first}")
 
 
-def test_rp_pair_server_build_is_m1_dev4(root):
-    # MW plan Task 6 (D5) / Random costume slot Task 5: the local server's start gets --build m1-dev4 without --server-build, and --server-build's id with
+def test_rp_pair_server_build_is_m1_dev5(root):
+    # MW plan Task 6 (D5) / Random costume slot Task 5: the local server's start gets --build m1-dev5 without --server-build, and --server-build's id with
     # it; the driver's SERVER_BUILD is the default build's kBuildId (src/retail/rpo_config.h, read here: the non-release
     # branch's literal), and so is tools/rpo_probe.py's --build default. Excluded wrong versions: the id changed in one of
     # the places only; a SERVER_BUILD that wins over --server-build.
-    for name, args, want in (("sbd", (), "m1-dev4"), ("sbg", ("--server-build", "m1-dev"), "m1-dev")):
+    for name, args, want in (("sbd", (), "m1-dev5"), ("sbg", ("--server-build", "m1-dev"), "m1-dev")):
         (code, out, runs), d = rp_srv_run(root, name, "both quit\n", "--rp", "online", "--server-counts-wait", "10", *args,
                                           server_dir=os.path.join(root, "np_runs", name))
         v = rp_verdict(runs, name)
@@ -7585,10 +7585,10 @@ def test_rp_pair_server_build_is_m1_dev4(root):
               f"rp_pair server build {name}: start --run-dir D --build {want}, then stop: {calls}")
     config = rp_text(os.path.join(os.path.dirname(TOOLS), "src", "retail", "rpo_config.h"))
     ids = re.findall('kBuildId = "([^"]*)";', config)
-    check(ids == ["m1-dev4"] and getattr(rp_mod(), "SERVER_BUILD", None) == ids[0],
+    check(ids == ["m1-dev5"] and getattr(rp_mod(), "SERVER_BUILD", None) == ids[0],
           f"rp_pair server build: SERVER_BUILD is rpo_config.h's one literal kBuildId: {ids} {getattr(rp_mod(), 'SERVER_BUILD', None)!r}")
     probe = rp_text(os.path.join(TOOLS, "rpo_probe.py"))
-    check('ap.add_argument("--build", default="m1-dev4",' in probe, "rpo_probe.py: --build's default is m1-dev4")
+    check('ap.add_argument("--build", default="m1-dev5",' in probe, "rpo_probe.py: --build's default is m1-dev5")
 
 
 def test_rp_pair_sim_and_match_refusals(root):
@@ -8180,7 +8180,7 @@ def rp_srv_gone(pids, wait=5.0):
 def test_rp_pair_server_env(root):
     # R177, R185 (item 2): --rp online with D: each copy gets DOA4_RP=online, DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY =
     # D/server.pub's text after the start, DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's RPO_PASS values; the
-    # server is started once (--build m1-dev4, no delay) and stopped once, its output in NAME_server.txt, its log copied
+    # server is started once (--build m1-dev5, no delay) and stopped once, its output in NAME_server.txt, its log copied
     caller_key = "ab" * 32
     (code, out, runs), d = rp_srv_run(root, "se", "both quit\n", "--rp", "online", "--server-counts-wait", "10",
                                       DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_KEY=caller_key, DOA4_RPO_UDP_PORT="7241",
@@ -8206,8 +8206,8 @@ def test_rp_pair_server_env(root):
     check(calls != [], "rp_pair server env: the fake server was called (fix round 1, F4: the argument checks below need it)")
     if calls:
         a = calls[0][1]
-        check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev4"],
-              f"rp_pair server env: start --run-dir D --build m1-dev4, no delay: {a}")
+        check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev5"],
+              f"rp_pair server env: start --run-dir D --build m1-dev5, no delay: {a}")
     if len(calls) == 2:
         check(calls[1][1][:1] == ["--run-dir"] and rp_same(calls[1][1][1], d) and len(calls[1][1]) == 2,
               f"rp_pair server env: stop --run-dir D: {calls[1][1]}")
@@ -8270,14 +8270,14 @@ def test_rp_pair_server_norp(root):
         got = sorted(k for k in rep if k.startswith("env DOA4_RP"))
         check(rep != {} and got == [], f"rp_pair server, no --rp: copy {n} gets no DOA4_RP* value: {got}")
     calls, children = rp_srv_calls(d)
-    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "m1-dev4", "--debug-delay-ms", "3000"],
+    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "m1-dev5", "--debug-delay-ms", "3000"],
           f"rp_pair server, no --rp: start with --debug-delay-ms 3000, then stop: {calls}")
     check(rp_srv_gone(rp_pids(runs, "sn") + children) == [], "rp_pair server, no --rp: every process is gone")
 
 
 def test_rp_pair_server_build(root):
     # release plan Task 2 (i): --server-build ID is passed to the server's start as --build ID (a local-server pair of a
-    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev4 (test_rp_pair_server_env).
+    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev5 (test_rp_pair_server_env).
     # With --rp online (review Important 1), so the copies are pointed at the local server
     (code, out, runs), d = rp_srv_run(root, "sb", "both quit\n", "--rp", "online", "--server-build", "0.3.9",
                                       "--server-delay-ms", "3000", "--server-counts-wait", "10")
@@ -8777,8 +8777,8 @@ def test_rp_pair_server_set_run(root):
     if calls:
         a = calls[0][1]
         check(len(a) == 8 and a[0] == "--run-dir" and rp_same(a[1], d)
-              and a[2:] == ["--build", "m1-dev4", "--set", "tcp_conns=1", "--set", "handshakes=2"],
-              f"rp_pair server set run: start --run-dir D --build m1-dev4 --set tcp_conns=1 --set handshakes=2: {a}")
+              and a[2:] == ["--build", "m1-dev5", "--set", "tcp_conns=1", "--set", "handshakes=2"],
+              f"rp_pair server set run: start --run-dir D --build m1-dev5 --set tcp_conns=1 --set handshakes=2: {a}")
     lines = v.splitlines()
     at = [i for i, l in enumerate(lines) if l.startswith("server sets: ")]
     check(rp_srv_line(v, "server sets") == "tcp_conns=1 handshakes=2" and len(at) == 1 and at[0] > 0
@@ -8792,7 +8792,7 @@ def test_rp_pair_server_set_run(root):
                                        server_dir=os.path.join(root, "np_runs", "srv2"), FAKE_RPO_START_FAIL="bound")
     v = rp_verdict(runs, "sc")
     calls, _ = rp_srv_calls(d2)
-    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev4", "--room-cap", "3", "--set",
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev5", "--room-cap", "3", "--set",
                                                                 "max_rooms_per_addr=4", "--set", "tcp_conns_per_addr=1"],
           f"rp_pair server set run: the --set pairs come after --room-cap 3: exit {code} {calls}\n{out}")
     check(rp_srv_line(v, "server sets") == "max_rooms_per_addr=4 tcp_conns_per_addr=1 (server not started)",
@@ -8802,7 +8802,7 @@ def test_rp_pair_server_set_run(root):
                                        server_dir=os.path.join(root, "np_runs", "srv3"), FAKE_RPO_START_FAIL="bound")
     v = rp_verdict(runs, "sn")
     calls, _ = rp_srv_calls(d3)
-    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev4", "--room-cap", "3"]
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev5", "--room-cap", "3"]
           and not any(l.startswith("server sets") for l in v.splitlines()),
           f"rp_pair server set run: without --server-set no --set and no line: exit {code} {calls}\n{v}\n{out}")
 
@@ -9013,8 +9013,8 @@ def test_rp_pair_copies3_run(root):
     check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1, f"rp_pair copies3 run: one start, one stop: {calls}")
     if calls:
         a = calls[0][1]
-        check(len(a) == 6 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev4", "--room-cap", "4"],
-              f"rp_pair copies3 run: start --run-dir D --build m1-dev4 --room-cap 4: {a}")
+        check(len(a) == 6 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev5", "--room-cap", "4"],
+              f"rp_pair copies3 run: start --run-dir D --build m1-dev5 --room-cap 4: {a}")
     check(rp_srv_line(v, "server room cap") == "4", f"rp_pair copies3 run: the verdict's server room cap line: {rp_srv_line(v, 'server room cap')!r}")
     lines = v.splitlines()
     keys = [next((i for i, l in enumerate(lines) if l.startswith(k + ": ")), None)
@@ -9043,7 +9043,7 @@ def test_rp_pair_copies3_cap_refused_start(root):
     calls, children = rp_srv_calls(d)
     check(code == 2 and rp_first(v).startswith("verdict refused: the local server did not start"),
           f"rp_pair copies3 cap refused start: the run is refused by the start: exit {code}\n{v}\n{out}")
-    check(len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev4", "--debug-delay-ms", "3000", "--room-cap", "3"],
+    check(len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev5", "--debug-delay-ms", "3000", "--room-cap", "3"],
           f"rp_pair copies3 cap refused start: --room-cap 3 comes after --debug-delay-ms: {calls}")
     check(rp_srv_line(v, "server room cap") == "3 (server not started)",
           f"rp_pair copies3 cap refused start: {rp_srv_line(v, 'server room cap')!r}\n{v}")
@@ -11445,8 +11445,8 @@ def test_rpo_wire_vectors_inc(root):
     check(gen.generate(crlf).encode("ascii") == gen.generate(lf).encode("ascii") == fresh,
           "rpo_wire_vectors.inc: the CRLF and the LF vector file give the same .inc")
     check(b'\n    {"handshake.ping_frame", 0x43, 1, 41,\n' in fresh and b'{"handshake", ' not in fresh
-          and fresh.count(b"\n    {\"") == 40 + 2,
-          "rpo_wire_vectors.inc: the handshake entry is the two frame rows, not a message row (40 message rows)")
+          and fresh.count(b"\n    {\"") == 77 + 2,
+          "rpo_wire_vectors.inc: the handshake entry is the two frame rows, not a message row (77 message rows)")
     folder = os.path.join(root, "gen")
     os.makedirs(folder)
     src = os.path.join(folder, "v.json")
@@ -11496,6 +11496,63 @@ def main():
             sys.exit(1)
         tests = [t for i, t in enumerate(tests) if i % total == idx - 1]
         print(f"NP_TOOLS_SHARD={idx}/{total}: {len(tests)} tests", flush=True)
+    subshard = os.environ.get("NP_TOOLS_SUBSHARD")
+    if subshard:
+        parts = subshard.split("/")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            print(f"FAIL invalid NP_TOOLS_SUBSHARD={subshard!r} (expected K/N)")
+            sys.exit(1)
+        sidx, stotal = int(parts[0]), int(parts[1])
+        if stotal < 1 or sidx < 1 or sidx > stotal:
+            print(f"FAIL invalid NP_TOOLS_SUBSHARD={subshard!r} (need 1 <= K <= N)")
+            sys.exit(1)
+        tests = [t for i, t in enumerate(tests) if i % stotal == sidx - 1]
+    jobs_raw = os.environ.get("NP_TOOLS_JOBS", "").strip()
+    jobs = 1
+    if jobs_raw:
+        if not jobs_raw.isdigit() or int(jobs_raw) < 1:
+            print(f"FAIL invalid NP_TOOLS_JOBS={jobs_raw!r} (need integer >= 1)")
+            sys.exit(1)
+        jobs = int(jobs_raw)
+    if jobs > 1 and not subshard and len(tests) > 1:
+        import concurrent.futures
+        workers = min(jobs, len(tests))
+        print(f"NP_TOOLS_JOBS={workers}: running {len(tests)} tests across {workers} workers", flush=True)
+
+        def _run_worker(k):
+            wtmp = tempfile.mkdtemp(prefix=f"np_tools_w{k}_", dir=long_temp)
+            env = dict(os.environ, NP_TOOLS_JOBS="1", NP_TOOLS_SUBSHARD=f"{k}/{workers}", TEMP=wtmp, TMP=wtmp)
+            try:
+                p = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+                return k, p.returncode, p.stdout + p.stderr
+            finally:
+                shutil.rmtree(wtmp, ignore_errors=True)
+
+        total_checks = 0
+        total_failures = 0
+        bad_rc = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for k, rc, out in pool.map(_run_worker, range(1, workers + 1)):
+                m = None
+                for line in reversed(out.splitlines()):
+                    m = re.fullmatch(r"(\d+) checks, (\d+) failures", line.strip())
+                    if m:
+                        break
+                if m:
+                    total_checks += int(m.group(1))
+                    total_failures += int(m.group(2))
+                else:
+                    total_failures += 1
+                    bad_rc = True
+                if rc != 0 or (m and int(m.group(2)) > 0):
+                    bad_rc = True
+                    print(f"--- worker {k}/{workers} (exit {rc}) ---\n{out}", flush=True)
+        print(f"{total_checks} checks, {total_failures} failures")
+        if total_checks == 0:
+            print("FAIL no checks ran")
+            sys.exit(1)
+        sys.exit(1 if (total_failures or bad_rc) else 0)
     for name, fn in tests:
         root = tempfile.mkdtemp(prefix="np_tools_")
         try:

@@ -387,7 +387,7 @@ struct Direct {
 };
 static Direct DirectSlim(const char* name, const Bytes& tpr, const Bytes& cat) {
   Direct d;
-  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlim, &d.out, &d.error);
+  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlimV2, &d.out, &d.error);
   return d;
 }
 
@@ -489,8 +489,8 @@ static std::string LogAt(const xc::Built& b, size_t i) { return i < b.log.size()
 static xc::Built BuildI(bool opera_on, bool kimonos_on, const xc::ReadEntry& read_entry,
                         std::span<const xc::Costume> table = xc::Costumes(), const xc::Hasher& hash = {}) {
   xc::Built b = xc::Build(opera_on, kimonos_on, read_entry, table, hash);
-  CHECKF(b.built == b.chrtwo.size() / 2 && b.built <= b.selected, "built %u, selected %u, %zu replacements", b.built,
-         b.selected, b.chrtwo.size());
+  CHECKF(b.built == b.Copies() && b.built <= b.selected, "built %u, selected %u, %zu replacements", b.built,
+         b.selected, b.chrtwo.size() + b.chrthree.size());
   return b;
 }
 
@@ -509,14 +509,14 @@ static const std::vector<Direct>& Directs() {
 static void TestCostumesTable() {
   // the game's table, pinned to G0's g0_sha1.txt (ou_runs/extras_refl/g0) and the box names of doa4_tweaks.cpp:112-113
   const auto t = xc::Costumes();
-  CHECKF(t.size() == 3, "%zu rows", t.size());
-  if (t.size() != 3) return;
+  CHECKF(t.size() == 4, "%zu rows", t.size());
+  if (t.size() != 4) return;
   const auto row = [&](size_t i, const char* cvar, const char* label, const char* name, uint32_t te, uint32_t ce,
-                       const char* ts, const char* cs, uint32_t tl, uint32_t cl) {
+                       const char* ts, const char* cs, uint32_t tl, uint32_t cl, bool chrthree = false) {
     const xc::Costume& c = t[i];
     CHECKF(std::string(c.tweak_cvar) == cvar && std::string(c.label) == label && std::string(c.name) == name &&
                c.tpr_entry == te && c.cat_entry == ce && std::string(c.tpr_sha1) == ts && std::string(c.cat_sha1) == cs &&
-               c.tpr_limit == tl && c.cat_limit == cl,
+               c.tpr_limit == tl && c.cat_limit == cl && c.chrthree == chrthree,
            "row %zu (%s)", i, c.name ? c.name : "?");
   };
   row(0, "doa4_helena_opera", "hel03 (extras copy)", "hel03", 16, 17, "46aa6d42e34d093e1cdc198b9e78669a65bb0f5c",
@@ -525,18 +525,32 @@ static void TestCostumesTable() {
       "6b91dc27df6b8190b92cbed6c08a822b1e0300b2", 0xCB0000, 0x300000);
   row(2, "doa4_kokoro_kimonos", "hak08 (extras copy)", "hak08", 56, 57, "e81b060734d8e908e19dec828c9f9d319f384e71",
       "de0335bd97423465f078421bab0f489642e195ed", 0xCB0000, 0x300000);
+  // issue #24: Christie's cutscene costume, chrthree.afs (SHA-1s of the retail cri05 files)
+  row(3, "doa4_christie_costume", "cri05 (extras copy)", "cri05", 64, 65, "2ace7baf8e32b586feceb7ab81a6ce24f20fb135",
+      "eb5293220a90c3178c228caf67187432348089e8", 0xC40000, 0x200000, true);
 }
 
 static void TestFixtureAnchor() {
   // the own SHA-1 against a FIPS 180-4 vector ("abc"), so the test tables' hashes are right
   CHECK(Sha1(Bytes{'a', 'b', 'c'}) == "a9993e364706816aba3e25717850c26c9cd0d89d");
-  // the fixture anchor: variant 0 is the slim test's "self" case (Python row "self/slim"); variants differ
+  // the fixture anchor: variant 0 is the slim test's "self" case; kSlim stays pinned to Python row "self/slim",
+  // and kSlimV2 (what Build uses) is pinned alongside it; variants differ
+  {
+    sl::Result r_slim;
+    std::string err_slim;
+    const bool ok_slim =
+        sl::SlimCopies("hel03", fx::Variant(0).tpr, fx::Variant(0).cat, fx::Variant(0).tpr, fx::Variant(0).cat,
+                       sl::CopyMode::kSlim, &r_slim, &err_slim);
+    CHECKF(ok_slim && Sha1(r_slim.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && r_slim.tpr.size() == 135168 &&
+               Sha1(r_slim.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && r_slim.cat.size() == 224,
+           "variant 0 kSlim: tpr %s:%zu", Sha1(r_slim.tpr).c_str(), r_slim.tpr.size());
+  }
   const auto& d = Directs();
   CHECK(d.size() == 3 && d[0].ok && d[1].ok && d[2].ok);
   if (d.size() == 3) {
-    CHECKF(Sha1(d[0].out.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && d[0].out.tpr.size() == 135168 &&
+    CHECKF(Sha1(d[0].out.tpr) == "f1df716e30be5ed32e3a0affc9e3a7731fa9b7eb" && d[0].out.tpr.size() == 139264 &&
                Sha1(d[0].out.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && d[0].out.cat.size() == 224,
-           "variant 0 slim: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
+           "variant 0 kSlimV2: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
     CHECK(d[0].out.tpr != d[1].out.tpr && d[1].out.tpr != d[2].out.tpr && d[0].out.tpr != d[2].out.tpr);
     // the build changes the tpr (so a replacement holding the retail bytes is told apart)
     CHECK(d[0].out.tpr != fx::Variant(0).tpr && d[1].out.tpr != fx::Variant(1).tpr);
@@ -792,7 +806,7 @@ static void TestUnknownCvarRow() {
   // R3: a row whose box is neither name is never built nor read, with one line naming it, whichever boxes are on.
   // Wrong versions: an unknown box treated as on (built), as the opera or kimono box, or read
   auto in = DefaultInputs();
-  in.push_back({"doa4_christie_costume", "chr01", 70, 71, fx::Variant(1).tpr, fx::Variant(1).cat});
+  in.push_back({"doa4_unknown_box", "chr01", 70, 71, fx::Variant(1).tpr, fx::Variant(1).cat});
   Table t = TableOf(in);
   for (int bits = 0; bits < 4; ++bits) {
     Archive a = ArchiveOf(in);
@@ -801,7 +815,7 @@ static void TestUnknownCvarRow() {
            "bits %d: chr01 read", bits);
     const auto e = Entries(b);
     CHECKF(std::count(e.begin(), e.end(), 70u) == 0, "bits %d: chr01 built", bits);
-    const std::string line = "chr01: never built: unknown box doa4_christie_costume";
+    const std::string line = "chr01: never built: unknown box doa4_unknown_box";
     CHECKF(std::count(b.log.begin(), b.log.end(), line) == 1, "bits %d: the line", bits);
     const int sel = (bits & 1 ? 1 : 0) + (bits & 2 ? 2 : 0);
     CHECKF(!b.log.empty() && ClosingLine(b.log.back(), sel, sel), "bits %d: %s", bits,
@@ -1112,7 +1126,9 @@ static void AllocationSweep(bool sticky) {
   // DOA4_EXTRAS_ALLOC_FULL=1: every K (stride 1; about 45 s a mode)
   const char* full_env = std::getenv("DOA4_EXTRAS_ALLOC_FULL");
   const bool full = full_env && std::string(full_env) == "1";
-  const long long stride = full ? 1 : 7;
+  // Scale stride with total allocations (~2,500 evenly-spaced Ks plus all boundary windows) so kSlimV2's
+  // ~165k allocations stay well under CI's 600s host-test timeout while keeping full boundary coverage.
+  const long long stride = full ? 1 : std::max<long long>(7, total / 2500);
   std::vector<long long> ks;
   for (long long k = 1; k <= total; ++k)
     if (k % stride == 0 || k <= 64 || (k > b2 - 64 && k <= b2 + 8) || (k > b3 - 64 && k <= b3 + 8) || k > total - 200)
@@ -1244,12 +1260,12 @@ static void RunRealArchive() {
     const char* cat_retail;
     size_t cat_size;
   };
-  // g0_sha1.txt's "built" lines (the Python tool's output) and the retail cat files
+  // CopyMode::kSlimV2 built .tpr pins and the retail .cat files
   const Want want[3] = {
-      {"hel03", 16, 17, "00ecdbd3b76ae88d8dd3877248554141f00fe28b", 3198976, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
-      {"hak03", 46, 47, "c7a9bfa560209c332c35147517445f4006fac0c9", 7806976, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
+      {"hel03", 16, 17, "4b51a63cbb3b33bcde84130d9d5ef6b15b20fb9d", 3342336, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
+      {"hak03", 46, 47, "7a23001d988db01170a8df3b99767e9ab5262fc9", 7950336, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
        1722896},
-      {"hak08", 56, 57, "f37f2837f76a738b4b1de3ddf6010b39bf4a9d7c", 7819264, "de0335bd97423465f078421bab0f489642e195ed",
+      {"hak08", 56, 57, "2a97fa755bdc268fb0633349c7d3ac5668271603", 7962624, "de0335bd97423465f078421bab0f489642e195ed",
        1722768}};
   std::map<uint32_t, const afs::Replacement*> by_entry;
   for (const auto& r : b.chrtwo) by_entry[r.entry] = &r;
@@ -1464,9 +1480,9 @@ static void TestBuiltCounts() {
     counts(b, 3, 0, "the hash failing twice");
     CHECKF(calls == 2 && b.chrtwo.empty(), "%d calls, %zu replacements", calls, b.chrtwo.size());
   }
-  // an unknown-box row (Christie's) is never counted, whichever boxes are on
+  // an unknown-box row is never counted, whichever boxes are on
   auto inu = DefaultInputs();
-  inu.push_back({"doa4_christie_costume", "chr01", 70, 71, fx::Variant(1).tpr, fx::Variant(1).cat});
+  inu.push_back({"doa4_unknown_box", "chr01", 70, 71, fx::Variant(1).tpr, fx::Variant(1).cat});
   Table tu = TableOf(inu);
   for (int bits = 0; bits < 4; ++bits) {
     Archive a = ArchiveOf(inu);
@@ -1508,6 +1524,70 @@ static void TestShowRestartButton() {
     CHECKF(got == r.expect, "at_start_bits=%d opera_now=%d kimonos_now=%d: expected %d, got %d", r.bits, r.opera,
            r.kimonos, r.expect, got);
   }
+  // issue #24: bit 2 is Christie's box at start (the rows above leave christie_now false, so bit 4 reads as before)
+  CHECK(xc::ShowRestartButton(0, false, false, true));
+  CHECK(xc::ShowRestartButton(3, false, false, true));
+  CHECK(!xc::ShowRestartButton(4, false, false, true));
+  CHECK(!xc::ShowRestartButton(7, true, true, true));
+  CHECK(!xc::ShowRestartButton(-1, false, false, true));
+  CHECK(xc::ShowRestartButton(4, true, false, true));
+}
+
+// issue #24: a chrthree row (Christie's box) is read through the chrthree reader only, built into Built::chrthree, and
+// hashed after the chrtwo copies; with Christie's box off, chrthree is never opened and the opera/kimonos hash is
+// unchanged.
+static void TestChrthreeRow() {
+  auto in = DefaultInputs();
+  in.push_back({"doa4_christie_costume", "cri05", 64, 65, fx::Variant(1).tpr, fx::Variant(1).cat});
+  Table t = TableOf(in);
+  std::vector<xc::Costume> rows(t.span().begin(), t.span().end());
+  rows.back().chrthree = true;
+  Archive two = ArchiveOf(in), three = ArchiveOf(in);
+  const xc::Built off = xc::Build(xc::Boxes{true, false, false}, two.Fn(), three.Fn(), rows);
+  CHECKF(three.reads.empty() && off.chrthree.empty() && off.boxes_at_start == 1, "%zu chrthree reads",
+         three.reads.size());
+  // opera + kimonos hash with Christie's box off is identical to the pre-issue-#24 chrtwo-only Build
+  Archive two_ok = ArchiveOf(in), two_legacy = ArchiveOf(in);
+  int chrthree_opens = 0;
+  const xc::ReadEntry lazy_chrthree = [&](uint32_t, std::vector<uint8_t>*) -> bool {
+    ++chrthree_opens;
+    return false;
+  };
+  const xc::Built ok_new = xc::Build(xc::Boxes{true, true, false}, two_ok.Fn(), lazy_chrthree, rows);
+  const xc::Built ok_old = xc::Build(true, true, two_legacy.Fn(), TableOf(DefaultInputs()).span());
+  CHECKF(chrthree_opens == 0, "chrthree opened %d times with christie=false", chrthree_opens);
+  CHECKF(ok_new.sha1 == ok_old.sha1 && ok_new.chrthree.empty() && ok_new.Copies() == 3,
+         "opera+kimonos sha1 changed: %s vs %s", ok_new.sha1.c_str(), ok_old.sha1.c_str());
+  Archive two2 = ArchiveOf(in), three2 = ArchiveOf(in);
+  const xc::Built on = xc::Build(xc::Boxes{true, false, true}, two2.Fn(), three2.Fn(), rows);
+  CHECKF(on.boxes_at_start == 5 && on.selected == 2 && on.built == 2 && on.Copies() == 2, "selected %u built %u",
+         on.selected, on.built);
+  CHECK(on.chrthree.size() == 2 && on.chrthree[0].entry == 64 && on.chrthree[1].entry == 65);
+  for (uint32_t e : {64u, 65u}) {
+    CHECKF(std::count(two2.reads.begin(), two2.reads.end(), e) == 0, "entry %u read from chrtwo", e);
+    CHECKF(std::count(three2.reads.begin(), three2.reads.end(), e) == 1, "entry %u not read once from chrthree", e);
+  }
+  // the key is the SHA-1 of the chrtwo copies' bytes followed by Christie's (not the other order)
+  const auto bytes_of = [](const std::vector<afs::Replacement>& list) {
+    Bytes out;
+    for (const afs::Replacement& r : list) {
+      Bytes b(r.data ? r.data->size() : 0);
+      if (!b.empty() && !r.data->Read(0, b.data(), b.size())) b.clear();
+      out.insert(out.end(), b.begin(), b.end());
+    }
+    return out;
+  };
+  Bytes two_then_three = bytes_of(on.chrtwo), three_bytes = bytes_of(on.chrthree);
+  Bytes three_then_two = three_bytes;
+  three_then_two.insert(three_then_two.end(), two_then_three.begin(), two_then_three.end());
+  two_then_three.insert(two_then_three.end(), three_bytes.begin(), three_bytes.end());
+  CHECKF(on.sha1 == Sha1(two_then_three), "sha1 %s, chrtwo then chrthree %s", on.sha1.c_str(),
+         Sha1(two_then_three).c_str());
+  CHECK(on.sha1 != Sha1(three_then_two) && on.sha1 != off.sha1);
+  // a chrthree costume with no chrthree reader keeps its stand-in, counted as not built
+  Archive two3 = ArchiveOf(in);
+  const xc::Built none = xc::Build(xc::Boxes{false, false, true}, two3.Fn(), xc::ReadEntry{}, rows);
+  CHECK(none.selected == 1 && none.built == 0 && none.Empty() && none.sha1.empty());
 }
 
 // Task 10, the note's text (brief R3): a pin, not a behaviour. Joined with one space the two lines are the plan's
@@ -1517,8 +1597,8 @@ static void TestShowRestartButton() {
 static void TestRestartNoteText() {
   const std::string joined = std::string(xc::kRestartNote[0]) + " " + xc::kRestartNote[1];
   CHECKF(joined ==
-             "Restart the game after switching on Helena's opera dress or Kokoro's kimonos, or their reflections "
-             "and shadows will not show properly.",
+             "Restart the game after switching on an extra costume (opera dress, kimonos, Christie), or its "
+             "reflections and shadows will not show.",
          "%s", joined.c_str());
   for (const char* line : xc::kRestartNote) {
     CHECKF(std::strlen(line) <= 68, "%zu chars: %s", std::strlen(line), line);
@@ -1556,6 +1636,7 @@ int main(int argc, char** argv) {  // no arguments are read
   RunGroup(TestNotBuiltRefusal, "not_built_refusal");
   RunGroup(TestBuiltCounts, "built_counts");
   RunGroup(TestShowRestartButton, "show_restart_button");
+  RunGroup(TestChrthreeRow, "chrthree_row");
   RunGroup(TestRestartNoteText, "restart_note_text");
   RunRealArchive();
   if (g_failures) {

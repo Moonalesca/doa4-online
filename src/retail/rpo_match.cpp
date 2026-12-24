@@ -699,4 +699,204 @@ std::string SceneGenSyncLine(const SceneGenSummary& s) {
          " gen_sync_locked=" + std::to_string(s.gen_sync_locked);
 }
 
+std::optional<SpectatorBlockInfo> ParseSpectatorBlock(std::span<const uint8_t> d) {
+  if (d.size() != kSpectatorBlockSize) return std::nullopt;
+  if (d[2] != 0x10u) return std::nullopt;
+  const uint64_t body_len = ReadBE(d, 0, 2);
+  const uint64_t voice_len = ReadBE(d, 0x0B, 2);
+  if (body_len + voice_len + 2u != kSpectatorBlockSize) return std::nullopt;
+  const uint32_t kind = static_cast<uint32_t>(ReadBE(d, 0x1D, 4)) & 0x7FFFFFFFu;
+  if (kind != 4u && kind != 5u) return std::nullopt;
+  SpectatorBlockInfo info;
+  info.sender_id = ReadBE(d, 0x0D, 8);
+  info.stream_key = static_cast<uint32_t>(ReadBE(d, 0x15, 4));
+  info.kind = kind;
+  info.block_seq = static_cast<uint32_t>(ReadBE(d, 0x21, 4));
+  info.group_head = ReadBE(d, 0x27D, 8);
+  return info;
+}
+
+bool RecoverSpectatorRing(SpectatorRingView* ring) {
+  if (!ring) return false;
+  if (ring->state != 5u) return false;
+  if (ring->slot_state[ring->cur_chunk & 3u] != 0u) return false;
+  if (ring->stall_frames < kSpectatorSkipGraceFrames) return false;
+  for (uint32_t k = 1u; k <= 3u; ++k) {
+    const uint32_t next_chunk = ring->cur_chunk + k;
+    const uint32_t slot = next_chunk & 3u;
+    if (ring->slot_state[slot] == 1u) {
+      ring->cur_chunk = next_chunk;
+      ring->sub_frame = 0u;
+      ring->record_idx = slot * 6u;
+      ring->stall_frames = 0u;
+      ring->slot_state[slot] = 2u;
+      return true;
+    }
+  }
+  return false;
+}
+
+void SpectatorPlayTracker::Reset() {
+  active_ = false;
+  has_played_ = false;
+  stream_key_ = 0;
+  max_played_ = 0;
+}
+
+void SpectatorPlayTracker::ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
+                                       uint32_t cur_slot_state) {
+  if (state != 5u) {
+    Reset();
+    return;
+  }
+  if (!active_ || stream_key_ != stream_key) {
+    active_ = true;
+    has_played_ = false;
+    stream_key_ = stream_key;
+    max_played_ = 0;
+  }
+  if (cur_slot_state == 2u) {
+    if (!has_played_ || static_cast<int32_t>(cur_chunk - max_played_) > 0) {
+      max_played_ = cur_chunk;
+      has_played_ = true;
+    }
+  }
+}
+
+bool SpectatorPlayTracker::ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
+                                                uint32_t cur_slot_state, uint32_t pkt_kind, uint32_t pkt_key,
+                                                uint32_t pkt_seq) const {
+  if (state != 5u) return false;
+  const uint32_t k = pkt_kind & 0x7FFFFFFFu;
+  if (k != 4u && k != 5u) return false;
+  if (pkt_key != stream_key) return false;
+  if (cur_slot_state == 2u) return false;
+  const uint32_t behind = cur_chunk - pkt_seq;
+  if (behind == 0u || behind >= 3u) return false;
+  if (!active_ || !has_played_ || stream_key_ != stream_key) return false;
+  return static_cast<int32_t>(pkt_seq - max_played_) <= 0;
+}
+
+bool ShouldUpdateMigratedHostAddr(std::span<const uint8_t> pkt, uint32_t from_in_addr, uint64_t current_sid_be,
+                                  uint32_t is_host, uint32_t in_session, uint32_t substate, uint32_t session_state) {
+  if (from_in_addr == 0u || pkt.size() < 58u) return false;
+  if (pkt[2] != 12u) return false;
+  const uint64_t hdr_len = ReadBE(pkt, 0, 2) + ReadBE(pkt, 11, 2) + 2u;
+  if (hdr_len != pkt.size()) return false;
+  const size_t expected_len = static_cast<size_t>(pkt[53]) * 62u + 58u;
+  if (expected_len != pkt.size()) return false;
+  if (is_host != 0u || in_session == 0u || substate != 0u) return false;
+  if (session_state != 2u && session_state != 139u) return false;
+  return ReadBE(pkt, 29, 8) == current_sid_be;
+}
+
+void MemberDepartureTracker::Reset() {
+  active_ = false;
+  token_.fill(0);
+  seen_xuids_.clear();
+  pending_.clear();
+}
+
+DepartureReconcile MemberDepartureTracker::Tick(uint64_t now_ms, const std::array<uint8_t, 16>& token,
+                                                std::span<const uint64_t> server_member_xuids, uint64_t local_xuid,
+                                                bool is_host, std::span<const uint64_t> roster_xuids,
+                                                std::span<const uint64_t> waitlist_xuids) {
+  DepartureReconcile out;
+  if (server_member_xuids.empty()) {
+    Reset();
+    return out;
+  }
+  if (!active_ || token_ != token) {
+    Reset();
+    active_ = true;
+    token_ = token;
+  }
+
+  const auto contains = [](std::span<const uint64_t> s, uint64_t x) {
+    return std::find(s.begin(), s.end(), x) != s.end();
+  };
+
+  for (const uint64_t x : server_member_xuids) {
+    if (x == 0u) continue;
+    if (std::find(seen_xuids_.begin(), seen_xuids_.end(), x) == seen_xuids_.end()) {
+      seen_xuids_.push_back(x);
+    }
+  }
+
+  // Drop pending entries that returned to server MEMBERS or are no longer in DOA4's roster/wait-list.
+  pending_.erase(
+      std::remove_if(pending_.begin(), pending_.end(),
+                     [&](const Pending& p) {
+                       return contains(server_member_xuids, p.xuid) ||
+                              (!contains(roster_xuids, p.xuid) && !contains(waitlist_xuids, p.xuid));
+                     }),
+      pending_.end());
+
+  const uint64_t slot0_xuid = roster_xuids.empty() ? 0u : roster_xuids[0];
+
+  const auto check_absent = [&](uint64_t xuid) -> bool {
+    if (xuid == 0u || xuid == local_xuid) return false;
+    if (contains(server_member_xuids, xuid)) return false;
+    auto it = std::find_if(pending_.begin(), pending_.end(), [xuid](const Pending& p) { return p.xuid == xuid; });
+    if (it == pending_.end()) {
+      const bool seen = std::find(seen_xuids_.begin(), seen_xuids_.end(), xuid) != seen_xuids_.end();
+      pending_.push_back(Pending{xuid, now_ms, seen});
+      return false;
+    }
+    const uint64_t grace =
+        !it->was_seen ? kDepartUnseenGraceMs
+                      : ((is_host || xuid == slot0_xuid) ? kDepartSeenHostGraceMs : kDepartSeenGuestGraceMs);
+    return now_ms >= it->first_absent_ms && (now_ms - it->first_absent_ms) >= grace;
+  };
+
+  for (const uint64_t x : roster_xuids) {
+    if (check_absent(x)) {
+      if (std::find(out.evict_roster.begin(), out.evict_roster.end(), x) == out.evict_roster.end()) {
+        out.evict_roster.push_back(x);
+      }
+    }
+  }
+
+  for (const uint64_t x : waitlist_xuids) {
+    if (x == 0u || x == local_xuid) continue;
+    // Any wait-list entry already absent from DOA4's roster can never reply 0x0D: prune immediately.
+    const bool prune = !contains(roster_xuids, x) || check_absent(x);
+    if (prune && std::find(out.prune_waitlist.begin(), out.prune_waitlist.end(), x) == out.prune_waitlist.end()) {
+      out.prune_waitlist.push_back(x);
+    }
+  }
+
+  return out;
+}
+
+bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, uint32_t doa4_silence_frames,
+                           std::optional<uint32_t> carrier_silence_ms, std::optional<uint32_t> server_silence_ms) {
+  if (!server_silence_ms || *server_silence_ms >= kSilentServerFreshMs) return false;
+  if (!carrier_silence_ms) return false;
+  if (is_host || is_slot0) {
+    return doa4_silence_frames >= kSilentHostFrames && *carrier_silence_ms >= kSilentHostCarrierMs;
+  }
+  if (is_match_opponent) {
+    return doa4_silence_frames >= kSilentGuestOppFrames && *carrier_silence_ms >= kSilentGuestOppCarrierMs;
+  }
+  return false;
+}
+
+bool IsRoomKeepalivePacket(std::span<const uint8_t> d) {
+  return d.size() == 21u && d[2] == 5u && ReadBE(d, 0, 2) == 19u && ReadBE(d, 11, 2) == 0u;
+}
+
+bool ShouldRefreshKeepaliveSilence(uint32_t doa4_silence_frames, std::optional<uint32_t> game_silence_ms) {
+  return game_silence_ms.has_value() && doa4_silence_frames >= kKeepaliveRefreshFrames &&
+         *game_silence_ms < kKeepaliveGameFreshMs;
+}
+
+bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay) {
+  return (scope_cvar >= 1) || fight || (delay >= 1u && delay <= 2u);
+}
+
+bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms) {
+  return cls == StepClass::kTable && v.end_armed == 0 && cap_ms > 0;
+}
+
 }  // namespace doa4::rpo::match

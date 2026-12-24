@@ -28,6 +28,7 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_guest.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_8245C270);
@@ -39,11 +40,8 @@ namespace ac = doa4::alpha_colours;
 
 doa4::GuestBytes Guest(uint8_t* base) {
   return doa4::GuestBytes{[base](uint32_t address) { return base[address]; },
-                          [base](uint32_t address, uint8_t value) { base[address] = value; }};
+                          [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
 }
-
-// The trail draw's four words per player (the draw thread only).
-std::array<ac::TrailState, 4> g_trail{};
 
 // Per player, the (slot, model) of the last row line written: 0xFFFFFFFF = none yet.
 std::atomic<uint32_t> g_last_row[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -107,7 +105,7 @@ REX_HOOK_RAW(sub_8234C2B8) {
   }
   const doa4::GuestBytes guest = Guest(base);
   const uint32_t packed = ctx.r4.u32;  // b << 8 | slot << 4 | player (r4 does not survive the call)
-  ac::TrailBefore(guest, packed, g_trail);
+  ac::TrailBefore(guest, packed, ac::ProcessTrailState());
   __imp__sub_8234C2B8(ctx, base);
-  ac::TrailAfter(guest, packed, g_trail);
+  ac::TrailAfter(guest, packed, ac::ProcessTrailState());
 }

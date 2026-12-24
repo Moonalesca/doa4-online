@@ -37,9 +37,11 @@
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"
+#include "doa4_costume_filter.h"
 #include "doa4_doa2u_copies.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa2u_swap_lock.h"
+#include "doa4_random_costume_slot.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 // doa4_suits_hooks.cpp (real online): the commit's parity line and shared-select remote variant preservation; outside
@@ -56,6 +58,14 @@ extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* bas
                                                    bool* out_is_mode3);
 extern "C" void doa4_random_costume_finish_commit(uint8_t* base, uint32_t select_struct, int character, uint8_t team,
                                                   uint8_t idx, uint8_t button, uint8_t list_count, bool is_mode3);
+extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player);
+extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t* base, uint32_t select_struct, int character);
+extern "C" bool doa4_costume_filter_random_enabled();
+extern "C" bool doa4_costume_filter_random_blocked(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character);
+extern "C" bool doa4_costume_filter_costume_confirmed_by_opponent(PPCContext& ctx, uint8_t* base,
+                                                                  uint32_t select_struct, int player, int character,
+                                                                  uint8_t costume);
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -120,6 +130,53 @@ REX_HOOK_RAW(sub_8241D7F0) {
   if (doa4::source_eyes_hook) doa4::source_eyes_hook(ctx, base, player, slot);
 }
 
+// DOA4 Online's own (DOA2U/DOA3 eye morph fix): model_InitFighterModelFromLoadedSlot(r3 = slot) finishes binding
+// MPV channels (including eye channel 2) after APA[1] was bound by sub_82355340. At exit, sanitize any legacy
+// DOA2U/DOA3 APA[1] entry with req >= 100 that maps to a blink/wink pose back to neutral pose 0.
+REX_HOOK_RAW(sub_823550C8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823550C8(ctx, base);
+  const uint32_t slot = ctx.r3.u32;
+  __imp__sub_823550C8(ctx, base);
+  if (doa4::source_model_init_hook) doa4::source_model_init_hook(ctx, base, slot);
+}
+
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8(r3 = slot, r4 = part0_mpv) binds a fighter
+// slot's body MPV morph channels, routing face channels 2 and 3 to kSlotHolders[1][slot] whenever part 1 is non-null.
+// When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), temporarily hide kSlotHolders[1][slot]
+// so face morphs bind to part 0 instead of the 11-object rigid prop, then restore kSlotHolders[1][slot] on exit.
+REX_HOOK_RAW(sub_823745A8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823745A8(ctx, base);
+  doa4::SourcePropPartHideScope prop_part_hide{base, ctx.r3.u32};
+  __imp__sub_823745A8(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_82354F80(r3 = slot, r4 = mode) resets morph/face state
+// before loading CATs. When switching between two outfits that share the same virtual prop sidecar (mode == 1: part 0
+// reloaded while part 1 stayed cached), retail DOA4 assumes part 1 is a cached head and skips sub_82374548 (face
+// morph/lip-sync state reset). Promote mode 1 -> 3 when part 1 is a virtual prop sidecar so face state resets cleanly.
+REX_HOOK_RAW(sub_82354F80) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82354F80(ctx, base);
+  if (ctx.r4.u32 == 1u && doa4::source_prop_part_active_hook &&
+      doa4::source_prop_part_active_hook(base, ctx.r3.u32)) {
+    ctx.r4.u64 = 3u;
+  }
+  __imp__sub_82354F80(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_82374858(r3 = slot, r4 = apa, r5 = cat, r6 = skip_face)
+// binds APA[0] (hands), APA[1] (eyes), and APA[2] (mouth/lip-sync). When mode == 1 (part 0 reloaded while part 1
+// stayed cached), sub_82355340 passes r6 = 1 so retail part-0 CATs don't overwrite a cached part-1 head's APA[1]/APA[2].
+// With a virtual prop sidecar in part 1, the face lives in part 0, so skipping APA[1]/APA[2] leaves them pointing at
+// the previous costume's .cat offset (freezing mouth lip-sync and eye expressions). Clear r6 so part 0 always binds.
+REX_HOOK_RAW(sub_82374858) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82374858(ctx, base);
+  if (ctx.r6.u32 != 0u && doa4::source_prop_part_active_hook &&
+      doa4::source_prop_part_active_hook(base, ctx.r3.u32)) {
+    ctx.r6.u64 = 0u;
+  }
+  __imp__sub_82374858(ctx, base);
+}
+
 // DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
 // generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and the
 // main draws; sub_82566430 runs before APPLY and its indirect calls are not traced), so the main draws see a
@@ -134,10 +191,15 @@ REX_HOOK_RAW(sub_82354DB0) {
 
 // RESTORE runs after the generated body of sub_824F4878 (the frame: after the draws, the effect pass and the worker
 // join, before the next loop pass's np frame hook), putting the saved head rows back (plan P4 shape B).
+// Also invokes the strictly read-only Frame Data 60 Hz sim-tick tap when enabled (even when doa2u::Active() is false).
 REX_HOOK_RAW(sub_824F4878) {
-  if (!doa4::doa2u::Active()) return __imp__sub_824F4878(ctx, base);
   __imp__sub_824F4878(ctx, base);
-  if (doa4::source_neck_restore_hook) doa4::source_neck_restore_hook(ctx, base);
+  if (doa4::doa2u::Active() && doa4::source_neck_restore_hook) {
+    doa4::source_neck_restore_hook(ctx, base);
+  }
+  if (auto* tap = doa4::frame_data_post_step_hook.load(std::memory_order_acquire)) {
+    tap(base);
+  }
 }
 
 // DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9; not the patch's): the select box draw sub_8252B020
@@ -154,6 +216,37 @@ REX_HOOK_RAW(sub_8252B020) {
   if (doa4::source_portrait_before_hook) doa4::source_portrait_before_hook(ctx, base);
   doa4::SourcePortraitScope portrait_after{ctx, base};
   __imp__sub_8252B020(ctx, base);
+}
+
+// DOA4 Online (DOA2U/DOA3 shadows & reflections): planar/glass reflection vertex shader (sub_82474818).
+// Imported DOA2U/DOA3 submeshes carry shader type 2; native sub_82474818 accepts only 1, 12, 32 and otherwise binds
+// NULL VS. For a registered DOA2U/DOA3 submesh of type 2, source_reflect_shader_hook builds a 64-byte stack proxy with
+// +48 = 1 so __imp__sub_82474818 binds reflection VS 0x821C9C60 (*(0x831A62B4)) without mutating .tpr memory.
+REX_HOOK_RAW(sub_82474818) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82474818(ctx, base);
+  const uint32_t saved_r1 = ctx.r1.u32;
+  const uint32_t proxy =
+      doa4::source_reflect_shader_hook ? doa4::source_reflect_shader_hook(ctx, base, ctx.r3.u32) : 0;
+  if (proxy) {
+    ctx.r3.u64 = proxy;
+    __imp__sub_82474818(ctx, base);
+    ctx.r1.u64 = saved_r1;
+    return;
+  }
+  __imp__sub_82474818(ctx, base);
+}
+
+// DOA4 Online (DOA2U/DOA3 shadows & reflections + local Frame Data 3D character tint): fighter pass
+// command stream dispatcher (sub_82354160). Redirects missing Set 2 (glass) / Set 3 (water) streams
+// on DOA2U/DOA3 models, guards Set 4 (shadow), and optionally substitutes a local-only tinted light
+// pool slot on Set 1 (main color pass) when Frame Data 3D character tint is enabled.
+REX_HOOK_RAW(sub_82354160) {
+  if (auto* tint = doa4::frame_data_light_tint_hook.load(std::memory_order_acquire)) {
+    ctx.r6.u64 = tint(base, ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
+  }
+  if (!doa4::doa2u::Active()) return __imp__sub_82354160(ctx, base);
+  doa4::SourcePassStreamScope pass_stream{ctx, base, ctx.r4.u32, ctx.r5.u32};
+  __imp__sub_82354160(ctx, base);
 }
 
 // ---- the mid-body copies ----------------------------------------------------------------------------------------
@@ -263,6 +356,7 @@ REX_HOOK_RAW(sub_82783700) {
 namespace {
 
 namespace sel = doa4::doa2u_select;
+namespace cf = doa4::costume_filter;
 
 uint32_t SelectBe32(const uint8_t* base, uint32_t address) {
   return (uint32_t(base[address]) << 24) | (uint32_t(base[address + 1]) << 16) | (uint32_t(base[address + 2]) << 8) |
@@ -296,10 +390,193 @@ Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
 // R > 1 (and no direction step in that frame, the original's order) opens the list, plays the confirm sound and redraws
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82525200(ctx, base);
+  const bool doa2u_active = sel::AnyOutfitsOrRemote();
+  const bool filter_active = cf::AnyFilteredCharacters();
+  const bool random_active = doa4_costume_filter_random_enabled();
+  if (!doa2u_active && !filter_active && !random_active) return __imp__sub_82525200(ctx, base);
   const uint32_t s = ctx.r5.u32;
+  const int player = sel::PlayerIndex(s);
+  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
+
+  // Costume Set Filter (Left/Right set switching + Up/Down filtered navigation) when the DOA2U 2nd list is closed.
+  if (filter_active && player >= 0 && !sel::LivePlayers()[size_t(player)].open &&
+      doa4_costume_filter_slot_allowed(base, player)) {
+    const uint32_t character = base[s + sel::kCharacterOffset];
+    if (character < doa4::costumes::kCharCount) {
+      cf::SyncCharacter(cf::LivePlayers(), player, int(character));
+      const uint32_t unfiltered_list_count = doa4_costume_filter_list_count(base, s, int(character));
+      const bool random_enabled = doa4_costume_filter_random_enabled();
+      const uint32_t actual_count =
+          random_enabled ? doa4::random_costume_slot::ActualCountFromList(unfiltered_list_count)
+                         : unfiltered_list_count;
+      const cf::Catalog& catalog = cf::LiveCatalog();
+      if (catalog.HasMultipleCategories(int(character), actual_count)) {
+        const uint64_t saved_lr = ctx.lr;
+        const uint64_t saved_r31 = ctx.r31.u64;
+        const auto restore_regs = [&] {
+          ctx.r3.u64 = r3;
+          ctx.r4.u64 = r4;
+          ctx.r5.u64 = r5;
+          ctx.r31.u64 = saved_r31;
+          ctx.lr = saved_lr;
+        };
+        const auto is_dup = [&](uint8_t candidate) -> bool {
+          ctx.r3.u64 = s;
+          ctx.r4.u64 = candidate;
+          sub_825267D0(ctx, base);
+          const bool dup = ctx.r3.u32 != 0;
+          restore_regs();
+          return dup;
+        };
+        const auto sync_team_preview_slot = [&](uint32_t new_real) {
+          // Match sub_825265E0's tail: keep the team preview/roster table synced via sub_82521230.
+          ctx.r3.u64 = s;
+          sub_825261B8(ctx, base);
+          const uint32_t team = ctx.r3.u32 & 1u;
+          ctx.r3.u64 = s;
+          sub_82526430(ctx, base);
+          const uint32_t idx = ctx.r3.u32;
+          ctx.r3.u64 = character;
+          ctx.r4.u64 = new_real;
+          ctx.r5.u64 = 0;
+          ctx.r31.u64 = s;
+          ctx.lr = 0x825267ACu;  // sub_825265E0's lookup call site (handles RANDOM preview & online remote gate)
+          sub_82526B78(ctx, base);
+          const uint32_t model = ctx.r3.u32;
+          ctx.r3.u64 = team;
+          ctx.r4.u64 = idx;
+          ctx.r5.u64 = character;
+          ctx.r6.u64 = model;
+          sub_82521230(ctx, base);
+          restore_regs();
+        };
+        const auto apply_costume_and_preview = [&](uint32_t new_real, bool play_sound) {
+          cf::WriteSelectStructCostume(base + s, int(character), new_real, /*reset_timer=*/play_sound);
+          sync_team_preview_slot(new_real);
+          if (play_sound) {
+            const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+            float gain = 0.0f;
+            std::memcpy(&gain, &gain_bits, sizeof gain);
+            ctx.r3.u64 = sel::kMoveSound;
+            ctx.f1.f64 = double(gain);
+            sub_82543010(ctx, base);
+          }
+          ctx.r3.u64 = s;
+          ctx.r4.u64 = 0;
+          sub_82526CF0(ctx, base);
+          restore_regs();
+        };
+
+        // 0) Invariant guard: while on a filtered set, ensure the guest cursor belongs to that set (or is RANDOM).
+        //    Protects against out-of-band cursor mutations (e.g., sub_825265E0 duplicate-bumping across a set
+        //    boundary in state 1) so the drawn filtered row and committed guest costume can never disagree.
+        {
+          cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+          if (ps.category != cf::Category::kAll) {
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            if (!catalog.CursorBelongsToCategory(int(character), actual_count, unfiltered_list_count, ps.category,
+                                                 random_enabled, cur_real)) {
+              const uint32_t repaired = catalog.LandingCostumeForCategory(
+                  int(character), actual_count, unfiltered_list_count, ps.category, random_enabled, cur_real, is_dup,
+                  ps.saved_cursor[size_t(ps.category)]);
+              ps.saved_cursor[size_t(ps.category)] = repaired;
+              apply_costume_and_preview(repaired, /*play_sound=*/false);
+            }
+          }
+        }
+
+        // 1) Left / Right cycles costume sets (sub_825372E0: -1 Left, +1 Right, 0 none).
+        ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+        sub_825372E0(ctx, base);
+        const int horiz = int(ctx.r3.s8);
+        restore_regs();
+        if (horiz != 0) {
+          cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+          const cf::Category next_cat = catalog.StepCategory(int(character), actual_count, ps.category, horiz);
+          if (next_cat != ps.category) {
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            ps.saved_cursor[size_t(ps.category)] = cur_real;
+            ps.category = next_cat;
+            const uint32_t new_real = catalog.LandingCostumeForCategory(
+                int(character), actual_count, unfiltered_list_count, next_cat, random_enabled, cur_real, is_dup,
+                ps.saved_cursor[size_t(next_cat)]);
+            ps.saved_cursor[size_t(next_cat)] = new_real;
+            apply_costume_and_preview(new_real, /*play_sound=*/true);
+            return;
+          }
+        }
+
+        // 2) While on a filtered set (not ALL), Up / Down navigates strictly within that set + its RANDOM slot.
+        cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+        const cf::Category active_cat = ps.category;
+        if (active_cat != cf::Category::kAll) {
+          ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+          sub_82537270(ctx, base);
+          const int vert = int(ctx.r3.s8);
+          restore_regs();
+          if (vert != 0) {
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            const uint32_t new_real = catalog.StepFilteredCostume(
+                int(character), actual_count, unfiltered_list_count, active_cat, random_enabled, cur_real, vert,
+                is_dup);
+            ps.saved_cursor[size_t(active_cat)] = new_real;
+            apply_costume_and_preview(new_real, /*play_sound=*/true);
+            return;
+          }
+        }
+      } else {
+        cf::LivePlayers()[size_t(player)].category = cf::Category::kAll;
+      }
+    } else {
+      cf::ResetPlayer(cf::LivePlayers(), player);
+    }
+  }
+
+  // Block confirming when the cursor is on RANDOM for a 1-costume list whose sole costume is already confirmed
+  // by an opposing player, or on a real costume already confirmed by an opposing player (e.g., on an exhausted
+  // 1-costume filtered set). Checked only for locally controlled slots when confirm is pressed without vertical step.
+  if (player >= 0 && !sel::LivePlayers()[size_t(player)].open && doa4_costume_filter_slot_allowed(base, player)) {
+    const uint32_t character = base[s + sel::kCharacterOffset];
+    if (character < doa4::costumes::kCharCount) {
+      const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
+      const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
+      if (sel::ConfirmButton(pressed).has_value()) {
+        const uint64_t saved_lr = ctx.lr;
+        ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+        sub_82537270(ctx, base);
+        const bool vert_step = ctx.r3.s8 != 0;
+        ctx.r3.u64 = r3;
+        ctx.r4.u64 = r4;
+        ctx.r5.u64 = r5;
+        ctx.lr = saved_lr;
+        if (!vert_step) {
+          const uint8_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+          const bool on_random = doa4_random_costume_is_cursor(base, s, int(character), int(cur_real));
+          const bool blocked =
+              on_random
+                  ? doa4_costume_filter_random_blocked(ctx, base, s, player, int(character))
+                  : doa4_costume_filter_costume_confirmed_by_opponent(ctx, base, s, player, int(character), cur_real);
+          if (blocked) {
+            const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+            float gain = 0.0f;
+            std::memcpy(&gain, &gain_bits, sizeof gain);
+            ctx.r3.u64 = sel::kCloseSound;
+            ctx.f1.f64 = double(gain);
+            sub_82543010(ctx, base);
+            ctx.r3.u64 = r3;
+            ctx.r4.u64 = r4;
+            ctx.r5.u64 = r5;
+            ctx.lr = saved_lr;
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  if (!doa2u_active) return __imp__sub_82525200(ctx, base);
   sel::SelectFrame frame;
-  frame.player = sel::PlayerIndex(s);
+  frame.player = player;
   std::optional<sel::Dims> cursor_dims;
   if (frame.player >= 0 && !sel::LivePlayers()[size_t(frame.player)].open) {
     const Cursor cursor = CursorOf(base, s, frame.player);
@@ -311,7 +588,6 @@ REX_HOOK_RAW(sub_82525200) {
       frame.pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
     }
   }
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
   const sel::SelectStep result = sel::OnSelect(
       sel::LivePlayers(), frame,
       [&] {  // sub_82537270(word at struct+24): non-zero = a direction step (writes only its own stack frame)
@@ -359,6 +635,21 @@ REX_HOOK_RAW(sub_82525200) {
   ctx.r4.u64 = r4;
   ctx.r5.u64 = r5;
   ctx.lr = saved_lr;
+  if (step == 0 && sel::ConfirmButton(pressed).has_value() && character < doa4::costumes::kCharCount &&
+      doa4_costume_filter_costume_confirmed_by_opponent(ctx, base, s, frame.player, int(character),
+                                                       uint8_t(opened_costume))) {
+    const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+    float gain = 0.0f;
+    std::memcpy(&gain, &gain_bits, sizeof gain);
+    ctx.r3.u64 = sel::kCloseSound;
+    ctx.f1.f64 = double(gain);
+    sub_82543010(ctx, base);
+    ctx.r3.u64 = r3;
+    ctx.r4.u64 = r4;
+    ctx.r5.u64 = r5;
+    ctx.lr = saved_lr;
+    return;
+  }
   sel::OnOpenList(
       sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims ? &*opened_dims : nullptr,
       [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds
@@ -389,17 +680,23 @@ REX_HOOK_RAW(sub_82525200) {
 // A second, partial reset only: sub_82521478 skips this loop on offline re-entries of other kinds (r15 = 0,
 // .19:~27040-27060). The guarantee is sub_82524D78's reset below (state 1 is the only way into state 2).
 REX_HOOK_RAW(sub_825249A0) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_825249A0(ctx, base);
-  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters()) return __imp__sub_825249A0(ctx, base);
+  const int player = sel::PlayerIndex(ctx.r4.u32);
+  sel::ResetPlayer(sel::LivePlayers(), player);
+  cf::ResetPlayer(cf::LivePlayers(), player);
+  cf::HideOverlayBadge(player);
   __imp__sub_825249A0(ctx, base);
 }
 
 // sub_82524D78(r4 = context, r5 = select struct): state 1, character select (Task 8, ruling Q8.3): B, un-ready and the
-// tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
-// only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
+// tag partner's pick come back here, so that player's open 2nd list is reset and the filter badge hides.
+// Keep cf::LivePlayers() across state 1 so pressing B -> A on the same character restores the last costume set & cursor;
+// sub_825249A0 resets on fresh select screen entry and SyncCharacter resets when picking a different character.
 REX_HOOK_RAW(sub_82524D78) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82524D78(ctx, base);
-  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters()) return __imp__sub_82524D78(ctx, base);
+  const int player = sel::PlayerIndex(ctx.r5.u32);
+  sel::ResetPlayer(sel::LivePlayers(), player);
+  cf::HideOverlayBadge(player);
   __imp__sub_82524D78(ctx, base);
 }
 
@@ -414,6 +711,7 @@ REX_HOOK_RAW(sub_82525848) {
   const uint32_t lr = uint32_t(ctx.lr);
   const int orig_r5 = int(ctx.r5.s32);
   doa4_rpo_commit_line(base, player);
+  if (player >= 0) cf::HideOverlayBadge(player);
   int character = -1, costume = -1;
   if (player >= 0) {
     if (sel::AnyOutfitsOrRemote()) {
@@ -451,20 +749,32 @@ REX_HOOK_RAW(sub_82525848) {
   }
 }
 
-// sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
-// kPreviewLookup; that function keeps the struct in r30): while that player's list is open the preview shows
-// Fold(cursor, u, U); once closed after a commit of that costume, the committed variant (PreviewSubstitute). Every other
-// caller passes through. This is the DOA2U half of the ONE hook on the lookup, which lives in doa4_suits_hooks.cpp
-// (a guest function takes one hook; the real online costume gate's half acts on the answer there): it only sets the
-// call's r5 before that hook runs the original, and never calls the original itself.
-// C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
+// sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. At the select-screen preview call sites
+// (kPreviewLookup / kPreviewCancelLookup with struct in r30, kPreviewTeamLookup with struct in r31, kPreviewInitLookup
+// with struct in r29): while that player's list is open the preview shows Fold(cursor, u, U); once closed after a commit
+// of that costume, the committed variant; when closed and uncommitted with default_row > 0 (e.g. Leon DOA2U C4/C5/C7
+// default glasses), Fold(default_row, 0, U). Every other caller passes through. This is the DOA2U half of the ONE hook on
+// the lookup, which lives in doa4_suits_hooks.cpp (a guest function takes one hook; the real online costume gate's half
+// acts on the answer there): it only sets the call's r5 before that hook runs the original, and never calls the original
+// itself. C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
 extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
-  if (!sel::AnyOutfitsOrRemote() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
-  const int player = sel::PlayerIndex(ctx.r30.u32);
+  if (!sel::AnyOutfitsOrRemote()) return;
+  const uint32_t lr = uint32_t(ctx.lr);
+  uint32_t select_struct = 0;
+  if (lr == sel::kPreviewLookup || lr == sel::kPreviewCancelLookup) {
+    select_struct = ctx.r30.u32;
+  } else if (lr == sel::kPreviewTeamLookup) {
+    select_struct = ctx.r31.u32;
+  } else if (lr == sel::kPreviewInitLookup) {
+    select_struct = ctx.r29.u32;
+  } else {
+    return;
+  }
+  const int player = sel::PlayerIndex(select_struct);
   if (player < 0) return;
   const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
   const std::optional<sel::Dims> dims = sel::DimsForPlayer(SelectGuest(base), player, character, costume);
-  const std::optional<int> variant = sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)],
+  const std::optional<int> variant = sel::PreviewSubstitute(lr, &sel::LivePlayers()[size_t(player)],
                                                             character, costume, dims ? &*dims : nullptr);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
 }

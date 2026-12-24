@@ -26,20 +26,44 @@ package rooms
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
+	"d4ro/internal/wire"
 	"io"
+	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 )
 
-// Status values: WIRE.md W1's ACK and reply status list.
+// SlotKind identifies whether a room member occupies a public or private slot.
+type SlotKind uint8
+
 const (
-	StatusDone    uint8 = 0
-	StatusRefused uint8 = 2
-	StatusNoRoom  uint8 = 3
-	StatusFull    uint8 = 4
-	StatusInRoom  uint8 = 5
-	StatusNotHost uint8 = 6
+	SlotPublic  SlotKind = 0
+	SlotPrivate SlotKind = 1
+)
+
+// Status values: WIRE.md W1's ACK and reply status list, plus internal room
+// statuses for friends/invites (mapped to wire codes by reqside).
+const (
+	StatusDone          uint8 = 0
+	StatusRefused       uint8 = 2
+	StatusNoRoom        uint8 = 3
+	StatusFull          uint8 = 4
+	StatusInRoom        uint8 = 5
+	StatusNotHost       uint8 = 6
+	StatusInviteOnly    uint8 = 8
+	StatusAlreadyInRoom uint8 = 9
+	StatusCooldown      uint8 = 10
+	StatusPingTooHigh   uint8 = 11
+	StatusProbeRequired uint8 = 12
+)
+
+// Invite timings.
+const (
+	InviteTTL      = 5 * time.Minute
+	InviteCooldown = 15 * time.Second
 )
 
 // ROOM_GONE reasons (WIRE.md W1).
@@ -59,10 +83,11 @@ const (
 // taking all 64 rooms needs 16 addresses; a host's room outlives its
 // connection until expiry, so this cap binds apart from the connection cap.
 const (
-	DefaultCap        = 2
-	DefaultMaxRooms   = 64
-	DefaultMaxPerAddr = 4
-	DefaultExpiry     = 15 * time.Second
+	DefaultCap             = 2
+	DefaultMaxRooms        = 64
+	DefaultMaxPerAddr      = 4
+	DefaultExpiry          = 15 * time.Second
+	DefaultMigrationExpiry = 5 * time.Minute
 	// MaxCap is what MEMBERS can carry (count 1 to 16).
 	MaxCap = 16
 	// tokenDraws bounds the redraws when the source repeats a live room's token.
@@ -72,22 +97,24 @@ const (
 // Config holds the table's settings. A zero or negative number takes its
 // default; Cap above MaxCap becomes MaxCap.
 type Config struct {
-	Cap        int            // members in a room (`room_cap`)
-	MaxRooms   int            // rooms in total
-	MaxPerAddr int            // live rooms created from one source address key
-	Expiry     time.Duration  // a room is removed when now - last heartbeat >= Expiry
-	Notify     func(Snapshot) // called after every member-list change; nil = none
-	Rand       io.Reader      // token source; nil = crypto/rand.Reader
+	Cap             int            // members in a room (`room_cap`)
+	MaxRooms        int            // rooms in total
+	MaxPerAddr      int            // live rooms created from one source address key
+	Expiry          time.Duration  // a hosted room expires when now - last heartbeat >= Expiry
+	MigrationExpiry time.Duration  // a host-absent room expires when now - last host departure >= MigrationExpiry
+	Notify          func(Snapshot) // called after every member-list change; nil = none
+	Rand            io.Reader      // token source; nil = crypto/rand.Reader
 }
 
 // Member is a player as the table keeps it.
 type Member struct {
-	Number uint32
-	Xuid   uint64
-	Name   string
-	Build  string
-	Fp     [32]byte
-	HasFp  bool
+	Number   uint32
+	Xuid     uint64
+	Name     string
+	Build    string
+	Fp       [32]byte
+	HasFp    bool
+	ConnType uint8
 }
 
 // RoomMember is a member in a snapshot, with the host flag (MEMBER flags bit 0).
@@ -120,6 +147,37 @@ type Listing struct {
 	Qos        []byte
 }
 
+// RoomSlotInfo summarizes a live room's public/private slot occupancy and state.
+type RoomSlotInfo struct {
+	Sid          [8]byte
+	HostNumber   uint32
+	Build        string
+	PubSlots     uint8
+	PrivSlots    uint8
+	FilledPub    uint8
+	FilledPriv   uint8
+	EffectiveCap uint8
+	Started      bool
+	HostAbsent   bool
+}
+
+// ActiveInvite describes an unexpired invite grant for a player in a live room.
+type ActiveInvite struct {
+	Sid           [8]byte
+	InviterNumber uint32
+	InviterName   string
+	Slots         RoomSlotInfo
+	ExpiresS      uint16
+}
+
+// LookupResult is returned by Table.Lookup for direct room joins (ROOM_LOOKUP).
+type LookupResult struct {
+	Status    uint8
+	Listing   Listing
+	Slots     RoomSlotInfo
+	HasInvite bool
+}
+
 // Gone names one player whose room was removed, for a ROOM_GONE. Version is the
 // removal's place on the table-wide counter Snapshot.Version uses.
 type Gone struct {
@@ -129,18 +187,53 @@ type Gone struct {
 	Version uint64
 }
 
+// EvictedHost names a silent host evicted from a multi-player room on Expiry
+// while the room stayed alive in hostAbsent state for remaining members.
+type EvictedHost struct {
+	Number  uint32
+	Xuid    uint64
+	Sid     [8]byte
+	Token   [16]byte
+	Version uint64
+}
+
+// ExpireResult holds both completely removed rooms (Gone) and silent hosts
+// evicted from multi-player rooms that transitioned to hostAbsent.
+type ExpireResult struct {
+	Gone         []Gone
+	EvictedHosts []EvictedHost
+}
+
+type roomEntryMember struct {
+	Member
+	slot SlotKind
+}
+
+type inviteGrant struct {
+	inviter     uint32
+	inviterName string
+	sentAt      time.Time
+	expiresAt   time.Time
+}
+
 type room struct {
-	sid     [8]byte
-	token   [16]byte
-	addrKey string
-	build   string
-	total   uint8
-	record  []byte
-	qos     []byte
-	members []Member // members[0] is the host
-	last    time.Time
-	started bool
-	seq     uint64 // creation order, for Search
+	sid          [8]byte
+	token        [16]byte
+	addrKey      string
+	build        string
+	total        uint8
+	pubSlots     uint8
+	privSlots    uint8
+	effectiveCap uint8
+	record       []byte
+	qos          []byte
+	maxPingMs    uint16
+	members      []roomEntryMember // when !hostAbsent, members[0] is the host
+	invites      map[uint32]inviteGrant
+	hostAbsent   bool // true after host departs/expires with remaining members
+	last         time.Time
+	started      bool
+	seq          uint64 // creation order, for Search
 }
 
 // Table is the room table.
@@ -173,6 +266,9 @@ func New(cfg Config, now func() time.Time) *Table {
 	if cfg.Expiry <= 0 {
 		cfg.Expiry = DefaultExpiry
 	}
+	if cfg.MigrationExpiry <= 0 {
+		cfg.MigrationExpiry = DefaultMigrationExpiry
+	}
 	if cfg.Rand == nil {
 		cfg.Rand = rand.Reader
 	}
@@ -202,6 +298,9 @@ const (
 	CauseSid     = "sid"      // status 2: a live room has this sid
 	CauseToken   = "token"    // status 2: a live room holds the given token
 	CauseDraw    = "draw"     // status 2: no free token could be drawn
+	CauseNoRoom  = "no_room"  // status 3: unknown sid or claimant not a member
+	CauseHasHost = "has_host" // status 2: room currently has a live host
+	CauseMaxPing = "max_ping" // status 2: invalid rpo_max_ping value in record
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -215,7 +314,7 @@ func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8
 
 // CreateWhy is Create that also names the cause of a refusal (a Cause*
 // constant; "" on success). The checks run in this order: in_room, total,
-// per_addr, sid, then token or draw.
+// per_addr, sid, max_ping, then token or draw.
 func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8, cause string) {
 	t.mu.Lock()
 	if t.byPlayer[host.Number] != nil {
@@ -234,6 +333,11 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	if refuse != "" {
 		t.mu.Unlock()
 		return token, StatusRefused, refuse
+	}
+	maxPing, ok := parseMaxPing(record)
+	if !ok {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseMaxPing
 	}
 	if given != nil {
 		if t.byToken[*given] != nil {
@@ -254,22 +358,33 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 			return [16]byte{}, StatusRefused, CauseDraw
 		}
 	}
+	pubSlots, privSlots, effectiveCap := clampSlots(pub, priv, t.cfg.Cap)
 	total := int(pub) + int(priv)
-	if total > 255 {
+	if total == 0 {
+		total = int(effectiveCap)
+	} else if total > 255 {
 		total = 255
+	}
+	hostSlot := SlotPublic
+	if pubSlots == 0 && privSlots > 0 {
+		hostSlot = SlotPrivate
 	}
 	t.seq++
 	r := &room{
-		sid:     sid,
-		token:   token,
-		addrKey: addrKey,
-		build:   host.Build,
-		total:   uint8(total),
-		record:  clone(record),
-		qos:     clone(qos),
-		members: []Member{host},
-		last:    t.now(),
-		seq:     t.seq,
+		sid:          sid,
+		token:        token,
+		addrKey:      addrKey,
+		build:        host.Build,
+		total:        uint8(total),
+		pubSlots:     pubSlots,
+		privSlots:    privSlots,
+		effectiveCap: effectiveCap,
+		record:       withMaxPingRecord(record, maxPing),
+		qos:          clone(qos),
+		maxPingMs:    maxPing,
+		members:      []roomEntryMember{{Member: host, slot: hostSlot}},
+		last:         t.now(),
+		seq:          t.seq,
 	}
 	t.bySid[sid] = r
 	t.byToken[token] = r
@@ -282,7 +397,9 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 }
 
 // Search lists up to max rooms of the asker's build that the asker is not in
-// and that are not full (filled < Cap), oldest first.
+// and that have an open public slot (filled < effectiveCap && filledPub < pubSlots),
+// oldest first. Returned Listing.Record carries rewritten live slot counts when
+// the stored record decodes cleanly.
 func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -291,7 +408,7 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	}
 	rs := make([]*room, 0, len(t.bySid))
 	for _, r := range t.bySid {
-		if r.build != build || len(r.members) >= t.cfg.Cap || r.has(asker) {
+		if r.hostAbsent || r.build != build || len(r.members) >= int(r.effectiveCap) || r.filledPub() >= int(r.pubSlots) || r.has(asker) {
 			continue
 		}
 		rs = append(rs, r)
@@ -302,30 +419,43 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	}
 	out := make([]Listing, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, Listing{
-			Sid:        r.sid,
-			HostNumber: r.members[0].Number,
-			Filled:     uint8(len(r.members)),
-			Total:      r.total,
-			Verdict:    verdict(r.members),
-			Record:     clone(r.record),
-			Qos:        clone(r.qos),
-		})
+		out = append(out, r.listing())
 	}
 	return out
 }
 
 // Join adds m to the room sid. Statuses: 0, 2 (another build), 3, 4, 5.
+// Invited players (valid unexpired invite in r.invites) prefer SlotPrivate and
+// fall back to SlotPublic if private slots are full; uninvited players strictly
+// require an open SlotPublic and never consume private slots.
 // On success Notify has run before Join returns, and version is the Version of
 // the snapshot it delivered (0 on a refusal).
 func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, version uint64) {
+	return t.join(m, sid, nil, false)
+}
+
+// JoinBypass is Join that atomically requires StatusProbeRequired (12) when the
+// room has a maxPingMs cap and m does not hold a valid unexpired invite.
+func (t *Table) JoinBypass(m Member, sid [8]byte) (token [16]byte, status uint8, version uint64) {
+	return t.join(m, sid, nil, true)
+}
+
+// JoinWithToken joins sid when token matches the live room's 128-bit token
+// (constant-time compare), bypassing maxPingMs probing. Because possession of
+// the secret token proves prior room membership, an open private slot may be
+// used when public slots are full.
+func (t *Table) JoinWithToken(m Member, sid [8]byte, token [16]byte) ([16]byte, uint8, uint64) {
+	return t.join(m, sid, &token, false)
+}
+
+func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing bool) (token [16]byte, status uint8, version uint64) {
 	t.mu.Lock()
 	if t.byPlayer[m.Number] != nil {
 		t.mu.Unlock()
 		return token, StatusInRoom, 0
 	}
 	r := t.bySid[sid]
-	if r == nil {
+	if r == nil || r.hostAbsent {
 		t.mu.Unlock()
 		return token, StatusNoRoom, 0
 	}
@@ -333,16 +463,340 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 		t.mu.Unlock()
 		return token, StatusRefused, 0
 	}
-	if len(r.members) >= t.cfg.Cap {
+	if withToken != nil && subtle.ConstantTimeCompare(r.token[:], withToken[:]) != 1 {
+		t.mu.Unlock()
+		return token, StatusRefused, 0
+	}
+	if len(r.members) >= int(r.effectiveCap) {
 		t.mu.Unlock()
 		return token, StatusFull, 0
 	}
-	r.members = append(r.members, m)
+	now := t.now()
+	invited := false
+	if r.invites != nil {
+		if g, ok := r.invites[m.Number]; ok {
+			if now.Before(g.expiresAt) {
+				invited = true
+			} else {
+				delete(r.invites, m.Number)
+			}
+		}
+	}
+	var slot SlotKind
+	switch {
+	case withToken != nil:
+		if invited {
+			switch {
+			case r.filledPriv() < int(r.privSlots):
+				slot = SlotPrivate
+			case r.filledPub() < int(r.pubSlots):
+				slot = SlotPublic
+			default:
+				t.mu.Unlock()
+				return token, StatusFull, 0
+			}
+			delete(r.invites, m.Number)
+		} else if r.filledPub() < int(r.pubSlots) {
+			slot = SlotPublic
+		} else if r.filledPriv() < int(r.privSlots) {
+			slot = SlotPrivate
+		} else {
+			t.mu.Unlock()
+			return token, StatusFull, 0
+		}
+	case invited:
+		switch {
+		case r.filledPriv() < int(r.privSlots):
+			slot = SlotPrivate
+		case r.filledPub() < int(r.pubSlots):
+			slot = SlotPublic
+		default:
+			t.mu.Unlock()
+			return token, StatusFull, 0
+		}
+		delete(r.invites, m.Number)
+	default:
+		if r.filledPub() >= int(r.pubSlots) {
+			t.mu.Unlock()
+			return token, StatusFull, 0
+		}
+		if enforceMaxPing && r.maxPingMs > 0 {
+			t.mu.Unlock()
+			return token, StatusProbeRequired, 0
+		}
+		slot = SlotPublic
+	}
+	r.members = append(r.members, roomEntryMember{Member: m, slot: slot})
 	t.byPlayer[m.Number] = r
 	snap := t.changed(r)
 	t.mu.Unlock()
 	t.notify(snap)
 	return snap.Token, StatusDone, snap.Version
+}
+
+// ProbeTarget returns the room's maxPingMs cap and active host number for
+// pre-join probing. It returns bypass=true (maxPingMs=0) when the room has no
+// cap, is hostAbsent, or joiner holds a valid unexpired invite.
+func (t *Table) ProbeTarget(sid [8]byte, joiner uint32) (maxPingMs uint16, hostNumber uint32, bypass bool, status uint8) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return 0, 0, false, StatusNoRoom
+	}
+	if r.hostAbsent {
+		return 0, 0, true, StatusDone
+	}
+	hostNumber = r.members[0].Number
+	if r.maxPingMs == 0 || r.hasValidInvite(joiner, t.now()) {
+		return 0, hostNumber, true, StatusDone
+	}
+	return r.maxPingMs, hostNumber, false, StatusDone
+}
+
+// SetConnType updates number's connection type inside its current live room and
+// delivers a new Snapshot if it changed. Returns false when number is not in a
+// room or already had connType.
+func (t *Table) SetConnType(number uint32, connType uint8) bool {
+	t.mu.Lock()
+	r := t.byPlayer[number]
+	if r == nil {
+		t.mu.Unlock()
+		return false
+	}
+	changed := false
+	for i := range r.members {
+		if r.members[i].Number == number {
+			if r.members[i].ConnType != connType {
+				r.members[i].ConnType = connType
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		t.mu.Unlock()
+		return false
+	}
+	snap := t.changed(r)
+	t.mu.Unlock()
+	t.notify(snap)
+	return true
+}
+
+// Claim promotes an existing member of a host-absent room to host in place,
+// preserving sid, token, and remaining members. Statuses: 0, 2 (has_host or
+// per_addr), 3 (no_room).
+func (t *Table) Claim(claimer Member, addrKey string, sid [8]byte, pub, priv uint8, record, qos []byte) (token [16]byte, status uint8) {
+	token, status, _ = t.ClaimWhy(claimer, addrKey, sid, pub, priv, record, qos)
+	return token, status
+}
+
+// ClaimWhy is Claim that also names the refusal cause ("" on success).
+func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv uint8, record, qos []byte) (token [16]byte, status uint8, cause string) {
+	t.mu.Lock()
+	r := t.bySid[sid]
+	if r == nil || !r.has(claimer.Number) {
+		t.mu.Unlock()
+		return token, StatusNoRoom, CauseNoRoom
+	}
+	if !r.hostAbsent {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseHasHost
+	}
+	if t.perAddr[addrKey] >= t.cfg.MaxPerAddr {
+		t.mu.Unlock()
+		return token, StatusRefused, CausePerAddr
+	}
+	idx := -1
+	for i, m := range r.members {
+		if m.Number == claimer.Number {
+			idx = i
+			break
+		}
+	}
+	slot := r.members[idx].slot
+	if idx > 0 {
+		copy(r.members[1:idx+1], r.members[0:idx])
+	}
+	r.members[0] = roomEntryMember{Member: claimer, slot: slot}
+	r.hostAbsent = false
+	r.addrKey = addrKey
+	t.perAddr[addrKey]++
+	r.pubSlots, r.privSlots, r.effectiveCap = clampSlots(pub, priv, t.cfg.Cap)
+	total := int(pub) + int(priv)
+	if total == 0 {
+		total = int(r.effectiveCap)
+	} else if total > 255 {
+		total = 255
+	}
+	r.total = uint8(total)
+	r.record = withMaxPingRecord(record, r.maxPingMs)
+	r.qos = clone(qos)
+	r.last = t.now()
+	snap := t.changed(r)
+	t.mu.Unlock()
+	t.notify(snap)
+	return snap.Token, StatusDone, ""
+}
+
+// Invite grants inviteeNum a time-limited invite (InviteTTL) to sid on behalf
+// of inviterNum (any current member of the live hosted room). Statuses:
+// StatusDone, StatusNoRoom, StatusAlreadyInRoom, StatusFull, StatusCooldown.
+func (t *Table) Invite(inviterNum uint32, inviterName string, inviteeNum uint32, sid [8]byte) (slots RoomSlotInfo, status uint8) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.bySid[sid]
+	if r == nil || r.hostAbsent || !r.has(inviterNum) {
+		return RoomSlotInfo{}, StatusNoRoom
+	}
+	info := r.slotInfo()
+	if r.has(inviteeNum) {
+		return info, StatusAlreadyInRoom
+	}
+	if len(r.members) >= int(r.effectiveCap) {
+		return info, StatusFull
+	}
+	now := t.now()
+	if r.invites != nil {
+		if g, ok := r.invites[inviteeNum]; ok {
+			if g.inviter == inviterNum && now.Sub(g.sentAt) < InviteCooldown {
+				return info, StatusCooldown
+			}
+		}
+		for k, g := range r.invites {
+			if !now.Before(g.expiresAt) {
+				delete(r.invites, k)
+			}
+		}
+	} else {
+		r.invites = map[uint32]inviteGrant{}
+	}
+	r.invites[inviteeNum] = inviteGrant{
+		inviter:     inviterNum,
+		inviterName: inviterName,
+		sentAt:      now,
+		expiresAt:   now.Add(InviteTTL),
+	}
+	return info, StatusDone
+}
+
+// Lookup resolves sid for a direct Friends-tab join (ROOM_LOOKUP).
+// Statuses: StatusNoRoom, StatusRefused (build mismatch), StatusInviteOnly,
+// StatusFull, StatusDone.
+func (t *Table) Lookup(asker uint32, build string, sid [8]byte, hostInviteOnly bool) LookupResult {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil || r.hostAbsent {
+		return LookupResult{Status: StatusNoRoom}
+	}
+	res := LookupResult{Slots: r.slotInfo()}
+	if r.build != build {
+		res.Status = StatusRefused
+		return res
+	}
+	invited := r.hasValidInvite(asker, t.now())
+	if invited {
+		res.HasInvite = true
+		if len(r.members) >= int(r.effectiveCap) {
+			res.Status = StatusFull
+			return res
+		}
+		res.Status = StatusDone
+		res.Listing = r.listing()
+		return res
+	}
+	if hostInviteOnly {
+		res.Status = StatusInviteOnly
+		return res
+	}
+	if r.filledPub() >= int(r.pubSlots) || len(r.members) >= int(r.effectiveCap) {
+		res.Status = StatusFull
+		return res
+	}
+	res.Status = StatusDone
+	res.Listing = r.listing()
+	return res
+}
+
+// PlayerRoom returns live slot info for the room num currently belongs to.
+func (t *Table) PlayerRoom(num uint32) (RoomSlotInfo, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.byPlayer[num]
+	if r == nil {
+		return RoomSlotInfo{}, false
+	}
+	return r.slotInfo(), true
+}
+
+// HasValidInvite reports whether num currently holds an unexpired invite to the
+// live hosted room sid.
+func (t *Table) HasValidInvite(sid [8]byte, num uint32) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil || r.hostAbsent {
+		return false
+	}
+	return r.hasValidInvite(num, t.now())
+}
+
+// ActiveInvitesFor returns all unexpired invites across live non-hostAbsent
+// rooms for num (in room creation order), pruning expired invite grants.
+func (t *Table) ActiveInvitesFor(num uint32) []ActiveInvite {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	type item struct {
+		seq uint64
+		inv ActiveInvite
+	}
+	var items []item
+	for _, r := range t.bySid {
+		if r.invites == nil {
+			continue
+		}
+		g, ok := r.invites[num]
+		if !ok {
+			continue
+		}
+		if !now.Before(g.expiresAt) {
+			delete(r.invites, num)
+			continue
+		}
+		if r.hostAbsent {
+			continue
+		}
+		rem := g.expiresAt.Sub(now)
+		secs := (rem + time.Second - 1) / time.Second
+		if secs < 1 {
+			secs = 1
+		}
+		if secs > math.MaxUint16 {
+			secs = math.MaxUint16
+		}
+		items = append(items, item{
+			seq: r.seq,
+			inv: ActiveInvite{
+				Sid:           r.sid,
+				InviterNumber: g.inviter,
+				InviterName:   g.inviterName,
+				Slots:         r.slotInfo(),
+				ExpiresS:      uint16(secs),
+			},
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].seq < items[j].seq })
+	out := make([]ActiveInvite, len(items))
+	for i, it := range items {
+		out[i] = it.inv
+	}
+	return out
 }
 
 // Leave: a joiner leaves the room (0). The host's ROOM_LEAVE changes nothing and
@@ -351,28 +805,40 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 // the joiner's own ROOM_DELETE or its drop takes it out. A non-member or an
 // unknown sid: 3.
 func (t *Table) Leave(number uint32, sid [8]byte) uint8 {
+	st, _, _ := t.LeaveMember(number, sid)
+	return st
+}
+
+// LeaveMember is Leave that also reports whether number was removed from sid
+// (false when number is the active host, whose ROOM_LEAVE is a no-op) and the
+// removal's Version when leaving emptied a host-absent room (else 0).
+func (t *Table) LeaveMember(number uint32, sid [8]byte) (status uint8, left bool, removed uint64) {
 	t.mu.Lock()
 	r := t.bySid[sid]
 	if r == nil || !r.has(number) {
 		t.mu.Unlock()
-		return StatusNoRoom
+		return StatusNoRoom, false, 0
 	}
-	if r.members[0].Number == number {
+	if !r.hostAbsent && r.members[0].Number == number {
 		t.mu.Unlock()
-		return StatusDone
+		return StatusDone, false, 0
+	}
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return StatusDone, true, v
 	}
 	snap := t.removeMember(r, number)
 	t.mu.Unlock()
 	t.notify(snap)
-	return StatusDone
+	return StatusDone, true, 0
 }
 
-// Delete: by the host the room is removed and every other member is returned
-// with reason 2 (no Notify: ROOM_GONE is the message); by a joiner it is a
-// leave and the room stays (rule R103). A non-member or an unknown sid: 3.
-// removed is the removal's Version when the room was removed (also when no
-// other member is returned: a solo room), else 0, so the caller can record
-// the sid's removal even with nobody to tell (ledger R55).
+// Delete: by the active host of a multi-player room, only the host leaves and
+// the room transitions to hostAbsent (notifying remaining members with Host=false);
+// by the host of a solo room (or the last member of a hostAbsent room), the room
+// is removed and removed returns the removal's Version; by a joiner (or one of
+// multiple members of a hostAbsent room), only that member leaves.
 func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, removed uint64) {
 	t.mu.Lock()
 	r := t.bySid[sid]
@@ -380,19 +846,26 @@ func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, r
 		t.mu.Unlock()
 		return StatusNoRoom, nil, 0
 	}
-	if r.members[0].Number != number {
-		snap := t.removeMember(r, number)
+	if !r.hostAbsent && r.members[0].Number == number {
+		if len(r.members) == 1 {
+			v := t.removeRoom(r)
+			t.mu.Unlock()
+			return StatusDone, nil, v
+		}
+		snap := t.evictHost(r, t.now())
 		t.mu.Unlock()
 		t.notify(snap)
 		return StatusDone, nil, 0
 	}
-	others := r.members[1:]
-	v := t.removeRoom(r)
-	for _, m := range others {
-		gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return StatusDone, nil, v
 	}
+	snap := t.removeMember(r, number)
 	t.mu.Unlock()
-	return StatusDone, gone, v
+	t.notify(snap)
+	return StatusDone, nil, 0
 }
 
 // RoomOf returns the sid of the live room number is a member of.
@@ -428,6 +901,22 @@ func (t *Table) MemberRoom(number uint32) (sid [8]byte, token [16]byte, members 
 	return r.sid, r.token, members, true
 }
 
+// MemberXuids returns a fresh slice of member XUIDs for the live room sid,
+// or (nil, false) when sid is not live.
+func (t *Table) MemberXuids(sid [8]byte) ([]uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return nil, false
+	}
+	xuids := make([]uint64, len(r.members))
+	for i, m := range r.members {
+		xuids[i] = m.Xuid
+	}
+	return xuids, true
+}
+
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.
 func (t *Table) Start(number uint32, sid [8]byte) uint8 { return t.setStarted(number, sid, true) }
 
@@ -441,7 +930,7 @@ func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
 	if r == nil {
 		return StatusNoRoom
 	}
-	if r.members[0].Number != number {
+	if r.hostAbsent || r.members[0].Number != number {
 		return StatusNotHost
 	}
 	r.started = v
@@ -451,7 +940,7 @@ func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
 // Heartbeat keeps the room alive and, when qos is not empty, replaces its QoS
 // data. filled is the host game's own count; the table's member count stays the
 // one Search and Join use. Statuses: 0, 3 (unknown sid: the host re-creates,
-// plan Review Focus 4), 6 (not the room's host).
+// plan Review Focus 4), 6 (not the room's host, including a host-absent room).
 func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) uint8 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -459,7 +948,7 @@ func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) 
 	if r == nil {
 		return StatusNoRoom
 	}
-	if r.members[0].Number != number {
+	if r.hostAbsent || r.members[0].Number != number {
 		return StatusNotHost
 	}
 	r.last = t.now()
@@ -469,42 +958,78 @@ func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) 
 	return StatusDone
 }
 
-// Expire removes every room with now - last heartbeat >= Expiry and returns
-// each of its members (host first) with reason 1, rooms in creation order.
-func (t *Table) Expire() []Gone {
+// Expire checks every room in creation order:
+//   - A hosted room with now - last >= Expiry: if solo, removes the room with
+//     ReasonExpired; if multi-player, evicts only the silent host into
+//     EvictedHosts, transitions the room to hostAbsent (resetting last to now),
+//     and notifies remaining members after releasing t.mu.
+//   - A host-absent room with now - last >= MigrationExpiry: removes the room
+//     and returns each remaining member with ReasonDeleted.
+func (t *Table) Expire() ExpireResult {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	now := t.now()
 	var old []*room
 	for _, r := range t.bySid {
-		if now.Sub(r.last) >= t.cfg.Expiry {
+		if (!r.hostAbsent && now.Sub(r.last) >= t.cfg.Expiry) ||
+			(r.hostAbsent && now.Sub(r.last) >= t.cfg.MigrationExpiry) {
 			old = append(old, r)
 		}
 	}
 	sort.Slice(old, func(i, j int) bool { return old[i].seq < old[j].seq })
-	var gone []Gone
+	var res ExpireResult
+	var snaps []Snapshot
 	for _, r := range old {
-		v := t.removeRoom(r)
-		for _, m := range r.members {
-			gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonExpired, Version: v})
+		if r.hostAbsent {
+			v := t.removeRoom(r)
+			for _, m := range r.members {
+				res.Gone = append(res.Gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
+			}
+			continue
 		}
+		if len(r.members) == 1 {
+			v := t.removeRoom(r)
+			res.Gone = append(res.Gone, Gone{Number: r.members[0].Number, Sid: r.sid, Reason: ReasonExpired, Version: v})
+			continue
+		}
+		oldHost := r.members[0]
+		snap := t.evictHost(r, now)
+		snaps = append(snaps, snap)
+		res.EvictedHosts = append(res.EvictedHosts, EvictedHost{
+			Number:  oldHost.Number,
+			Xuid:    oldHost.Xuid,
+			Sid:     r.sid,
+			Token:   r.token,
+			Version: snap.Version,
+		})
 	}
-	return gone
+	t.mu.Unlock()
+	for _, snap := range snaps {
+		t.notify(snap)
+	}
+	return res
 }
 
-// DropPlayer is called when a player's session ends. A joiner leaves its room;
-// a host stays recorded, so its room stays listed until it expires (or the host
-// signs in again and heartbeats).
-func (t *Table) DropPlayer(number uint32) {
+// DropPlayer is called when a player's session ends. A joiner (or any member
+// of a host-absent room) leaves its room; an active host stays recorded until
+// Expiry. When dropping empties a host-absent room, removed is the removal's
+// Version (else 0).
+func (t *Table) DropPlayer(number uint32) (sid [8]byte, removed uint64) {
 	t.mu.Lock()
 	r := t.byPlayer[number]
-	if r == nil || r.members[0].Number == number {
+	if r == nil || (!r.hostAbsent && r.members[0].Number == number) {
 		t.mu.Unlock()
-		return
+		return [8]byte{}, 0
+	}
+	sid = r.sid
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return sid, v
 	}
 	snap := t.removeMember(r, number)
 	t.mu.Unlock()
 	t.notify(snap)
+	return sid, 0
 }
 
 // SameRoom reports whether from and to are two different members of the live
@@ -527,6 +1052,116 @@ func (r *room) has(number uint32) bool {
 	return false
 }
 
+func (r *room) filledPub() int {
+	n := 0
+	for _, m := range r.members {
+		if m.slot == SlotPublic {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *room) filledPriv() int {
+	n := 0
+	for _, m := range r.members {
+		if m.slot == SlotPrivate {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *room) hasValidInvite(num uint32, now time.Time) bool {
+	if r.invites == nil {
+		return false
+	}
+	g, ok := r.invites[num]
+	return ok && now.Before(g.expiresAt)
+}
+
+func (r *room) slotInfo() RoomSlotInfo {
+	var hostNum uint32
+	if !r.hostAbsent && len(r.members) > 0 {
+		hostNum = r.members[0].Number
+	}
+	return RoomSlotInfo{
+		Sid:          r.sid,
+		HostNumber:   hostNum,
+		Build:        r.build,
+		PubSlots:     r.pubSlots,
+		PrivSlots:    r.privSlots,
+		FilledPub:    uint8(r.filledPub()),
+		FilledPriv:   uint8(r.filledPriv()),
+		EffectiveCap: r.effectiveCap,
+		Started:      r.started,
+		HostAbsent:   r.hostAbsent,
+	}
+}
+
+func (r *room) liveRecord() []byte {
+	if len(r.record) == 0 {
+		return clone(r.record)
+	}
+	rec, err := wire.DecodeRecord(r.record)
+	if err != nil {
+		return clone(r.record)
+	}
+	fp := r.filledPub()
+	fr := r.filledPriv()
+	openPub := int(r.pubSlots) - fp
+	if openPub < 0 {
+		openPub = 0
+	}
+	openPriv := int(r.privSlots) - fr
+	if openPriv < 0 {
+		openPriv = 0
+	}
+	rec["filled_public"] = strconv.Itoa(fp)
+	rec["open_public"] = strconv.Itoa(openPub)
+	rec["filled_private"] = strconv.Itoa(fr)
+	rec["open_private"] = strconv.Itoa(openPriv)
+	if r.maxPingMs > 0 {
+		rec[maxPingRecordKey] = strconv.Itoa(int(r.maxPingMs))
+	} else {
+		delete(rec, maxPingRecordKey)
+	}
+	enc, err := wire.EncodeRecord(rec)
+	if err != nil {
+		return clone(r.record)
+	}
+	return enc
+}
+
+func (r *room) listing() Listing {
+	return Listing{
+		Sid:        r.sid,
+		HostNumber: r.members[0].Number,
+		Filled:     uint8(len(r.members)),
+		Total:      r.total,
+		Verdict:    verdict(r.members),
+		Record:     r.liveRecord(),
+		Qos:        clone(r.qos),
+	}
+}
+
+// clampSlots applies Ruling PF-3: if pub+priv == 0, fall back to all-public at
+// cap; if pub+priv > cap, preserve private slots first (privSlots = min(priv, cap),
+// pubSlots = cap - privSlots) so pubSlots + privSlots == effectiveCap.
+func clampSlots(pub, priv uint8, cap int) (pubSlots, privSlots, effectiveCap uint8) {
+	if pub == 0 && priv == 0 {
+		return uint8(cap), 0, uint8(cap)
+	}
+	if int(pub)+int(priv) <= cap {
+		return pub, priv, pub + priv
+	}
+	p := int(priv)
+	if p > cap {
+		p = cap
+	}
+	return uint8(cap - p), uint8(p), uint8(cap)
+}
+
 // removeMember takes a non-host member out and returns the snapshot to notify.
 func (t *Table) removeMember(r *room, number uint32) Snapshot {
 	for i, m := range r.members {
@@ -539,6 +1174,24 @@ func (t *Table) removeMember(r *room, number uint32) Snapshot {
 	return t.changed(r)
 }
 
+// evictHost removes r.members[0] from a multi-player hosted room, releases its
+// perAddr slot, marks the room hostAbsent, resets r.last to now, and returns
+// the snapshot for remaining members.
+func (t *Table) evictHost(r *room, now time.Time) Snapshot {
+	hostNum := r.members[0].Number
+	r.members = append(r.members[:0:0], r.members[1:]...)
+	delete(t.byPlayer, hostNum)
+	if !r.hostAbsent {
+		if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
+			delete(t.perAddr, r.addrKey)
+		}
+	}
+	r.addrKey = ""
+	r.hostAbsent = true
+	r.last = now
+	return t.changed(r)
+}
+
 // removeRoom takes the room out of every index and returns the Version of the
 // removal (the table-wide counter, advanced). r.members is left as it was.
 func (t *Table) removeRoom(r *room) uint64 {
@@ -548,8 +1201,10 @@ func (t *Table) removeRoom(r *room) uint64 {
 	}
 	delete(t.bySid, r.sid)
 	delete(t.byToken, r.token)
-	if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
-		delete(t.perAddr, r.addrKey)
+	if !r.hostAbsent {
+		if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
+			delete(t.perAddr, r.addrKey)
+		}
 	}
 	return t.version
 }
@@ -559,7 +1214,7 @@ func (t *Table) changed(r *room) Snapshot {
 	t.version++
 	ms := make([]RoomMember, len(r.members))
 	for i, m := range r.members {
-		ms[i] = RoomMember{Member: m, Host: i == 0}
+		ms[i] = RoomMember{Member: m.Member, Host: !r.hostAbsent && i == 0}
 	}
 	return Snapshot{Sid: r.sid, Token: r.token, Verdict: verdict(r.members), Version: t.version, Members: ms}
 }
@@ -573,13 +1228,79 @@ func (t *Table) notify(s Snapshot) {
 }
 
 // verdict is 1 only when every member has a fingerprint and all are equal.
-func verdict(ms []Member) uint8 {
+func verdict(ms []roomEntryMember) uint8 {
 	for _, m := range ms {
 		if !m.HasFp || m.Fp != ms[0].Fp {
 			return VerdictDiffer
 		}
 	}
 	return VerdictSame
+}
+
+const maxPingRecordKey = "rpo_max_ping"
+
+// parseMaxPing reads and validates the canonical rpo_max_ping value from an
+// encoded room record. Non-record raw blobs and records omitting the key map to
+// (0, true). When present, the value must be exactly "0", "50", "100", "150",
+// or "200".
+func parseMaxPing(record []byte) (uint16, bool) {
+	if len(record) == 0 {
+		return 0, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return 0, true
+	}
+	raw, ok := rec[maxPingRecordKey]
+	if !ok {
+		return 0, true
+	}
+	switch raw {
+	case "0":
+		return 0, true
+	case "50":
+		return 50, true
+	case "100":
+		return 100, true
+	case "150":
+		return 150, true
+	case "200":
+		return 200, true
+	default:
+		return 0, false
+	}
+}
+
+// withMaxPingRecord returns a copy of record with rpo_max_ping set to the
+// canonical string for maxPingMs when > 0, or removed when 0.
+func withMaxPingRecord(record []byte, maxPingMs uint16) []byte {
+	if len(record) == 0 {
+		if maxPingMs == 0 {
+			return clone(record)
+		}
+		enc, err := wire.EncodeRecord(map[string]string{maxPingRecordKey: strconv.Itoa(int(maxPingMs))})
+		if err != nil {
+			return clone(record)
+		}
+		return enc
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return clone(record)
+	}
+	if maxPingMs == 0 {
+		if _, exists := rec[maxPingRecordKey]; !exists {
+			return clone(record)
+		}
+		delete(rec, maxPingRecordKey)
+	} else {
+		rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
+	}
+	enc, err := wire.EncodeRecord(rec)
+	if err != nil {
+		return clone(record)
+	}
+	return enc
 }
 
 func clone(b []byte) []byte {

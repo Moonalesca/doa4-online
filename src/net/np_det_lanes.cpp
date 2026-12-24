@@ -26,6 +26,8 @@
 #include "np_digest.h"
 #include "np_session.h"
 #include "np_vsm_pure.h"
+#include "rollback/rb_announce.h"
+#include "rollback/rb_wait.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -166,7 +168,10 @@ bool WaitInOrder(std::unique_lock<std::mutex>& lk, std::condition_variable& cv, 
   Clock::time_point ref = t0;
   bool stalled = false;
   while (!ready() && !Stopped() && !g_end.Requested()) {
-    cv.wait_for(lk, std::chrono::milliseconds(lanes::StallClock::kSliceMs));
+    {
+      DOA4_RB_WAIT(1);  // rollback exe: a counted wait (T14 site 1), the slice only; g_mu is released inside wait_for and held again at the scope's leave, where the gate can hold the thread (the cut takes no g_mu: T14 fix 1)
+      cv.wait_for(lk, std::chrono::milliseconds(lanes::StallClock::kSliceMs));
+    }
     if (ready() || Stopped() || g_end.Requested()) break;
     const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ref).count();
     ref += std::chrono::milliseconds(elapsed);
@@ -536,6 +541,7 @@ void VsmAfterReset(PPCContext& ctx, uint8_t* base, uint32_t manager, uint32_t lr
   ctx.r3.u64 = manager;
   __imp__RtlEnterCriticalSection(ctx, base);
   const uint32_t count0 = Be32(base, manager + vsm::kOffCount0), count1 = Be32(base, manager + vsm::kOffCount1);
+  DOA4_RB_ANNOUNCE(base + manager + vsm::kOffLists, 2 * vsm::kSlots * 4);
   const vsm::PassResult r = vsm::Pass(base + manager + vsm::kOffLists, count0, count1, !g_test.vsm_hash, &hash);
   ctx.r3.u64 = manager;
   __imp__RtlLeaveCriticalSection(ctx, base);

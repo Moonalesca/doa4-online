@@ -262,6 +262,29 @@ class BatchRunner:
                 clear_job_caches()
 
 
+def _bootstrap_internal(pivot_mod):
+    """Find <_internal> and engine.zip from sys.executable on both Windows (<_internal>/python/python.exe)
+    and Linux/POSIX (<_internal>/python/bin/python3), without modifying pivot_worker.py's reuse-keyed bytes."""
+    candidates = []
+    if os.environ.get("DOA4_EDITOR_BUNDLE"):
+        candidates.append(Path(os.environ["DOA4_EDITOR_BUNDLE"]).resolve())
+    for exe_path in (Path(os.path.abspath(sys.executable)), Path(sys.executable).resolve()):
+        if len(exe_path.parents) >= 2:
+            candidates.append(exe_path.parents[1])
+        if len(exe_path.parents) >= 3:
+            candidates.append(exe_path.parents[2])
+    for cand in candidates:
+        engine = cand / "engine.zip"
+        if engine.is_file() and (cand / "worker.py").is_file():
+            os.environ["DOA4_EDITOR_BUNDLE"] = str(cand)
+            sys.dont_write_bytecode = True
+            here = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+            sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p or os.curdir)) != here]
+            sys.path.insert(0, str(engine))
+            return cand, engine
+    return pivot_mod._bootstrap()
+
+
 def create_runner() -> BatchRunner:
     """Bootstrap engine.zip, install fast hooks in Rulings P1-P3 order, and precompile variants."""
     pivot = _load_sibling("pivot_worker.py", "_doa2u_batch_pivot")
@@ -270,8 +293,9 @@ def create_runner() -> BatchRunner:
     fast_textures = _load_sibling("fast_textures.py", "_doa2u_batch_fast_textures")
     fast_fit = _load_sibling("fast_fit.py", "_doa2u_batch_fast_fit")
     fast_runtime = _load_sibling("fast_runtime.py", "_doa2u_batch_fast_runtime")
+    probe_client = _load_sibling("probe_client.py", "_doa2u_batch_probe_client")
 
-    _, engine_zip = pivot._bootstrap()
+    internal_dir, engine_zip = _bootstrap_internal(pivot)
     cli = importlib.import_module("tools.doa2u_resources.cli")
     pivot.isolate_cli(cli)
 
@@ -279,7 +303,8 @@ def create_runner() -> BatchRunner:
     tex_cache = fast_textures.TextureCache()
     fast_textures.install(tex_cache)
     fast_fit.install()
-    rt = fast_runtime.install_runtime_hooks(None)
+    probe_exe = probe_client.resolve_probe_exe(engine_dir=Path(internal_dir).parent)
+    rt = fast_runtime.install_runtime_hooks(None, probe_exe=probe_exe, skip_binding_probe=True)
 
     import_pkg = importlib.import_module("doa2u_import_package")
     importlib.import_module("fit_doa2u_conversion")
@@ -290,7 +315,7 @@ def create_runner() -> BatchRunner:
         os.path.normcase(str(engine_zip))
     ):
         raise pivot.PivotRefused("%s not found in %s (found %s)" % (STEP, engine_zip, spec and spec.origin))
-    source = spec.loader.get_source(STEP)
+    source = fast_runtime.strip_postbuild_verify(spec.loader.get_source(STEP))
     variants = build_body_writer_variants(source, spec.origin, pivot_mod=pivot, solid_mod=solid, spec=spec)
 
     return BatchRunner(
@@ -341,7 +366,11 @@ def main(argv=None) -> int:
         print(f"batch_worker startup failed: {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
         return REFUSED_EXIT if type(e).__name__ in ("PivotRefused", "AltRefused", "SolidRefused") else 1
-    return serve(runner, proto_in, proto_out)
+    try:
+        return serve(runner, proto_in, proto_out)
+    finally:
+        if getattr(runner, "_rt", None) is not None:
+            runner._rt.close_probes()
 
 
 if __name__ == "__main__":

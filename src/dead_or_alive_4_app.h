@@ -37,6 +37,7 @@
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_system.h>
+#include <rex/filesystem/xdbf.h>
 #include <rex/gpu/unlocked/scene.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/hid/input_system.h>
@@ -51,6 +52,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
 #include <rex/module.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/netplay/audio_control.h>
 #include <rex/netplay/hid_control.h>
 #include <rex/netplay/lockstep.h>
@@ -63,26 +65,46 @@
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 #include <rex/utility.h>
+#include <rex/xam/achievement_manager.h>
 #if !defined(_WIN32)
 #include "net/np_posix.h"  // GetCurrentProcessId
 #endif
+#if defined(DOA4_ROLLBACK)
+#include "rollback/rb_main.h"   // the rollback exe's start (T10, R-6): rollback target only
+#include "rollback/rb_start.h"
+#include "rollback/rb_driver.h"  // T15: rb::Close, the close sequence (K3)
+#include "rollback/rb_changed.h"  // T15g fix 1 F4: SyncCostumeCounts marks the window changed
+#endif
+#include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (T10h): empty in the plain target
 
 #include "doa4_sdk.h"
+#include "doa4_button_prompts.h"
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
+#include "doa4_costume_filter.h"
+#include "doa4_costume_filter_overlay.h"
 #include "doa4_diag_overlay.h"
+#include "doa4_frame_data.h"
+#include "doa4_frame_data_overlay.h"
+#include "doa4_frame_data_runtime.h"
+#include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
+#include "doa4_ta_tag_all.h"
 #include "doa4_extras.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
 #include "doa4_lagtrace.h"
+#include "doa4_age_sync.h"
 #include "doa4_language.h"
+#include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_easy_mode.h"
+#include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
@@ -95,17 +117,28 @@
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
 #include "doa4_photo_win.h"
+#include "doa4_portable.h"
+#include "doa4_portable_dialog.h"
 #include "doa4_menu.h"
+#include "doa4_chat_overlay.h"
+#include "doa4_online_chat.h"
+#include "doa4_freecam_overlay.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_setup_dialog.h"
 #include "doa4_setup_win.h"
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
 #include "doa4_archive_grow.h"
+#include "doa4_doa2u_props.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_doa3_import_disc.h"
+#include "doa4_doa3_import_flow.h"
+#include "doa4_doa3_import_swap.h"
+#include "doa4_doa3_import_view.h"
 #include "doa4_random_costume_slot.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
@@ -129,8 +162,10 @@
 #include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
+#include "doa4_ultrawide.h"
 #include "doa4_utf8.h"
 #include "doa4_vanilla.h"
+#include "doa4_duplicate_costumes.h"
 #include "net/np_files.h"
 #include "net/np_handoff.h"
 #include "net/np_online.h"
@@ -141,13 +176,16 @@
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
+#include "retail/rpo_chat_hooks.h"
 #include "retail/rp_switch.h"
 #include "retail/rpo_addr.h"
 #include "retail/rpo_catalog.h"
 #include "retail/rpo_costume_gate.h"
+#include "retail/rpo_fight_conn_hud.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
 #include "retail/rpo_ready.h"
+#include "retail/rpo_rollback_runtime.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 REXCVAR_DECLARE(bool, doa4_show_fps);
@@ -168,6 +206,8 @@ inline bool CachedMnkMode() {
 extern "C" void doa4_arm_shutdown_watchdog();                                 // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();                            // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp);     // doa4_idle_waits.cpp
+extern "C" void doa4_cloth_native_log();                                      // doa4_cloth_native_hooks.cpp
+extern "C" void doa4_worker_native_log();                                     // doa4_worker_native_hooks.cpp
 extern "C" void doa4_file_readers_log(const char* when);                      // doa4_file_readers.cpp
 extern "C" void doa4_set_fiber_beat_enabled(bool on);                         // doa4_debug_hooks.cpp
 
@@ -229,43 +269,146 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return u && !u->IsHeadless() && u->HasWindow();
   }
 
-  // True while an ImGui text input field owns keyboard input.
+  // True while an ImGui text input field or online chat input owns keyboard input.
   bool IsTypingText() {
+    if (chat_typing_.load(std::memory_order_acquire)) return true;
     rex::ui::IUISystem* u = FindUI();
     return u && !u->IsHeadless() && u->HasWindow() && u->GetImGuiIO().WantTextInput;
   }
 
-  // True when a XAM modal prompt is holding exclusive input (neither our menu/setup nor an SDK overlay).
+  // True when a XAM modal prompt is holding exclusive input (neither our menu/setup/chat nor an SDK overlay).
   bool IsXamDialogOpen() {
     rex::ui::IUISystem* u = FindUI();
     if (!u || !u->HasWindow()) return false;
     return u->IsExclusiveInputActive() &&
            !menu_open_.load(std::memory_order_acquire) &&
            !setup_open_.load(std::memory_order_acquire) &&
+           !chat_typing_.load(std::memory_order_acquire) &&
            !u->IsAnyOverlayVisible();
   }
 
-  // IUIEventListener: handles fullscreen auto-repeat suppression and keyboard Guide key.
-  void OnUIEvent(const rex::ui::UIEvent&) override {}
+  // IUIEventListener: releases Free Camera mouse lock and closes online chat typing on focus loss, minimize, or close.
+  void OnUIEvent(const rex::ui::UIEvent& e) override {
+    if (e.GetType() == rex::ui::UIEvent::Type::kFocus) {
+      rex::ui::IUISystem* ui = FindUI();
+      if (!ui || !ui->IsFocused()) {
+        SetFreeCamMouseLock(false);
+        CloseOnlineChatTyping();
+      }
+    } else if (e.GetType() == rex::ui::UIEvent::Type::kMinimized ||
+               e.GetType() == rex::ui::UIEvent::Type::kClosing) {
+      SetFreeCamMouseLock(false);
+      CloseOnlineChatTyping();
+    }
+  }
 
   void OnInputEvent(rex::InputEvent& e) override {
-    if (e.type != rex::InputEvent::Type::kKeyDown || e.handled) return;
+    if (e.handled) return;
     namespace hk = doa4::hotkeys;
-    const bool typing = IsTypingText();
+    namespace oc = doa4::online_chat;
     const auto is_event_key = [&e](std::string_view name) {
       const rex::VirtualKey vk = rex::ParseVirtualKey(name);
       return vk != rex::VirtualKey::kNone && vk == e.key;
     };
-    if (!typing && e.repeat) {
+    // Online match/spectator chat: Close chat key closes typing immediately without firing Escape/global hotkeys,
+    // and opening printable key's paired kKeyChar (e.g. 't' in mnk_mode) is intercepted before ImGui sees it.
+    if (chat_typing_.load(std::memory_order_acquire)) {
+      if (e.type == rex::InputEvent::Type::kKeyChar) {
+        if (chat_opening_char_.ConsumeChar(e.character, int64_t(ReadyNowMs()))) {
+          e.handled = true;
+        }
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kKeyDown) {
+        const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+        if (!close_key.empty() && is_event_key(close_key)) {
+          e.handled = true;
+          CloseOnlineChatTyping();
+          return;
+        }
+        chat_opening_char_.OnKeyDown(rex::VirtualKeyToString(e.key), e.repeat);
+      }
+      return;
+    }
+    const bool typing = IsTypingText();
+    // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
+    // character/stage select, fights, spectating, and post-match) when no modal is open and Always hide is off.
+    if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
+        !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
+        !IsXamDialogOpen() && !rex::cvar::Query<bool>("doa4_chat_always_hide")) {
+      rex::ui::IUISystem* ui = FindUI();
+      if (ui && !ui->IsAnyOverlayVisible()) {
+        const auto snap = doa4::rpo::chat::Snapshot();
+        if (snap.in_room) {
+          const std::string open_key =
+              oc::ResolveOpenChatKey(rex::cvar::Query<std::string>("doa4_chat_open_key"), CachedMnkMode());
+          if (!open_key.empty() && is_event_key(open_key)) {
+            e.handled = true;
+            OpenOnlineChatTyping(open_key);
+            return;
+          }
+        }
+      }
+    }
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && e.repeat) {
       const std::string fs_key = rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
       if (is_event_key(fs_key)) {
         e.handled = true;
         return;
       }
     }
-    if (!typing && CachedMnkMode() && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && CachedMnkMode() &&
+        is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
       e.handled = true;
       if (!e.repeat) ToggleMenu();
+      return;
+    }
+    // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
+    if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
+        !setup_open_.load(std::memory_order_acquire) && !typing) {
+      if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
+        // Global hotkeys (Esc menu, F1 free-cam toggle, F12 photo, F11 fullscreen, etc.) always take precedence.
+        bool is_global = false;
+        for (const hk::Hotkey& h : hk::kHotkeys) {
+          if (is_event_key(rex::cvar::Query<std::string>(h.cvar))) {
+            is_global = true;
+            break;
+          }
+        }
+        if (!is_global) {
+          const std::string key_name = rex::VirtualKeyToString(e.key);
+          if (doa4::freecam::runtime::HandleKeyEvent(key_name, e.type == rex::InputEvent::Type::kKeyDown, e.repeat)) {
+            e.handled = true;
+          }
+        }
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonDown && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(true);
+        freecam_has_mouse_pos_ = true;
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonUp && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(false);
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kMotion && freecam_rmb_down_) {
+        float dx = e.dx;
+        float dy = e.dy;
+        if (dx == 0.0f && dy == 0.0f && freecam_has_mouse_pos_) {
+          dx = e.x - freecam_last_mx_;
+          dy = e.y - freecam_last_my_;
+        }
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        freecam_has_mouse_pos_ = true;
+        if (doa4::freecam::runtime::HandleMouseDrag(dx, dy, true)) e.handled = true;
+        return;
+      }
     }
   }
 
@@ -404,7 +547,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa2u_flow_) return doa2u_flow_.get();
     doa4::doa2u_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate disc image");
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
@@ -469,16 +612,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     needs_setup_ = true;
     OpenSetup(doa4::SetupHost::Mode::kDoa2uOffer, "", nullptr);
   }
-  // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer when it is due, else the start goes on.
+  // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer (or DOA3 if only DOA3 is due), else the
+  // start goes on. If both are pending, DOA2U runs first and DOA3 stays pending for the next launch or Extras.
   void OfferDoa2uOrResume(const std::filesystem::path& game_root) {
-    if (Doa2uOfferDue()) {
-      OpenDoa2uOffer(game_root);
-    } else {
-      FinishStartSetup(game_root);
+    switch (doa4::online_view::PickStartupImportOffer(Doa2uOfferDue(), Doa3OfferDue())) {
+      case doa4::online_view::StartupOffer::kDoa2u:
+        OpenDoa2uOffer(game_root);
+        break;
+      case doa4::online_view::StartupOffer::kDoa3:
+        OpenDoa3Offer(game_root);
+        break;
+      case doa4::online_view::StartupOffer::kNone:
+        FinishStartSetup(game_root);
+        break;
     }
   }
   void FinishStartSetup(const std::filesystem::path& game_root) {
-    (void)GetTitleRuntime().GetTitlePaths().game_root.Set(game_root);
+    // SettingLayer::kRuntime beats SettingLayer::kCommandLine (--game_data_root), so picking a valid folder in the
+    // setup screen overrides a rejected launcher argument (issue #48).
+    if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, game_root); !r) {
+      REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(game_root),
+                   r.error().GetDescription());
+      rex::app::RequestShutdown(1);
+    }
     needs_setup_ = false;
   }
 
@@ -520,6 +676,87 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return info;
   }
 
+  // ---- The DOA3 one-pick import (doa4_doa3_import_flow.h; Esc -> Extras + unfinished-import offer only per Q1=A) ----
+  doa4::doa3_import::Flow* EnsureDoa3Flow() {
+    if (doa3_flow_) return doa3_flow_.get();
+    doa4::doa3_import::Effects fx;
+    fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
+    };
+    fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+    };
+    fx.start_job = doa4::doa3_import::StartChildJob;
+    fx.extract_disc = [](const std::filesystem::path& image, const std::filesystem::path& target,
+                         std::function<bool()> cancelled, std::function<void(uint64_t, uint64_t)> progress) {
+      return doa4::doa3_import::ExtractDoa3Files(image, target, std::move(cancelled), std::move(progress));
+    };
+    fx.run_async = [this](std::function<void()> work) {
+      if (doa3_worker_.joinable()) doa3_worker_.join();
+      doa3_worker_ = std::thread(std::move(work));
+    };
+    fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    fx.save_pending = [this](bool pending) { return SaveDoa3ImportPending(pending); };
+    fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa3Source(source); };
+    fx.swap_done = [this] { return doa3_swap_done_.load(); };
+    fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA3-IMPORT] {}", line); };
+    fx.pin = doa4::doa2u_importer::GameReleasePin();
+    fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+    };
+    fx.exe_folder = ExeFolder();
+    doa3_flow_ = std::make_unique<doa4::doa3_import::Flow>(std::move(fx));
+    return doa3_flow_.get();
+  }
+
+  bool Doa3ImportBusy() const { return doa3_flow_ && doa3_flow_->busy(); }
+
+  bool Doa3OfferDue() {
+    return HasUIWindow() && doa4::doa3_import::DecideStartup(Doa2uLobby(),
+                                                              rex::cvar::Query<bool>("doa4_doa3_import_pending"),
+                                                              first_run_shown_)
+                                .offer;
+  }
+
+  void OpenDoa3Offer(const std::filesystem::path& game_root) {
+    REXLOG_INFO("[doa4][SETUP] setup screen: DOA3 offer");
+    EnsureDoa3Flow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa3_source")));
+    setup_resume_ = [this, game_root] { FinishStartSetup(game_root); };
+    needs_setup_ = true;
+    OpenSetup(doa4::SetupHost::Mode::kDoa3Offer, "", nullptr);
+  }
+
+  void EndDoa3Import() {
+    if (!doa3_flow_) return;
+    const bool busy = doa3_flow_->busy();
+    if (busy) REXLOG_INFO("[doa4][DOA3-IMPORT] import busy at shutdown: cancelling");
+    const bool ended = doa3_flow_->Shutdown(kDoa2uShutdownBound);
+    if (doa3_worker_.joinable()) {
+      if (ended) {
+        doa3_worker_.join();
+      } else {
+        doa3_worker_.detach();
+        REXLOG_WARN("[doa4][DOA3-IMPORT] the import's worker did not end within {} ms: detached",
+                    kDoa2uShutdownBound.count());
+      }
+    }
+    doa3_flow_.reset();
+    if (busy) REXLOG_INFO("[doa4][DOA3-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
+  }
+
+  doa4::MenuHost::Doa3ImportInfo Doa3MenuInfo() {
+    if (!doa3_notes_ready_ && doa3_swap_done_.load()) {
+      doa3_notes_ready_ = true;
+      doa3_info_.swap_problem = doa3_swap_problem_;
+      doa3_info_.reimport_note = doa4::doa3_import::ReimportNote(user_data_, ExeFolder());
+    }
+    doa4::MenuHost::Doa3ImportInfo info = doa3_info_;
+    info.game_root = SuitsGameRoot();
+    info.user_data = user_data_;
+    info.exe_folder = ExeFolder();
+    return info;
+  }
+
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
   void ResumeFromSetup() {
     std::function<void()> resume = std::move(setup_resume_);
@@ -542,7 +779,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // Esc menu, Game tab: choose another location (used from the next start).
   void ChangeGameFiles() {
-    if (setup_) return;
+    if (setup_ || portable_dialog_) return;
     REXLOG_INFO("[doa4][SETUP] change screen opened");
     OpenSetup(doa4::SetupHost::Mode::kChange, "", [this](const std::filesystem::path& folder) {
       return SaveGameFiles(folder);
@@ -550,9 +787,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void CloseSetup() {
-    setup_open_.store(false, std::memory_order_release);
+    setup_open_.store(static_cast<bool>(portable_dialog_), std::memory_order_release);
     StopSetupTestTick();  // joined before the dialog dies; the timer only posts (never waits for the UI thread), so this cannot deadlock
     setup_.Reset();
+  }
+
+  void ClosePortableDialog() {
+    setup_open_.store(static_cast<bool>(setup_), std::memory_order_release);
+    portable_dialog_.Reset();
   }
 
   // DOA4_SETUP_TEST only: a minimized window never paints, so the dialog's scripted steps also run from this timer (every
@@ -587,6 +829,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.hwnd = OwnerWindow();
     host.reason = std::move(reason);
     host.current = game_files_;
+    host.default_extract_dir =
+        doa4::portable::IsDirWritable(ExeFolder()) ? (ExeFolder() / "game") : std::filesystem::path{};
     host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.done = std::move(done);
@@ -623,6 +867,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         ResumeFromSetup();
       };
     }
+    if (mode == doa4::SetupHost::Mode::kDoa3Offer) {
+      host.doa3 = EnsureDoa3Flow();  // the DOA3 offer only (Q1=A: omitted from kFirstRun)
+      host.doa3_again = [this] {     // "Import the DOA3 costumes again": the saved source, in the background
+        if (doa3_flow_ && doa4::doa3_import::StartAllowed(Doa2uLobby()) && !Doa2uImportBusy()) {
+          doa3_flow_->Start(game_files_, UserData(), ExeFolder());
+        }
+        ResumeFromSetup();
+      };
+      host.doa3_skip = [this] {  // "Start without DOA3 costumes": pending cleared, not offered again
+        SaveDoa3ImportPending(false);
+        ResumeFromSetup();
+      };
+    }
     setup_open_.store(true, std::memory_order_release);
     setup_.Attach(ui, std::make_unique<doa4::SetupDialog>(ui, std::move(host)));
     StartSetupTestTick();
@@ -635,7 +892,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // stays readable when an older build (whose F4 "Save to config" wrote
   // strings unescaped) saves it again, and easy to edit by hand.
   std::string SaveGameFiles(const std::filesystem::path& folder) {
-    const std::string text = doa4::Utf8Generic(folder);
+    const std::string text = doa4::portable::FormatSavedPath(ExeFolder(), folder);
     const std::string error =
         doa4::SaveTomlKey(ConfigPath(), "doa4_game_files", doa4::TomlString(text));
     if (error.empty()) {
@@ -688,6 +945,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return error;
   }
 
+  std::string SaveDoa3ImportPending(bool pending) {
+    const std::string error =
+        doa4::SaveTomlKey(ConfigPath(), "doa4_doa3_import_pending", pending ? "true" : "false");
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa3_import_pending", pending ? "true" : "false");
+      REXLOG_INFO("[doa4][DOA3-IMPORT] saved doa4_doa3_import_pending = {}", pending ? "true" : "false");
+    } else {
+      REXLOG_WARN("[doa4][DOA3-IMPORT] could not save doa4_doa3_import_pending ({})", error);
+    }
+    return error;
+  }
+  std::string SaveDoa3Source(const std::filesystem::path& source) {
+    const std::string text = doa4::Utf8Generic(source);
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_doa3_source", doa4::TomlString(text));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa3_source", text);
+      REXLOG_INFO("[doa4][DOA3-IMPORT] saved doa4_doa3_source = {}", text);
+    } else {
+      REXLOG_WARN("[doa4][DOA3-IMPORT] could not save doa4_doa3_source ({})", error);
+    }
+    return error;
+  }
+
   std::filesystem::path ConfigPath() const {
     return ExeFolder() / (std::string(GetName()) + ".toml");
   }
@@ -705,6 +985,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
     }
 #endif
+    portable_cleanup_notes_ = doa4::portable::CleanUpMigratingAtStart(ExeFolder());
     // Register v0.8 -> v0.13 setting aliases and DOA4 local cvars BEFORE App::Init loads dead_or_alive_4.toml and CLI.
     doa4::sdk::RegisterSettingsAndAliases();
     doa4::sdk::LoadLocalCvarsFromToml(ConfigPath());
@@ -720,11 +1001,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
-    const std::filesystem::path default_ud = rex::platform::GetUserFolder() / std::string(GetName());
-    (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, default_ud);
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
+                           "320");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_upload_prefetch", "true");
+    // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
+    // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_submit_snapshot", "true");
 
-    // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else default)
-    // BEFORE kInitOnly freezes app.user_root and app.cache_root.
+    // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else
+    // portable <exe_dir>/user or legacy fallback) BEFORE kInitOnly freezes app.user_root and app.cache_root.
     const rex::CLIArgList& cli = GetCommandLine();
     const std::optional<std::string_view> cli_ud =
         cli.Get("app.user_root") ? cli.Get("app.user_root") : cli.Get("user_data_root");
@@ -734,15 +1019,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         : cli.Get("cache_root")   ? cli.Get("cache_root")
                                   : cli.Get("cache_path");
     const bool cli_cache_set = cli_cache.has_value() && !cli_cache->empty();
-    const std::filesystem::path saved_ud =
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
-    const std::filesystem::path base_ud = cli_ud_set ? doa4::PathFromUtf8(*cli_ud) : default_ud;
-    const doa4::gamefiles::UserDataChoice ud_choice =
-        doa4::gamefiles::ChooseUserData(base_ud, cli_ud_set, saved_ud);
-    user_data_ = ud_choice.path;
-    user_data_source_ = ud_choice.source;
-    if (ud_choice.source == doa4::gamefiles::UserDataSource::kSaved) {
-      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kFile, ud_choice.path);
+    doa4::portable::UserDataInputs ud_in;
+    ud_in.exe_dir = ExeFolder();
+    ud_in.legacy_dir = rex::platform::GetUserFolder() / std::string(GetName());
+    ud_in.cli_dir = cli_ud_set ? doa4::PathFromUtf8(*cli_ud) : std::filesystem::path{};
+    ud_in.saved_dir = doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
+    ud_in.exe_writable = doa4::portable::IsDirWritable(ud_in.exe_dir);
+    ud_in.portable_has_content = doa4::portable::DirHasContent(ud_in.exe_dir / "user");
+    ud_in.legacy_has_content = doa4::portable::DirHasContent(ud_in.legacy_dir);
+    ud_in.prefer_legacy = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    const doa4::portable::UserDataDecision ud = doa4::portable::ResolveUserData(ud_in);
+    user_data_ = ud.path;
+    user_data_source_ = ud.source;
+    used_legacy_fallback_ = ud.used_legacy_fallback;
+    if (ud.source == doa4::gamefiles::UserDataSource::kSaved) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kFile, ud.path);
+    } else if (ud.source == doa4::gamefiles::UserDataSource::kDefault) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, ud.path);
     }
 
     // Record relaunch markers before clearing them, and peek DOA4_NP_HANDOFF early so a valid online session can redirect
@@ -758,6 +1051,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       update_relaunch_ = doa4::update_notice::SessionRelaunch(std::getenv("DOA4_NP_HANDOFF"),
                                                               std::getenv("DOA4_NP_AFTER_SESSION"),
                                                               std::getenv("DOA4_WAIT_PID"), false);
+      after_session_ = AfterSession();
     }
     if (const char* t = std::getenv("DOA4_NP_TEST_DIR"); t && *t) test_dir_ = doa4::PathFromUtf8(t);
 
@@ -823,9 +1117,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
     NetplayAtStart();
 
+    for (const std::string& note : portable_cleanup_notes_) {
+      REXLOG_INFO("[doa4][PORTABLE] start-up clean-up: {}", note);
+    }
     static constexpr const char* kSource[] = {"--user_data_root", "doa4_user_data", "default"};
-    REXLOG_INFO("[doa4][SETUP] user data: {} ({}), cache {}", doa4::Utf8(user_data_),
-                kSource[int(user_data_source_)], doa4::Utf8(REX_PATHS().cache_root.Get()));
+    REXLOG_INFO("[doa4][SETUP] user data: {} ({}{}), cache {}", doa4::Utf8(user_data_),
+                kSource[int(user_data_source_)], used_legacy_fallback_ ? ", legacy fallback" : "",
+                doa4::Utf8(REX_PATHS().cache_root.Get()));
 
     if (launch_refused_) {
       REXLOG_WARN("[doa4][NET] the runtime is not built: this process quits (the offline relaunch runs instead)");
@@ -842,6 +1140,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (auto base = TitleApp::OnTitleLaunch(title); !base) {
       return base;
     }
+#if defined(DOA4_ROLLBACK)
+    // Rollback exe (plan R-6): the store map and the save view go on here, after TitleState::Load initialized guest
+    // memory and before TitleState::Launch starts the APU/XMA/GPU/main threads. A refusal ends the process with exit
+    // code 70 and no dialog.
+    if (!doa4::rb::EnableAtKernelInit(&title)) {
+      doa4::rb::RefuseAndExit();
+    }
+#endif
 
     // ---- Phase 1 (OnPostLoadXexImage): XEX is mapped, before any guest code runs ----
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
@@ -872,6 +1178,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     BuildExtrasCopies(title);
     StartNetplaySession(title);
     doa4::rp::AtStart(UserData(), session_.has_value());
+    doa4::ta_tag_all::SetLocalRecordsDir(UserData());
+    doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
+    doa4::ta_tag_all::InstallLocalNameHook();
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
     doa4::intro_skip::Arm(skip_intro);
     REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
@@ -893,17 +1202,26 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     MountCacheDevice(title);
     SetUpTitleWord(title);
-    SetUpModeSelect(title);  // after the title word (served over its spr.afs), before SetUpSuits, as it
+    SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
+    SetUpModeSelect(title);  // after the button prompts (each is composed on the spr.afs already served), before SetUpSuits
     SetUpPcSettings(title);  // after MODE SELECT's item: its label is composed on top of the spr.afs that one serves
     StartDoa2uImportTestSeam();
+    StartDoa3ImportTestSeam();
     SetUpSuits(title);
     doa4_file_readers_log("start-up");
+    doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
+                                          rex::cvar::Query<bool>("doa4_friends_online_notices"));
     doa4::rp::OnlineStart(UserData(), session_.has_value());
+    last_p2p_session_active_ = InOnlineSession();
+    doa4::rpo::live::SetP2pSessionActive(last_p2p_session_active_);
+    StartRetailUpnp();
     StartThreadSnapshotter();
     StartTestLobbyWatch();
     {
       auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
       doa4_idle_waits_attach(xenos);
+      doa4_cloth_native_log();
+      doa4_worker_native_log();
       if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
         doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
         REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",
@@ -932,6 +1250,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void OnRun() override {
     TitleApp::OnRun();
+#if defined(DOA4_ROLLBACK)
+    // T15 (ledger R214 K3): stop the rollback driver cleanly before TitleApp::OnStop unloads the title.
+    doa4::rb::Close();
+#endif
     // Shut down netplay BEFORE TitleApp::OnStop() unloads the title: joins writer cleanly and closes session log.
     doa4::np::Shutdown();
   }
@@ -944,6 +1266,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::mode_select::SetActionHandler(nullptr);  // a MODE SELECT confirm from here on asks nothing of the app
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
+#if defined(DOA4_ROLLBACK)
+    doa4::rb::Close();
+#endif
     doa4::lagtrace::Stop();
     doa4_file_readers_log("exit");
     doa4::updater::Shutdown(1000);
@@ -960,10 +1285,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     lobby_watch_stop_.store(true, std::memory_order_release);
     if (lobby_watch_.joinable()) lobby_watch_.join();
     doa4::rpo::live::SetRoomStartedHook({});
-    if (lobby_) {
-      lobby_->Stop();
-      if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);
-    }
+    if (lobby_) lobby_->Stop();
+    if ((lobby_ && NetConfig().upnp) || rpo_upnp_started_) doa4::np::upnp::Shutdown(2000);
     event_listener_guard_.Reset();
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
@@ -976,6 +1299,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const size_t dropped = photo_->Stop();
       if (dropped) REXLOG_WARN("[doa4][PHOTO] {} queued photo(s) dropped at shutdown", dropped);
     }
+    if (portable_dialog_) {
+      REXLOG_INFO("[doa4][PORTABLE] portable merge screen closed at shutdown");
+      ClosePortableDialog();
+    }
     if (setup_) {
       REXLOG_INFO("[doa4][SETUP] setup screen closed at shutdown");
       CloseSetup();
@@ -987,7 +1314,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     menu_.Reset();
     EndMenuSuits();
     EndDoa2uImport();
+    EndDoa3Import();
     diag_overlay_.Reset();
+    hitbox_overlay_.Reset();
+    doa4::frame_data::runtime::SetMode(doa4::frame_data::DisplayMode::kOff);
+    frame_data_overlay_.Reset();
+    doa4::costume_filter::SetOverlayVisibilityCallback(nullptr);
+    costume_filter_overlay_.Reset();
+    doa4::freecam::runtime::Shutdown();
+    freecam_overlay_.Reset();
+    CloseOnlineChatTyping();
+    chat_overlay_.Reset();
     {
       std::lock_guard<std::mutex> lk(snap_mu_);
       snap_stop_.store(true, std::memory_order_release);
@@ -1002,33 +1339,186 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
  public:
-  // Resolves game_files_ (CLI --game_data_root/--title.game_root, else saved doa4_game_files, else first-run SetupDialog).
+  // Resolves game_files_ (CLI --game_data_root/--title.game_root, else saved doa4_game_files, else portable
+  // <exe_dir>/game, else first-run SetupDialog) and opens PortableDialog before LaunchTitle() when a legacy move is due.
   void FinalizeStartPaths() {
     const std::filesystem::path cli_game = GetTitleRuntime().GetTitlePaths().game_root.Get();
-    const std::filesystem::path saved =
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
+    const std::filesystem::path saved = doa4::portable::ResolveSavedPath(
+        ExeFolder(), doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files")));
     doa4::gamefiles::StartChoice choice =
-        doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex);
+        doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex, ExeFolder() / "game");
     if (!choice.path.empty()) {
-      // Issue #39: verify default.xex SHA-1 even when --game_data_root is passed by a launcher (e.g. RecompLauncher),
-      // so a wrong disc revision (Rev 0 / JP) opens the setup screen with a clear message instead of faulting in
-      // OnPostLoadXexImage on shifted XEX tables.
-      if (doa4::gamefiles::CheckFolder(choice.path) == doa4::gamefiles::Verdict::kWrongVersion) {
-        const std::string bad_path = doa4::Utf8(choice.path);
-        REXLOG_ERROR("[doa4][SETUP] game files {}: default.xex does not match {} (expected SHA-1 {})", bad_path,
-                     doa4::gamefiles::kSupportedDisc, doa4::gamefiles::kSupportedXexSha1);
-        choice.path.clear();
-        choice.reason = "The game files in \"" + bad_path + "\" are not " +
-                        std::string(doa4::gamefiles::kSupportedDisc) + " (expected default.xex SHA-1 " +
-                        std::string(doa4::gamefiles::kSupportedXexSha1) + ").";
+      // Issues #39 / #48: verify default.xex SHA-1 and completeness even when --game_data_root is passed by a launcher
+      // (e.g. RecompLauncher), rejecting any non-kOk verdict so shifted XEX tables never load.
+      const std::filesystem::path candidate = choice.path;
+      const doa4::gamefiles::Verdict verdict = doa4::gamefiles::VerifyStartChoice(
+          &choice, [](const std::filesystem::path& dir) { return doa4::gamefiles::CheckFolder(dir); });
+      if (verdict != doa4::gamefiles::Verdict::kOk) {
+        REXLOG_ERROR("[doa4][SETUP] game files {} rejected (verdict {}): {}", doa4::Utf8(candidate), int(verdict),
+                     choice.reason);
       }
     }
+    doa4::portable::MergePlanInputs pin;
+    pin.exe_dir = ExeFolder();
+    pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+    pin.user_data = user_data_;
+    pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+    pin.game_files = choice.path;
+    pin.game_files_from_cli = choice.from_command_line;
+    pin.prompt_done = rex::cvar::Query<bool>("doa4_portable_prompt_done");
+    pin.merge_pending = rex::cvar::Query<bool>("doa4_portable_merge_pending");
+    pin.suppressed = (!HasUIWindow() || session_.has_value() || had_handoff_ || after_session_ ||
+                      doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                      std::getenv("DOA4_NP") != nullptr || std::getenv("DOA4_SETUP_TEST") != nullptr);
+    pin.free_bytes = doa4::setup::FreeBytes(pin.exe_dir);
+    doa4::portable::MergePlan plan = doa4::portable::PlanMerge(pin);
+    if (pin.merge_pending && !plan.should_prompt_at_startup && !pin.suppressed) {
+      const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+      if (!err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+    }
+    if (plan.should_prompt_at_startup) {
+      if (rex::ui::IUISystem* ui = FindUI(); ui && ui->HasWindow()) {
+        REXLOG_INFO("[doa4][PORTABLE] opening portable folder merge screen ({} item(s))", plan.items.size());
+        doa4::PortableHost host;
+        host.exe_dir = pin.exe_dir;
+        host.plan = std::move(plan);
+        host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.log = [](const std::string& line) { REXLOG_INFO("[doa4][PORTABLE] {}", line); };
+        host.on_committed = [this](bool user_moved, bool game_moved) {
+          if (!user_moved && !game_moved) return;
+          const std::string empty_str = doa4::TomlString("");
+          const std::string game_str = doa4::TomlString("game");
+          const std::string legacy_text = doa4::Utf8Generic(user_data_);
+          const std::string legacy_str = doa4::TomlString(legacy_text);
+          std::string err;
+          if (user_moved && game_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (user_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (used_legacy_fallback_) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", legacy_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          }
+          if (!err.empty()) {
+            REXLOG_WARN("[doa4][PORTABLE] could not save config after move (user_moved={}, game_moved={}): {}",
+                        user_moved, game_moved, err);
+          }
+          if (user_moved) {
+            rex::cvar::SetFlagByName("doa4_user_data", "");
+          } else if (game_moved && used_legacy_fallback_) {
+            rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+          }
+          if (game_moved) {
+            rex::cvar::SetFlagByName("doa4_game_files", "game");
+          }
+          rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+          rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        };
+        host.finish = [this, choice, was_pending = pin.merge_pending](const doa4::PortableResult& r) {
+          for (const std::string& w : r.cleanup_warnings) {
+            REXLOG_WARN("[doa4][PORTABLE] cleanup warning: {}", w);
+          }
+          if (r.quit_requested) {
+            REXLOG_INFO("[doa4][PORTABLE] quit from portable merge screen");
+            if (was_pending) {
+              const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+              if (!err.empty()) {
+                REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+              }
+              rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            }
+            ClosePortableDialog();
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.user_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] user data moved (game_moved={}): relaunching cleanly", r.game_moved);
+            std::string relaunch_err;
+            if (!RelaunchGame(nullptr, false, &relaunch_err)) {
+              REXLOG_ERROR("[doa4][PORTABLE] relaunch after user move failed: {}", relaunch_err);
+            }
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.game_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] game files moved to portable folder: continuing start");
+            doa4::gamefiles::StartChoice next;
+            next.path = ExeFolder() / "game";
+            ContinueAfterPortable(next);
+            return;
+          }
+          if (r.kept_current) {
+            const std::string legacy_text = doa4::Utf8Generic(user_data_);
+            const std::string legacy_str = doa4::TomlString(legacy_text);
+            const std::string err =
+                used_legacy_fallback_
+                    ? doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_user_data", legacy_str},
+                                          {"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}})
+                    : doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}});
+            if (!err.empty()) {
+              REXLOG_WARN("[doa4][PORTABLE] could not save config after keeping current folders: {}", err);
+            }
+            if (used_legacy_fallback_) {
+              rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+            }
+            rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+            rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] kept current folders: continuing start");
+            ContinueAfterPortable(choice);
+            return;
+          }
+          ClosePortableDialog();
+          ContinueAfterPortable(choice);
+        };
+        needs_setup_ = true;
+        setup_open_.store(true, std::memory_order_release);
+        portable_dialog_.Attach(ui, std::make_unique<doa4::PortableDialog>(ui, std::move(host)));
+        return;
+      }
+    }
+    ContinueAfterPortable(choice);
+  }
+
+  void ContinueAfterPortable(const doa4::gamefiles::StartChoice& choice) {
     if (!choice.path.empty()) {
       game_files_ = choice.path;
       game_files_from_command_line_ = choice.from_command_line;
       REXLOG_INFO("[doa4][SETUP] game files: {} ({})", doa4::Utf8(choice.path),
                   choice.from_command_line ? "--game_data_root" : "saved by the setup");
-      (void)GetTitleRuntime().GetTitlePaths().game_root.Set(choice.path);
+      if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, choice.path); !r) {
+        REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(choice.path),
+                     r.error().GetDescription());
+        rex::app::RequestShutdown(1);
+        return;
+      }
       // An import that did not finish last time (and no session): the start-up offer. Plan 3, Task 5.
       if (HasUIWindow() && doa4::suits_import::DecideStartup(session_.has_value(),
                                                              rex::cvar::Query<bool>("doa4_suits_import_pending"), false)
@@ -1040,16 +1530,27 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         OpenSetup(doa4::SetupHost::Mode::kSuitsOffer, "", nullptr);
         return;
       }
-      if (Doa2uOfferDue()) {
-        OpenDoa2uOffer(choice.path);
-        return;
+      switch (doa4::online_view::PickStartupImportOffer(Doa2uOfferDue(), Doa3OfferDue())) {
+        case doa4::online_view::StartupOffer::kDoa2u:
+          OpenDoa2uOffer(choice.path);
+          return;
+        case doa4::online_view::StartupOffer::kDoa3:
+          OpenDoa3Offer(choice.path);
+          return;
+        case doa4::online_view::StartupOffer::kNone:
+          break;
       }
       needs_setup_ = false;
       return;
     }
+    // Clear any rejected --game_data_root so LaunchTitle() can never boot an unverified folder (issue #48).
+    (void)GetTitleRuntime().GetTitlePaths().game_root.Reset();
     REXLOG_INFO("[doa4][SETUP] setup screen: {}",
                 choice.reason.empty() ? std::string("no game files configured") : choice.reason);
-    if (!HasUIWindow()) return;  // headless: let LaunchTitle report missing path
+    if (!HasUIWindow()) {
+      needs_setup_ = false;
+      return;  // headless: let LaunchTitle report missing path
+    }
     first_run_shown_ = true;
     needs_setup_ = true;
     BeginStartupSuits(doa4::suits_import::Mode::kFirstRun);
@@ -1113,6 +1614,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                      "starting offline", h.build, own));
       return;
     }
+#if !defined(DOA4_ROLLBACK)
+    if (h.rollback_window > 0) {
+      doa4::np::EarlyLog(fmt::format("[doa4][NET] WARN session: the hand-off requests rollback_window={} which this build "
+                                     "does not support: starting offline",
+                                     unsigned(h.rollback_window)));
+      return;
+    }
+#endif
     namespace restart = doa4::np::restart;
     const std::filesystem::path session = restart::SessionUserData(user_data_);
     std::string error;
@@ -1157,9 +1666,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         AbortIntoOfflineRelaunch("guest settings");
       } else {
         guest_touched_ = true;
-        doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, {} save files; the session starts",
+        doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, rollback {}, {} save files; the session starts",
                                        h.role == doa4::np::handoff::Role::kHost ? "host" : "joiner", int(h.delay),
-                                       h.files.size()));
+                                       unsigned(h.rollback_window), h.files.size()));
         session_ = std::move(h);
       }
     }
@@ -1466,6 +1975,80 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     REXLOG_INFO("[doa4][PC] PC SETTINGS is a row of OPTIONS");
   }
 
+  static doa4::prompts::PadFamily ToPromptPadFamily(rex::hid::PadType type) {
+    switch (type) {
+      case rex::hid::PadType::kStandard: return doa4::prompts::PadFamily::kStandard;
+      case rex::hid::PadType::kX360: return doa4::prompts::PadFamily::kX360;
+      case rex::hid::PadType::kXOne: return doa4::prompts::PadFamily::kXOne;
+      case rex::hid::PadType::kPS3: return doa4::prompts::PadFamily::kPS3;
+      case rex::hid::PadType::kPS4: return doa4::prompts::PadFamily::kPS4;
+      case rex::hid::PadType::kPS5: return doa4::prompts::PadFamily::kPS5;
+      case rex::hid::PadType::kSwitchPro: return doa4::prompts::PadFamily::kSwitchPro;
+      case rex::hid::PadType::kSwitchJoyCon: return doa4::prompts::PadFamily::kSwitchJoyCon;
+      case rex::hid::PadType::kUnknown:
+      default:
+        return doa4::prompts::PadFamily::kUnknown;
+    }
+  }
+
+  // The button prompts (doa4_button_prompts.h; Esc menu > Controls): spBase.xpr and spCmdlst.xpr redrawn in the saved
+  // style (or auto-detected from the connected controller when set to "auto") and served through spr.afs, on top of the
+  // title word's spr.afs when that is in place. Read once here; picking a manual style in the menu stops auto-swapping
+  // on future starts and offers a restart when it differs from the running style. Anything that fails leaves the game's
+  // own Xbox buttons and says why.
+  void SetUpButtonPrompts(rex::kernel::TitleRuntime& title) {
+    const doa4::prompts::Setting setting =
+        doa4::prompts::SettingFromValue(rex::cvar::Query<std::string>("doa4_button_prompts"));
+    bool auto_mode = false;
+    doa4::prompts::Style style = doa4::prompts::Style::kXbox;
+    if (const std::optional<doa4::prompts::Style> manual = doa4::prompts::ManualStyle(setting)) {
+      style = *manual;
+    } else {
+      auto_mode = true;
+      bool found = false;
+      if (rex::hid::IInputSystem* input = Input()) {
+        for (uint32_t slot = 0; slot < rex::hid::IInputSystem::kMaxUsers; ++slot) {
+          if (const auto info = input->GetPadInfo(slot)) {
+            style = doa4::prompts::StyleForPad(ToPromptPadFamily(info->type), info->vendor, info->product);
+            REXLOG_INFO("[doa4][PROMPTS] auto-detected controller in slot {} (type={}, vid=0x{:04x}, pid=0x{:04x}) -> {}",
+                        slot + 1, int(info->type), info->vendor, info->product, doa4::prompts::ChoiceOf(style).value);
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        REXLOG_INFO("[doa4][PROMPTS] auto: no controller connected at start-up -> xbox");
+      }
+    }
+    doa4::prompts::SetRunning(style, auto_mode);
+    if (style == doa4::prompts::Style::kXbox) return;
+    const char* value = doa4::prompts::ChoiceOf(style).value;
+    const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
+    std::vector<std::string> notes;
+    std::string error;
+    const std::shared_ptr<const doa4::afs::Overlay> spr =
+        doa4::prompts::BuildOverlay(game_root, title_spr_, style, &notes, &error);
+    for (const std::string& note : notes) REXLOG_WARN("[doa4][PROMPTS] {}", note);
+    if (spr) {
+      error = doa4::afs::InstallOverlays(
+          title.GetFileSystem(), {{doa4::prompts::kSprArchive, spr}},
+          {{doa4::prompts::kSprArchive,
+            {{doa4::prompts::kSprBase, "spBase.xpr (button prompts)"},
+             {doa4::prompts::kSprCmdlst, "spCmdlst.xpr (button prompts)"}}}});
+    } else if (error.empty()) {
+      error = "nothing could be redrawn";
+    }
+    if (!error.empty()) {
+      doa4::prompts::SetRunning(doa4::prompts::Style::kXbox, auto_mode);
+      REXLOG_WARN("[doa4][PROMPTS] {} button prompts not installed: {}; the game's own Xbox buttons", value, error);
+      return;
+    }
+    title_spr_ = spr;  // SetUpLabels composes on top of this one
+    REXLOG_INFO("[doa4][PROMPTS] {} button prompts composed into spr.afs entries {} and {}{}", value,
+                doa4::prompts::kSprBase, doa4::prompts::kSprCmdlst, notes.empty() ? "" : " (in part: see above)");
+  }
+
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
   // switched on, the three retail costumes are read from this PC's chrtwo.afs and given their reflection and shadow
   // copies, once, here: in every process kind (lobby, online match, record, replay; there is no hash mode), and in
@@ -1473,16 +2056,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void BuildExtrasCopies(rex::kernel::TitleRuntime& title) {
     const bool opera_on = rex::cvar::Query<bool>("doa4_helena_opera");
     const bool kimonos_on = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
-    std::filesystem::path archive;
+    const bool christie_on = rex::cvar::Query<bool>("doa4_christie_costume");  // issue #24: cri05 in chrthree.afs
+    std::filesystem::path dir;
     {
       const std::filesystem::path raw_root = title.GetTitlePaths().game_root.Get();
       std::error_code ec;
       const std::filesystem::path root = std::filesystem::absolute(raw_root, ec);
-      archive = (ec ? raw_root : root) / "chrtwo.afs";
+      dir = ec ? raw_root : root;
     }
     {
-      const doa4::extras_copies::ReadEntry read_entry = doa4::extras_copies::ReadEntryFrom(archive);
-      extras_built_ = doa4::extras_copies::Build(opera_on, kimonos_on, read_entry);
+      const doa4::extras_copies::ReadEntry read_chrtwo = doa4::extras_copies::ReadEntryFrom(dir / "chrtwo.afs");
+      const doa4::extras_copies::ReadEntry read_chrthree = doa4::extras_copies::ReadEntryFrom(dir / "chrthree.afs");
+      extras_built_ = doa4::extras_copies::Build({opera_on, kimonos_on, christie_on}, read_chrtwo, read_chrthree);
     }
     for (const std::string& line : extras_built_.log) REXLOG_INFO("[doa4][EXTRAS] {}", line);
     extras_copies_at_start_.store(static_cast<int>(extras_built_.boxes_at_start), std::memory_order_release);
@@ -1492,10 +2077,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // process started from a hand-off.
   void StartNetplaySession(rex::kernel::TitleRuntime& title) {
     doa4::np::Host host;
-    host.extras_copies_sha1 = extras_built_.chrtwo.empty() ? std::string() : extras_built_.sha1;
+    host.extras_copies_sha1 = extras_built_.Empty() ? std::string() : extras_built_.sha1;
     REXLOG_INFO("[doa4][EXTRAS] extras copies: sha1={} built={}",
                 host.extras_copies_sha1.empty() ? std::string("none") : host.extras_copies_sha1,
-                extras_built_.chrtwo.size() / 2);
+                extras_built_.Copies());
 #ifdef DOA4_DOA2U_TEST_NP
     host.doa2u_sha1 = "none";
     try {
@@ -1698,6 +2283,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
     };
     p.worker_order = [] { return rex::cvar::Query<std::string>("netplay_worker_order"); };
+    p.rollback_supported = RollbackAvailable();
+    p.rollback_window = [avail = p.rollback_supported] {
+      return avail ? ResolveHostRollbackWindow() : uint8_t(0);
+    };
     const std::filesystem::path real = user_data_;
     p.save_files = [real](std::string* error) {
       std::vector<doa4::np::handoff::File> files = SaveFilesOf(real, error);
@@ -1805,6 +2394,28 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 !started ? "refused: " + flow->refusal()
                 : flow->stage() == doa4::doa2u_import::Stage::kQueued ? std::string("queued until the swap at start")
                                                                       : std::string("ended at once (see the result)"));
+  }
+
+  // ---- the DOA3 import's test seam (DOA4_TEST_DOA3_IMPORT=<source>, mirrors DOA4_TEST_DOA2U_IMPORT) ----
+  void StartDoa3ImportTestSeam() {
+    const char* source = doa4::np::TestSwitch("DOA4_TEST_DOA3_IMPORT");
+    if (!source || !*source) return;
+    if (!doa4::doa3_import::StartAllowed(Doa2uLobby())) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={} refused: not a lobby process", source);
+      return;
+    }
+    if (Doa2uImportBusy()) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={} refused: {}", source,
+                  doa4::doa2u_import::kBusyText);
+      return;
+    }
+    doa4::doa3_import::Flow* flow = EnsureDoa3Flow();
+    flow->SetSource(std::filesystem::path(source));
+    const bool started = flow->Start(SuitsGameRoot(), UserData(), ExeFolder());
+    REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={}: {}", source,
+                !started ? "refused: " + flow->refusal()
+                : flow->stage() == doa4::doa3_import::Stage::kQueued ? std::string("queued until the swap at start")
+                                                                     : std::string("ended at once (see the result)"));
   }
 
   // ---- the start-up update notice (update G7, Task 15; doa4_update_notice.h) ----
@@ -2016,6 +2627,52 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     });
   }
 
+  // Option A: rollback is available when already running the rollback exe or when sibling dead_or_alive_4_rb(.exe)
+  // exists beside the running normal exe.
+  static bool RollbackAvailable() {
+#if defined(DOA4_ROLLBACK)
+    return true;
+#else
+    return doa4::np::restart::HasSiblingRollbackExe();
+#endif
+  }
+
+  // M3: resolve host's rollback window (0..8) once when building the v5 hand-off.
+  // Env overrides (DOA4_RB_ONLINE=0 -> 0; DOA4_RB_ONLINE=1 -> DOA4_RB_WINDOW default 8) win over cvars so existing
+  // loopback harnesses work unchanged; otherwise follow Online tab cvars (netplay_rollback / netplay_rollback_window).
+  static uint8_t ResolveHostRollbackWindow() {
+    if (const char* env = std::getenv("DOA4_RB_ONLINE"); env && *env) {
+      if (std::strcmp(env, "0") == 0) return 0;
+      if (std::strcmp(env, "1") == 0) {
+        uint8_t w = doa4::np::handoff::kMaxRollbackWindow;
+        if (const char* raw = std::getenv("DOA4_RB_WINDOW"); raw && *raw) {
+          bool ok = true;
+          uint64_t val = 0;
+          for (const char* c = raw; *c; ++c) {
+            if (*c < '0' || *c > '9') {
+              ok = false;
+              break;
+            }
+            val = val * 10 + uint64_t(*c - '0');
+            if (val > doa4::np::handoff::kMaxRollbackWindow) break;
+          }
+          if (ok && val <= doa4::np::handoff::kMaxRollbackWindow) {
+            w = uint8_t(val);
+          } else {
+            REXLOG_WARN("[rb] invalid DOA4_RB_WINDOW=\"{}\" (expected 0..{}); clamped to {}", raw,
+                        unsigned(doa4::np::handoff::kMaxRollbackWindow), unsigned(w));
+          }
+        }
+        return w;
+      }
+      REXLOG_WARN("[rb] invalid DOA4_RB_ONLINE=\"{}\" (expected 0 or 1); using Online tab settings", env);
+    }
+    if (!rex::cvar::Query<bool>("netplay_rollback")) return 0;
+    const int32_t w = std::clamp(rex::cvar::Query<int32_t>("netplay_rollback_window"), 1,
+                                 int32_t(doa4::np::handoff::kMaxRollbackWindow));
+    return uint8_t(w);
+  }
+
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
@@ -2060,12 +2717,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       in.lobby_open = true;
     }
     in.in_session = InOnlineSession();
+    in.rollback_supported = RollbackAvailable();
     if (in.in_session) {
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.frame = t.frame;
       in.delay = t.delay;
       in.ping_ms = t.ping_ms;
       in.frames_ahead = t.frames_ahead;
+      in.rollback_window = session_ ? session_->rollback_window : 0;
     }
     in.release = DOA4_RELEASE_TAG;
     if (net_build_id_ == 0 && doa4::online_view::NeedsBuildId(tab_shown, lobby_ != nullptr, in.in_session)) {
@@ -2078,12 +2737,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();
     in.suits_restart_pending = suits_restart_pending_;
     in.doa2u_import_busy = Doa2uImportBusy();
+    in.doa3_import_busy = Doa3ImportBusy();
     in.launcher = launcher_;
     in.rpo_line = doa4::rpo::live::TabLine();
     in.retail_room = doa4::rpo::live::CurrentSid() != 0;
     if (tab_shown && in.retail_room) {
       for (doa4::rpo::live::RoomPing& p : doa4::rpo::live::RoomPings()) {
-        in.room_pings.push_back({std::move(p.name), p.ms});
+        in.room_pings.push_back({std::move(p.name), p.ms, p.delay_ms});
       }
     }
     return in;
@@ -2125,20 +2785,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     c.ready_mode = static_cast<uint8_t>(ready_hud.mode);
     c.ready_peer = ready_hud.peer_name;
     c.ready_secs = ready_hud.secs_left;
+    doa4::rpo::live::PollFriends();
+    c.friend_toast = doa4::rpo::live::CurrentFriendToast();
+    c.fight_conn_hud = doa4::rpo::fight_conn_hud::Published(ReadyNowMs());
     return c;
   }
 
   // The overlay exists only while the banner is up, the match box wants it, the FPS line is on, the update notice or a
-  // timed text is up. UI thread only.
+  // timed text is up, or a friend toast notification is active. UI thread only.
   void UpdateNetOverlay() {
     if (net_closing_.load(std::memory_order_acquire) || !HasUIWindow()) return;
     rex::ui::IUISystem* ui = FindUI();
     const bool in_session = InOnlineSession();
     const std::string banner = in_session ? NetOverlayContent().banner : std::string();
+    const bool friend_toast_up = !doa4::rpo::live::CurrentFriendToast().empty();
+    friend_toast_active_ = friend_toast_up;
+    const bool fight_conn_up = doa4::rpo::fight_conn_hud::Published(ReadyNowMs()).HasVisible();
+    fight_conn_hud_active_ = fight_conn_up;
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
                       (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
                       ready_hud_active_ ||
+                      friend_toast_up ||
+                      fight_conn_up ||
                       !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
@@ -2165,10 +2834,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.delay = t.delay;
       in.ping_ms = ov::SessionPing(t.ping_ms);
+      in.rollback_window = t.rollback_window;
+      in.rollback_depth = t.rb_recent_depth;
     } else if (const std::optional<rm::BoxMatch> box = rm::PublishedBox();
                box && doa4::rpo::live::CurrentSid() != 0) {
       in.room_match = true;
       in.delay = int(box->delay);
+      const doa4::rpo::rollback::HudState rb_hud = doa4::rpo::rollback::HudSnapshot();
+      if (rb_hud.active && rb_hud.window > 0) {
+        in.rollback_window = rb_hud.window;
+        in.rollback_depth = rb_hud.recent_depth;
+      }
       if (in.on && (in.fight_state == 2 || in.fight_state == 3)) {
         const std::vector<doa4::rpo::live::RoomPing> pings = doa4::rpo::live::RoomPings();
         in.ping_ms = rm::BoxPing(*box, [&pings](uint64_t id) -> std::optional<uint32_t> {
@@ -2218,16 +2894,35 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SyncCostumeCounts();
     LatchSuitsRestart();
     if (doa2u_flow_) doa2u_flow_->Tick();
+    if (doa3_flow_) doa3_flow_->Tick();
     PollExtrasRequest();
     SaveLanguageChoice();
+    SaveAgeChoice();
+    SaveCreateMaxPingChoice();
     PollUpdateNotice();
     PollOnlineNotice();
+    PollRetailUpnp();
+    doa4::rpo::live::PollFriends();
+    {
+      const bool p2p_now = InOnlineSession();
+      if (p2p_now != last_p2p_session_active_) {
+        last_p2p_session_active_ = p2p_now;
+        doa4::rpo::live::SetP2pSessionActive(p2p_now);
+      }
+    }
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
     const bool ready_changed = ready_now != ready_hud_active_;
     ready_hud_active_ = ready_now;
-    if (RefreshMatchBox() || ready_changed) UpdateNetOverlay();
+    const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
+    const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
+    friend_toast_active_ = friend_toast_now;
+    const bool fight_conn_now = doa4::rpo::fight_conn_hud::Published(ReadyNowMs()).HasVisible();
+    const bool fight_conn_changed = fight_conn_now != fight_conn_hud_active_;
+    fight_conn_hud_active_ = fight_conn_now;
+    if (RefreshMatchBox() || ready_changed || friend_toast_changed || fight_conn_changed) UpdateNetOverlay();
+    SyncOnlineChat();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -2269,6 +2964,46 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  // DOA ONLINE router port mapping (UPnP / PCP / NAT-PMP on Slot::kRetail): opens the room carrier's UDP port (default
+  // 7240) so symmetric-NAT / tethered peers can reach this host's direct port-learning path even behind port-restricted
+  // home routers. Runs asynchronously on np_upnp's shared worker independently of Private Lobby's Slot::kLobby mapping.
+  void StartRetailUpnp() {
+    if (session_) return;
+    const uint16_t port = doa4::rpo::live::CarrierPublicPort();
+    if (port == 0) return;
+    const doa4::np::net::Config nc = NetConfig();
+    if (!nc.upnp) {
+      REXLOG_INFO("[doa4][RPO] router: UPnP/PCP/NAT-PMP off (netplay_upnp=false)");
+      return;
+    }
+    doa4::np::upnp::MapAsync(port, doa4::np::portmap::MethodsFor(true, nc.portmap), doa4::np::upnp::Slot::kRetail);
+    rpo_upnp_started_ = true;
+    rpo_upnp_port_ = port;
+    REXLOG_INFO("[doa4][RPO] router: asking router to open UDP {} (UPnP / PCP / NAT-PMP)", port);
+  }
+
+  void PollRetailUpnp() {
+    if (!rpo_upnp_started_) return;
+    const uint64_t now = ReadyNowMs();
+    if (rpo_upnp_next_poll_ms_ != 0 && now < rpo_upnp_next_poll_ms_) return;
+    rpo_upnp_next_poll_ms_ = now + 1000;
+    const doa4::np::upnp::Result r = doa4::np::upnp::Get(doa4::np::upnp::Slot::kRetail);
+    if (r.lost != rpo_upnp_lost_seen_) {
+      rpo_upnp_lost_seen_ = r.lost;
+      REXLOG_INFO("[doa4][RPO] router: {}", r.message);
+      doa4::rp::LogLine("rpo router: " + r.message);
+    }
+    if (r.state == doa4::np::upnp::State::kOk || r.state == doa4::np::upnp::State::kFailed) {
+      const RetailUpnpSeen seen{r.state, r.method, r.external_port, r.behind_router};
+      if (!rpo_upnp_logged_ || seen != rpo_upnp_seen_) {
+        rpo_upnp_logged_ = true;
+        rpo_upnp_seen_ = seen;
+        REXLOG_INFO("[doa4][RPO] router: {}", r.message);
+        doa4::rp::LogLine("rpo router: " + r.message);
+      }
+    }
+  }
+
   void PaintOverlayDuringHold() {
     const bool needs = net_overlay_ && net_overlay_->NeedsPaint(NetOverlayContent());
     if (!overlay_hold_.Tick(needs, GpuSwaps())) return;
@@ -2295,6 +3030,42 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     REXLOG_INFO("[doa4][LANG] saved text {} subtitles {} (game options)", text, subtitles);
   }
 
+  void SaveAgeChoice() {
+    const std::optional<uint8_t> age = doa4::age_sync::TakePendingSave();
+    if (!age) return;
+    const std::string age_text = std::to_string(*age);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][AGE] age {} not saved (a session process never saves)", age_text);
+      return;
+    }
+    const std::string error =
+        doa4::SaveTomlKeys(ConfigPath(), {{"doa4_bust_age_on", "true"}, {"doa4_bust_age", age_text}});
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][AGE] age {} not saved: {}", age_text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("doa4_bust_age_on", "true");
+    rex::cvar::SetFlagByName("doa4_bust_age", age_text);
+    REXLOG_INFO("[doa4][AGE] saved doa4_bust_age_on = true, doa4_bust_age = {} (game options)", age_text);
+  }
+
+  void SaveCreateMaxPingChoice() {
+    const std::optional<uint16_t> max_ping = doa4::rpo::max_ping_hooks::TakePendingMaxPingSave();
+    if (!max_ping) return;
+    const std::string text = std::to_string(*max_ping);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][RPO] online_create_max_ping {} not saved (a session process never saves)", text);
+      return;
+    }
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "online_create_max_ping", text);
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][RPO] online_create_max_ping {} not saved: {}", text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("online_create_max_ping", text);
+    REXLOG_INFO("[doa4][RPO] saved online_create_max_ping = {}", text);
+  }
+
   void PollExtrasRequest() {
     static const char* const path = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST");
     if (!path || !path[0]) return;
@@ -2317,6 +3088,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!ui || !ui->HasWindow()) return;
     doa4::display::CursorInputs in;
     in.focused = ui->IsFocused();
+    if (freecam_rmb_down_) return;
     in.menu_open = menu_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = ui->IsAnyOverlayVisible();
@@ -2344,6 +3116,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const std::optional<uint32_t> loaded = doa4::unlocks::FindLoadedRecord(guest_);
     if (!loaded) return;
     if (int n = doa4::unlocks::ClampCostumeCounts(guest_, *loaded)) {
+#if defined(DOA4_ROLLBACK)
+      // T15g fix 1 F4 (review W-M1): a UI-thread guest write at a wall-clock moment, outside the cut's discipline (its
+      // announce cannot hold on an unparked thread): the window is marked changed, after the write, so no load crosses
+      // it. The clamp and the raise write only on a change (doa4_unlocks.cpp), so no compare here. A write racing an
+      // in-flight Load is not prevented (offline play or DOA4_EXTRAS_REQUEST only; loads only by DOA4_RB_LOAD_SMOKE).
+      doa4::rb::NoteWindowChanged();
+#endif
       REXLOG_INFO("[doa4][EXTRAS] {} costume count(s) above the maximum lowered", n);
     }
     if (!doa4::unlocks::FindProfile(guest_)) return;
@@ -2351,6 +3130,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (tweak.additions.empty() || !rex::cvar::Query<bool>(tweak.cvar)) continue;
       for (const doa4::tweaks::CostumeAddition& addition : tweak.additions) {
         if (doa4::unlocks::RaiseCostumes(guest_, *loaded, addition.character)) {
+#if defined(DOA4_ROLLBACK)
+          doa4::rb::NoteWindowChanged();  // T15g fix 1 F4: as the clamp's, after the write
+#endif
           REXLOG_INFO("[doa4][EXTRAS] {}: costumes raised to the maximum for charId {:#x}", tweak.cvar,
                       addition.character);
         }
@@ -2363,22 +3145,32 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (active_app_) active_app_->InvokeHotkey(bind_name);
     });
   }
-
   // Configures fonts, DOA4 hotkeys, photo service, UI/pad timers, and typing/guide listener (called from OnInit).
   void SetUpUiAndHotkeys() {
     if (!HasUIWindow()) return;
     rex::ui::IUISystem* ui = FindUI();
     doa4::AddMenuFont(&ui->GetFonts());
+    doa4::AddCostumeBadgeFont(&ui->GetFonts());
+    doa4::AddChatFont(&ui->GetFonts());
+    doa4::AddFrameDataFonts(&ui->GetFonts());
 
-    // Free F7 from the SDK's default achievements overlay bind so F7 belongs to DOA4's FPS counter.
+    // Move the SDK's default achievements overlay bind off F7 so F7 belongs to DOA4's FPS counter.
+    // Any explicit user rebind (including F7 or cleared "") is preserved or restored by ReapplySavedHotkeys().
     if (rex::cvar::Query<std::string>("ui.bind.achievements") == "F7") {
-      rex::cvar::SetFlagByName("ui.bind.achievements", "");
+      rex::cvar::SetFlagByName(
+          "ui.bind.achievements",
+          doa4::hotkeys::kHotkeys[doa4::hotkeys::kAchievements].default_key);
     }
 
     // Register all seven DOA4 port bind callbacks (also invoked by DOA4_TEST_HOTKEY).
     (void)PortBind("bind_doa4_diag", [this] { ToggleDiagOverlay(); });
     (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
     (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
+    (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
+    (void)PortBind("bind_doa4_frame_data", [this] { CycleFrameDataMode(); });
+    (void)PortBind("bind_doa4_freecam", [this] { ToggleFreeCam(); });
+    doa4::freecam::runtime::ReloadSettingsFromCvars();
+    doa4::freecam::runtime::SetPhotoCallback([this] { PostToUI([this] { TakePhoto(); }); });
     (void)PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
@@ -2399,7 +3191,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       ToggleMenu();
     });
     (void)PortBind("bind_doa4_fullscreen", [this] {
-      if (setup_ || !HasUIWindow()) return;
+      if (setup_ || portable_dialog_ || !HasUIWindow()) return;
       const std::string error = ApplyScreenMode(std::nullopt);
       if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
     });
@@ -2409,10 +3201,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         {"doa4_diag", {rex::VirtualKey::kF6}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_diag"); }},
         {"doa4_netstats", {rex::VirtualKey::kF9}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_netstats"); }},
         {"doa4_fps", {rex::VirtualKey::kF7}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fps"); }},
+        {"doa4_hitboxes", {rex::VirtualKey::kF10}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_hitboxes"); }},
+        {"doa4_frame_data", {rex::VirtualKey::kF2}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_frame_data"); }},
         {"doa4_audiomark", {rex::VirtualKey::kF8}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_audiomark"); }},
         {"doa4_menu", {rex::VirtualKey::kEscape}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_menu"); }},
         {"doa4_fullscreen", {rex::VirtualKey::kF11}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fullscreen"); }},
         {"doa4_photo", {rex::VirtualKey::kF12}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_photo"); }},
+        {"doa4_freecam", {rex::VirtualKey::kF1}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_freecam"); }},
     };
     if (auto added = ui->AddOverlays(kDoa4Overlays); !added) {
       REXLOG_WARN("[doa4][UI] AddOverlays failed: {}", added.error().message);
@@ -2420,18 +3215,28 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     const char* diag_env = std::getenv("DOA4_DIAG_OVERLAY");
     if (diag_env && diag_env[0] == '1') ToggleDiagOverlay();
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes") && guest_ready_) {
+      SetHitboxOverlay(true);
+    }
+    doa4::frame_data::runtime::SetTintEnabled(rex::cvar::Query<bool>("doa4_frame_data_tint"));
+    if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+        fd_mode != doa4::frame_data::DisplayMode::kOff && guest_ready_) {
+      SetFrameDataMode(fd_mode);
+    }
 
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
     running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
     saved_frame_rate_ = running_frame_rate_;
+    running_force_1x_msaa_ = rex::cvar::Query<bool>("force_1x_msaa");
+    saved_force_1x_msaa_ = running_force_1x_msaa_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
     REXLOG_INFO("[doa4][UI] resolution_scale {} fullscreen {} swap_post_effect {} "
-                "anisotropic_override {}",
+                "anisotropic_override {} force_1x_msaa {}",
                 running_scale_, rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
-                rex::cvar::Query<int32_t>("anisotropic_override"));
+                rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_);
 
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
@@ -2497,9 +3302,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return REX_INTERFACE(rex::netplay::IHidTitleControl);
   }
 
-  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, and the test switches.
+  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, Free Camera pad input, and the test switches.
   void PadTick() {
     if (menu_tick_stop_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     rex::netplay::IHidTitleControl* hid = HidControl();
     if (hid) {
       rex::ui::IUISystem* ui = FindUI();
@@ -2507,6 +3313,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const bool listening = menu_ && menu_->Listening();
       const bool hold_back = listening || back_listened_;
       back_listened_ = listening;
+      std::array<bool, 4> slot_input_down{};
+      bool exit_hold_changed = false;
       for (int slot = 0; slot < 4; ++slot) {
         const rex::netplay::RawPadReading raw = hid->GetRawPadState(uint32_t(slot));
         if (close_hold_.Holds(slot)) {
@@ -2520,11 +3328,33 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             REXLOG_INFO("[doa4][UI] pad slot {} live again after the menu closed", slot);
           }
         }
-        if (raw.status == rex::netplay::RawPadStatus::kBusy) continue;
+        if (raw.status == rex::netplay::RawPadStatus::kBusy) {
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/false);
+          slot_input_down[slot] = freecam_last_pad_down_[slot];
+          if (freecam_exit_hold_[slot] > 0) {
+            if (--freecam_exit_hold_[slot] == 0) exit_hold_changed = true;
+          }
+          continue;
+        }
         if (raw.status != rex::netplay::RawPadStatus::kOk) {
           guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
           back_watch_[slot] = doa4::pad_menu::GuideWatch{};
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/true);
+          freecam_last_pad_down_[slot] = false;
+          if (freecam_exit_hold_[slot] > 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
           continue;
+        }
+        const bool down_now = raw.state.buttons != 0 || raw.state.left_trigger > 30 || raw.state.right_trigger > 30;
+        slot_input_down[slot] = down_now;
+        freecam_last_pad_down_[slot] = down_now;
+        if (freecam_exit_hold_[slot] > 0) {
+          if (!down_now || --freecam_exit_hold_[slot] == 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
         }
         const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
         if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
@@ -2539,12 +3369,39 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           REXLOG_INFO("[doa4][UI] pad slot {} Back: closing the menu", slot);
           GuideToggle(slot);
         }
+        const rex::hid::PadCalibration cal = hid->GetPadCalibration(static_cast<uint32_t>(slot));
+        const rex::hid::StickAxes fc_left =
+            rex::hid::ApplyStickCalibration(cal.left, raw.state.thumb_lx, raw.state.thumb_ly);
+        const rex::hid::StickAxes fc_right =
+            rex::hid::ApplyStickCalibration(cal.right, raw.state.thumb_rx, raw.state.thumb_ry);
+        doa4::freecam::runtime::FeedPadSample(slot, raw.state.buttons, raw.state.left_trigger,
+                                              raw.state.right_trigger, fc_left.x, fc_left.y,
+                                              fc_right.x, fc_right.y, focus);
+      }
+      const bool freecam_now = doa4::freecam::runtime::Active();
+      if (freecam_now != freecam_was_active_) {
+        if (freecam_was_active_ && !freecam_now) {
+          for (int slot = 0; slot < 4; ++slot) {
+            if (slot_input_down[slot]) {
+              freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
+            }
+          }
+          SetFreeCamMouseLock(false);
+        }
+        freecam_was_active_ = freecam_now;
+        PublishCloseHold();
+      } else if (exit_hold_changed) {
+        PublishCloseHold();
       }
     }
+    SyncFreeCamOverlay();
     TestSwitchTick(hid);
   }
 
-  void GuideToggle(int slot) { ToggleMenu(slot); }
+  void GuideToggle(int slot) {
+    if (chat_typing_.load(std::memory_order_acquire)) return;
+    ToggleMenu(slot);
+  }
 
   void SetUpTestSwitches() {
     if (test_dir_.empty()) return;
@@ -2901,7 +3758,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
-    if (setup_) return;  // the setup screen is up: nothing else to show yet
+    if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
     if (menu_) {
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
@@ -2918,6 +3775,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.saved_scale = &saved_scale_;
     host.running_frame_rate = running_frame_rate_;
     host.saved_frame_rate = &saved_frame_rate_;
+    host.running_force_1x_msaa = running_force_1x_msaa_;
+    host.saved_force_1x_msaa = &saved_force_1x_msaa_;
     host.running_speakers = running_speakers_;
     host.saved_speakers = &saved_speakers_;
     host.hid = [] { return HidControl(); };
@@ -2962,9 +3821,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa2u_import = EnsureDoa2uFlow();
     host.doa2u_lobby = Doa2uLobby();
     host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };
+    host.doa3_import = EnsureDoa3Flow();
+    host.doa3_lobby = Doa2uLobby();
+    host.doa3_import_info = [this] { return Doa3MenuInfo(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
+    host.set_hitboxes = [this](bool on) { SetHitboxOverlay(on); };
+    host.set_frame_data = [this](doa4::frame_data::DisplayMode m) { SetFrameDataMode(m); };
+    host.set_frame_data_tint = [](bool on) { doa4::frame_data::runtime::SetTintEnabled(on); };
     host.exclusive_modes = &exclusive_modes_;
     host.refuse = [this](std::string_view action, std::string* status) {
       return doa4::online_view::Refuse(doa4::online_view::Control::kExtras, SessionLocked(), action, status,
@@ -2998,12 +3863,142 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       UpdateNetOverlay();
     };
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
+    host.friends.state = [this]() -> doa4::friends_view::In {
+      doa4::rpo::live::PollFriends();
+      doa4::friends_view::In in;
+      in.rpo_online = doa4::rpo::live::Online();
+      in.current_sid = doa4::rpo::live::CurrentSid();
+      in.in_rpo_room = (in.current_sid != 0);
+      in.current_room_has_open_slot = doa4::rpo::live::CurrentRoomHasOpenSlot();
+      in.in_p2p_session = InOnlineSession();
+      in.in_rpo_match =
+          doa4::rpo::live::InOnlineMatch() || (in.in_rpo_room && doa4::rpo::match::PublishedBox().has_value());
+      in.snap = doa4::rpo::live::FriendsSnapshot();
+      for (const doa4::rpo::live::RoomMemberQuickAdd& m : doa4::rpo::live::CurrentRoomNonFriends()) {
+        in.current_room_non_friends.push_back(
+            doa4::friends_view::RoomMemberInfo{m.number, m.xuid, m.name, m.relation});
+      }
+      return in;
+    };
+    host.friends.search = [](const std::string& prefix) { doa4::rpo::live::FriendsSearch(prefix); };
+    host.friends.request_by_name = [](const std::string& name) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionReqByName, 0, name);
+    };
+    host.friends.request_by_number = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionReqByNum, num, "");
+    };
+    host.friends.accept = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionAccept, num, "");
+    };
+    host.friends.decline = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionDecline, num, "");
+    };
+    host.friends.cancel = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionCancel, num, "");
+    };
+    host.friends.remove = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionRemove, num, "");
+    };
+    host.friends.accept_all = [] { doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionAcceptAll, 0, ""); };
+    host.friends.decline_all = [] { doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionDeclineAll, 0, ""); };
+    host.friends.invite = [](uint32_t num, const std::string& name) { doa4::rpo::live::FriendsInvite(num, name); };
+    host.friends.invite_all = [] { doa4::rpo::live::FriendsInvite(0, ""); };
+    host.friends.join_room = [this](uint64_t sid, uint64_t inviter_xuid) {
+      doa4::rpo::live::FriendsBeginJoin(sid, inviter_xuid, InOnlineSession(), [this] {
+        if (!net_closing_.load(std::memory_order_acquire)) {
+          PostToUI([this] { CloseMenu(CloseRoute::kMenuControl); });
+        }
+      });
+    };
+    host.friends.dismiss_invite = [](uint64_t sid) { doa4::rpo::live::FriendsDismissInvite(sid); };
+    host.friends.set_privacy = [](bool appear_offline, bool invite_only) {
+      doa4::rpo::live::FriendsSetPrivacy(appear_offline, invite_only);
+    };
+    host.friends.notice_prefs_changed = [](bool notices_on, bool online_notices_on) {
+      doa4::rpo::live::SetFriendNoticePrefs(notices_on, online_notices_on);
+    };
+    host.list_achievements = []() -> std::optional<std::vector<doa4::achievements::Item>> {
+      rex::kernel::TitleRuntime* rt = REX_RUNTIME();
+      if (!rt || !rt->IsLoaded()) return std::nullopt;
+      const rex::xam::IAchievementManager& mgr = rt->GetAchievementManager();
+      std::vector<doa4::achievements::Item> out;
+      const auto catalog = mgr.ListAchievements();
+      out.reserve(catalog.size());
+      for (const rex::Achievement& a : catalog) {
+        const bool unlocked = mgr.IsUnlocked(a.id);
+        out.push_back(doa4::achievements::Item{
+            a.id,
+            a.image_id,
+            a.gamerscore,
+            unlocked,
+            a.label,
+            unlocked ? a.description : a.unachieved_description,
+        });
+      }
+      return out;
+    };
+    host.load_achievement_icon = [](uint32_t image_id) -> std::vector<uint8_t> {
+      if (image_id == 0) return {};
+      rex::kernel::TitleRuntime* rt = REX_RUNTIME();
+      if (!rt || !rt->IsLoaded()) return {};
+      for (const rex::Achievement& a : rt->GetAchievementManager().ListAchievements()) {
+        if (a.image_id != image_id || a.icon_path.empty()) continue;
+        std::ifstream f(a.icon_path, std::ios::binary);
+        if (!f) break;
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+      }
+      const std::unique_ptr<rex::filesystem::IXDBFTitleData> db = rt->GetTitleXDBF();
+      if (!db || !db->IsValid()) return {};
+      const rex::filesystem::XDBFBlock block =
+          db->GetEntry(rex::filesystem::XDBFSection::kImage, static_cast<rex::u64>(image_id));
+      if (!block || block.size == 0) return {};
+      return std::vector<uint8_t>(block.buffer, block.buffer + block.size);
+    };
+    host.exe_dir = ExeFolder();
     host.game_files = game_files_;
     host.game_files_from_command_line = game_files_from_command_line_;
     host.user_data = UserData();
+    host.user_data_from_command_line = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
     host.change_game_files = [this] { ChangeGameFiles(); };
+    {
+      doa4::portable::MergePlanInputs pin;
+      pin.exe_dir = host.exe_dir;
+      pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+      pin.user_data = host.user_data;
+      pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+      pin.game_files = host.game_files;
+      pin.game_files_from_cli = host.game_files_from_command_line;
+      pin.prompt_done = false;
+      pin.merge_pending = true;
+      pin.suppressed = (doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                        std::getenv("DOA4_NP") != nullptr ||
+                        std::getenv("DOA4_SETUP_TEST") != nullptr);
+      pin.measure_sizes = false;
+      host.can_move_portable = doa4::portable::PlanMerge(pin).should_prompt_at_startup;
+    }
+    host.move_portable = [this]() -> std::string {
+      const std::string save_err =
+          doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "true");
+      if (!save_err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not save doa4_portable_merge_pending: {}", save_err);
+        return "Could not save settings: " + save_err;
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "true");
+      std::string err;
+      if (!RelaunchGame(nullptr, false, &err)) {
+        REXLOG_ERROR("[doa4][PORTABLE] relaunch for portable merge failed: {}", err);
+        (void)doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+        rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        return "Restart failed (" + err + ").";
+      }
+      REXLOG_INFO("[doa4][PORTABLE] restarting into portable folder merge screen");
+      rex::app::RequestShutdown(0);
+      return {};
+    };
     menu_.Attach(ui, std::make_unique<doa4::MenuDialog>(ui, std::move(host)));
     menu_open_.store(true, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(true);
+    SetFreeCamMouseLock(false);
     if (pad_slot) {
       REXLOG_INFO("[doa4][UI] menu opened (Guide, pad slot {})", *pad_slot);
     } else {
@@ -3037,6 +4032,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     menu_open_.store(false, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(false);
     menu_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
@@ -3047,8 +4043,244 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void PublishCloseHold() {
     if (rex::netplay::IHidTitleControl* hid = HidControl()) {
-      for (int s = 0; s < 4; ++s) hid->SetUserNeutralHold(uint32_t(s), close_hold_.Holds(s));
+      const bool fc = doa4::freecam::runtime::Active();
+      for (int s = 0; s < 4; ++s) {
+        hid->SetUserNeutralHold(uint32_t(s), close_hold_.Holds(s) || freecam_exit_hold_[s] > 0 || fc);
+      }
     }
+  }
+
+  void SetFreeCamMouseLock(bool locked) {
+    if (locked == freecam_rmb_down_) return;
+    freecam_rmb_down_ = locked;
+    if (!locked) {
+      freecam_has_mouse_pos_ = false;
+      cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
+      if (rex::hid::IInputSystem* input = Input()) {
+        input->SetPointerMode(rex::PointerMode::kFree);
+      }
+      UpdateCursor();
+      return;
+    }
+    if (rex::hid::IInputSystem* input = Input()) {
+      input->SetPointerMode(rex::PointerMode::kLocked);
+    }
+  }
+
+  void ToggleFreeCam() {
+    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
+    (void)doa4::freecam::runtime::ToggleFromHotkey();
+    if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
+    PublishCloseHold();
+    SyncFreeCamOverlay();
+  }
+
+  void SyncFreeCamOverlay() {
+    const auto snap = doa4::freecam::runtime::GetHudSnapshot();
+    const bool want = snap.active && snap.hud_visible && !menu_open_.load(std::memory_order_acquire) && HasUIWindow();
+    if (!want) {
+      if (freecam_overlay_) freecam_overlay_.Reset();
+      return;
+    }
+    if (!freecam_overlay_) {
+      if (rex::ui::IUISystem* ui = FindUI()) {
+        freecam_overlay_.Attach(ui, std::make_unique<doa4::FreeCamOverlayDialog>(ui));
+      }
+    }
+  }
+
+  bool AreArrowKeysUsedByController() const {
+    if (!CachedMnkMode()) return false;
+    static constexpr const char* kControllerKeybindCvars[] = {
+        "keybind_a",           "keybind_b",           "keybind_x",           "keybind_y",
+        "keybind_left_shoulder", "keybind_right_shoulder", "keybind_left_trigger", "keybind_right_trigger",
+        "keybind_back",        "keybind_start",       "keybind_guide",
+        "keybind_lstick_press", "keybind_rstick_press",
+        "keybind_dpad_up",     "keybind_dpad_down",   "keybind_dpad_left",   "keybind_dpad_right",
+        "keybind_lstick_up",   "keybind_lstick_down", "keybind_lstick_left", "keybind_lstick_right",
+        "keybind_rstick_up",   "keybind_rstick_down", "keybind_rstick_left", "keybind_rstick_right",
+    };
+    for (const char* cvar : kControllerKeybindCvars) {
+      if (doa4::online_chat::KeybindUsesArrow(rex::cvar::Query<std::string>(cvar))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  doa4::ChatOverlayState StepOnlineChatState() {
+    namespace oc = doa4::online_chat;
+    const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
+    const bool typing = chat_typing_.load(std::memory_order_acquire);
+
+    const int64_t now_ms = int64_t(ReadyNowMs());
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+    const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
+
+    bool had_fight_input = false;
+    bool back_pressed = false;
+    if (snap.in_room && !typing && !always_hide) {
+      if (rex::hid::IInputSystem* input = Input()) {
+        if (const auto reading = input->GetState(0)) {
+          const auto& gp = reading->state;
+          const bool back_down = (gp.buttons & rex::hid::kPadBack) != 0;
+          back_pressed = back_down && !chat_prev_back_down_;
+          chat_prev_back_down_ = back_down;
+          if (snap.is_fighter && chat_fighter_peek_active_) {
+            had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
+                                                   gp.thumb_ly, gp.thumb_rx, gp.thumb_ry);
+          }
+        }
+      }
+    } else {
+      chat_prev_back_down_ = false;
+    }
+
+    const bool scroll_activity = chat_scroll_activity_;
+    chat_scroll_activity_ = false;
+
+    // If an opponent toast is currently visible when Back is pressed, Back dismisses the toast
+    // instead of toggling the full chat log open on the same press.
+    const bool dismiss_toast = back_pressed && chat_toast_visible_;
+
+    oc::VisibilityInputs vin;
+    vin.now_ms = now_ms;
+    vin.in_room = snap.in_room;
+    vin.in_lobby_scene = snap.in_lobby_scene;
+    vin.is_fighter = snap.is_fighter;
+    vin.in_active_fight = snap.in_active_fight;
+    vin.always_show = always_show;
+    vin.always_hide = always_hide;
+    vin.typing = typing;
+    vin.latest_message_seq = snap.message_seq;
+    vin.has_messages = !snap.messages.empty();
+    vin.had_fight_input = had_fight_input;
+    vin.had_scroll_activity = scroll_activity;
+    vin.toggle_back = back_pressed && !dismiss_toast;
+
+    const oc::VisibilityOutput vout = chat_vis_.Step(vin);
+    chat_fighter_peek_active_ = vout.fighter_peek_active;
+
+    // Fighter message toast: on character/stage select shows both spectators and opponents;
+    // during an active fight shows only opponent messages (no full chat box / spectator clutter).
+    oc::FightToastInputs tin;
+    tin.now_ms = now_ms;
+    tin.active = snap.in_room && !snap.in_lobby_scene && (snap.is_fighter || snap.in_active_fight) && !always_show &&
+                 !always_hide && !typing && !vout.visible;
+    tin.allow_all_senders = snap.is_fighter && !snap.in_active_fight;
+    tin.dismiss_now = back_pressed;
+    tin.message_seq = snap.message_seq;
+    tin.messages = &snap.messages;
+    tin.opponent_xuids = &snap.opponent_xuids;
+    tin.opponent_names = &snap.opponent_names;
+    const oc::FightToastOutput tout = chat_fight_toast_.Step(tin);
+    chat_toast_visible_ = tout.visible;
+
+    doa4::ChatOverlayState st;
+    st.eligible = vout.eligible;
+    st.typing = typing;
+    st.pinned_open = vout.pinned_open;
+    st.top_left = vout.top_left;
+    st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
+    st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
+    const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+    st.close_key_name = close_key;
+    st.close_key_label = close_key.empty() ? "" : doa4::hotkeys::KeyText(close_key);
+    st.message_seq = snap.message_seq;
+    if (vout.visible) {
+      st.visible = true;
+      st.toast_only = false;
+      st.alpha = vout.alpha;
+      st.messages = snap.messages;
+    } else if (tout.visible) {
+      st.visible = true;
+      st.toast_only = true;
+      st.alpha = tout.alpha;
+      st.messages = tout.messages;
+    } else {
+      st.visible = false;
+      st.toast_only = false;
+      st.alpha = 0.0f;
+    }
+    st.sender_colors.reserve(st.messages.size());
+    for (const oc::ChatMessage& m : st.messages) {
+      st.sender_colors.push_back(chat_sender_colors_.ColorFor(m.sender));
+    }
+    return st;
+  }
+
+  void EnsureChatOverlayAttached() {
+    if (chat_overlay_ || !HasUIWindow()) return;
+    if (rex::ui::IUISystem* ui = FindUI()) {
+      chat_overlay_.Attach(
+          ui, std::make_unique<doa4::ChatOverlayDialog>(
+                  ui, [this] { return StepOnlineChatState(); },
+                  [](std::string msg) { (void)doa4::rpo::chat::QueueOutgoingMessage(msg); },
+                  [this] {
+                    // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
+                    if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                      chat_opening_char_.Disarm();
+                      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+                      PostToUI([this] {
+                        if (!chat_typing_.load(std::memory_order_acquire)) {
+                          if (chat_overlay_) chat_overlay_->EndTyping();
+                          chat_input_guard_.Reset();
+                        }
+                      });
+                    }
+                  },
+                  [this](uint32_t ch) { return chat_opening_char_.ConsumeChar(ch, int64_t(ReadyNowMs())); },
+                  [this] { chat_scroll_activity_ = true; }));
+    }
+  }
+
+  void OpenOnlineChatTyping(std::string_view open_key) {
+    if (!HasUIWindow() || chat_typing_.load(std::memory_order_acquire)) return;
+    chat_opening_char_.Arm(open_key, int64_t(ReadyNowMs()));
+    chat_typing_.store(true, std::memory_order_release);
+    EnsureChatOverlayAttached();
+    if (chat_overlay_) chat_overlay_->BeginTyping();
+    if (!chat_input_guard_) {
+      if (rex::ui::IUISystem* ui = FindUI()) {
+        chat_input_guard_.Attach(ui, std::make_unique<doa4::ChatInputGuardDialog>(ui));
+      }
+    }
+  }
+
+  void CloseOnlineChatTyping() {
+    chat_opening_char_.Disarm();
+    const bool was_typing = chat_typing_.exchange(false, std::memory_order_acq_rel);
+    if (chat_overlay_) chat_overlay_->EndTyping();
+    if (was_typing) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    chat_input_guard_.Reset();
+  }
+
+  void SyncOnlineChat() {
+    if (!guest_ready_ || !HasUIWindow()) {
+      CloseOnlineChatTyping();
+      chat_overlay_.Reset();
+      return;
+    }
+    const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
+    const bool menu_or_setup =
+        menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+    if (!snap.in_room) {
+      chat_sender_colors_.Reset();
+    }
+    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || menu_or_setup || always_hide)) {
+      CloseOnlineChatTyping();
+    }
+    const doa4::ChatOverlayState st = StepOnlineChatState();
+    const bool want = (st.visible || chat_typing_.load(std::memory_order_acquire)) && !menu_or_setup;
+    if (!want) {
+      if (chat_overlay_) chat_overlay_.Reset();
+      return;
+    }
+    EnsureChatOverlayAttached();
   }
 
   void ToggleDiagOverlay() {
@@ -3062,6 +4294,73 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       diag_overlay_.Attach(ui, std::make_unique<doa4::DiagOverlayDialog>(ui));
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog attached");
     }
+  }
+
+  void SetCostumeFilterOverlay(bool enabled) {
+    if (!enabled) {
+      costume_filter_overlay_.Reset();
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!costume_filter_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      costume_filter_overlay_.Attach(ui, std::make_unique<doa4::CostumeFilterOverlayDialog>(ui));
+    }
+  }
+
+  void SetHitboxOverlay(bool enabled) {
+    if (!enabled) {
+      if (hitbox_overlay_) {
+        hitbox_overlay_.Reset();
+        REXLOG_INFO("[doa4][UI] HitboxOverlayDialog closed");
+      }
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!hitbox_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      hitbox_overlay_.Attach(ui, std::make_unique<doa4::HitboxOverlayDialog>(ui, &guest_));
+      REXLOG_INFO("[doa4][UI] HitboxOverlayDialog attached");
+    }
+  }
+
+  // F10: live hitboxes/hurtboxes overlay (in memory only; the Game tab checkbox saves the setting).
+  void ToggleHitboxOverlay() {
+    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    const bool now = !rex::cvar::Query<bool>("doa4_show_hitboxes");
+    rex::cvar::SetFlagByName("doa4_show_hitboxes", now ? "true" : "false");
+    SetHitboxOverlay(now);
+    REXLOG_INFO("[doa4][UI] F10: hitbox overlay {}", now ? "on" : "off");
+  }
+
+  void SetFrameDataMode(doa4::frame_data::DisplayMode mode) {
+    if (mode == doa4::frame_data::DisplayMode::kOff) {
+      doa4::frame_data::runtime::SetMode(doa4::frame_data::DisplayMode::kOff);
+      if (frame_data_overlay_) {
+        frame_data_overlay_.Reset();
+        REXLOG_INFO("[doa4][UI] FrameDataOverlayDialog closed");
+      }
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    doa4::frame_data::runtime::SetMode(mode);
+    if (!frame_data_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      frame_data_overlay_.Attach(ui, std::make_unique<doa4::FrameDataOverlayDialog>(ui));
+      REXLOG_INFO("[doa4][UI] FrameDataOverlayDialog attached (mode={})",
+                  doa4::frame_data::DisplayModeName(mode));
+    }
+  }
+
+  // F2: cycle live Tekken 8-style frame data overlay Off -> Simple -> Detailed -> Off (in memory only;
+  // the Game tab dropdown saves the setting).
+  void CycleFrameDataMode() {
+    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    const auto cur = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+    const auto next = doa4::frame_data::NextDisplayMode(cur);
+    rex::cvar::SetFlagByName("doa4_frame_data", doa4::frame_data::DisplayModeName(next));
+    SetFrameDataMode(next);
+    REXLOG_INFO("[doa4][UI] F2: frame data overlay {}", doa4::frame_data::DisplayModeName(next));
   }
 
   void NoteSessionLocalSave(std::string_view key, std::string_view value_literal) {
@@ -3149,6 +4448,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   inline static DeadOrAlive4App* active_app_ = nullptr;
   bool needs_setup_ = false;
   bool had_handoff_ = false;
+  bool after_session_ = false;
   bool stopped_once_ = false;
   doa4::gamefiles::UserDataSource user_data_source_ = doa4::gamefiles::UserDataSource::kDefault;
   std::optional<doa4::np::handoff::Handoff> pending_handoff_;
@@ -3178,8 +4478,24 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int update_title_lines_ = 0;
   bool update_notice_shown_ = false;
   bool online_notice_up_ = false;
+  bool rpo_upnp_started_ = false;
+  bool rpo_upnp_logged_ = false;
+  uint16_t rpo_upnp_port_ = 0;
+  uint32_t rpo_upnp_lost_seen_ = 0;
+  uint64_t rpo_upnp_next_poll_ms_ = 0;
+  struct RetailUpnpSeen {
+    doa4::np::upnp::State state = doa4::np::upnp::State::kIdle;
+    doa4::np::upnp::Method method = doa4::np::upnp::Method::kNone;
+    uint16_t external_port = 0;
+    bool behind_router = false;
+    bool operator==(const RetailUpnpSeen&) const = default;
+  };
+  RetailUpnpSeen rpo_upnp_seen_;
 
   ManagedDialog<doa4::SetupDialog> setup_;
+  ManagedDialog<doa4::PortableDialog> portable_dialog_;
+  bool used_legacy_fallback_ = false;
+  std::vector<std::string> portable_cleanup_notes_;
   std::unique_ptr<doa4::suits_import::Flow> suits_flow_;
   std::thread suits_worker_;
   std::unique_ptr<doa4::suits_import::Flow> menu_suits_flow_;
@@ -3190,6 +4506,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool doa2u_notes_ready_ = false;
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::vector<std::string> doa2u_cleanup_notes_;
+  std::unique_ptr<doa4::doa3_import::Flow> doa3_flow_;
+  std::thread doa3_worker_;
+  bool doa3_notes_ready_ = false;
+  doa4::MenuHost::Doa3ImportInfo doa3_info_;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;
   std::atomic<bool> setup_test_tick_stop_{false};
@@ -3198,6 +4518,28 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::filesystem::path user_data_;
   bool game_files_from_command_line_ = false;
   ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
+  ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
+  ManagedDialog<doa4::FrameDataOverlayDialog> frame_data_overlay_;
+  ManagedDialog<doa4::CostumeFilterOverlayDialog> costume_filter_overlay_;
+  ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
+  ManagedDialog<doa4::ChatOverlayDialog> chat_overlay_;
+  ManagedDialog<doa4::ChatInputGuardDialog> chat_input_guard_;
+  std::atomic<bool> chat_typing_{false};
+  bool chat_fighter_peek_active_ = false;
+  bool chat_scroll_activity_ = false;
+  bool chat_prev_back_down_ = false;
+  bool chat_toast_visible_ = false;
+  doa4::online_chat::ChatVisibilityState chat_vis_;
+  doa4::online_chat::FightToastState chat_fight_toast_;
+  doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
+  doa4::online_chat::SenderColorPalette chat_sender_colors_;
+  bool freecam_was_active_ = false;
+  bool freecam_rmb_down_ = false;
+  bool freecam_has_mouse_pos_ = false;
+  float freecam_last_mx_ = 0.0f;
+  float freecam_last_my_ = 0.0f;
+  std::array<bool, 4> freecam_last_pad_down_{};
+  std::array<int, 4> freecam_exit_hold_{};
   ManagedDialog<doa4::NetOverlay> net_overlay_;
   doa4::overlay_paint::HoldWatch overlay_hold_;
   std::atomic<bool> net_closing_{false};
@@ -3205,6 +4547,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::online_view::MatchBox match_box_;
   doa4::online_view::MatchBoxLog match_box_log_;
   bool ready_hud_active_ = false;
+  bool friend_toast_active_ = false;
+  bool fight_conn_hud_active_ = false;
+  bool last_p2p_session_active_ = false;
   static uint64_t ReadyNowMs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -3243,6 +4588,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int running_frame_rate_ = 60;
   int saved_frame_rate_ = 60;
+  bool running_force_1x_msaa_ = false;
+  bool saved_force_1x_msaa_ = false;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
   // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
@@ -3279,7 +4626,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::string suits_swap_problem_;
   std::string doa2u_swap_problem_;
   std::atomic<bool> doa2u_swap_done_{false};
+  std::string doa3_swap_problem_;
+  std::atomic<bool> doa3_swap_done_{false};
   std::string suits_checksum_;
+  // spr.afs as the title word and the button prompts serve it (SetUpLabels goes on top)
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;
   doa4::tweaks::ProtectFn protect_;
   doa4::ExtrasState extras_;
@@ -3325,7 +4675,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     } else if (doa4::colour_costumes::MustRefuse(kind_, colour.outcome)) {
       doa4::np::RefuseRun(doa4::colour_costumes::RefusalMessage(colour.outcome, colour.usable, colour.load_notes,
                                                                 colour.error, colour.retry_error, colour.test_unusable));
-    } else if (doa4::extras_copies::MustRefuseExtras(match_process, !extras_built_.chrtwo.empty(),
+    } else if (doa4::extras_copies::MustRefuseExtras(match_process, !extras_built_.Empty(),
                                                      colour.extras_installed)) {
       doa4::np::RefuseRun(doa4::extras_copies::ExtrasRefusalMessage(colour.extras_error));
     } else if (doa4::extras_copies::MustRefuseNotBuilt(match_process, extras_built_.selected, extras_built_.built)) {
@@ -3388,6 +4738,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!memory || !guest_ready_) {
       REXLOG_WARN("[doa4][SUITS] no guest memory or file system; swimsuits not loaded");
       doa2u_swap_done_ = true;
+      doa3_swap_done_ = true;
       return;
     }
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
@@ -3459,8 +4810,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_WARN("[doa4][DOA2U] the finished import could not be put in place: {}", why);
         doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
       }
+      const std::string doa3_why = doa4::doa3_import::CompleteSwapAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA3] {}", line); });
+      if (!doa3_why.empty()) {
+        REXLOG_WARN("[doa4][DOA3] the finished import could not be put in place: {}", doa3_why);
+        doa3_swap_problem_ = doa3_why;
+      }
     }
     doa2u_swap_done_ = true;  // whatever the outcome (plan-check S3: a DOA2U Start waits for this)
+    doa3_swap_done_ = true;   // whatever the outcome (a DOA3 Start waits for this)
     const SuitSession suit_state = session ? session_->suit_state : SuitSession::kNone;
     if (session) {
       REXLOG_INFO("[doa4][SUITS] session: the hand-off says swimsuits {}", doa4::np::rules::SuitSessionName(suit_state));
@@ -3545,12 +4903,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // and its Fail never see an extras failure (Decide(false, false, ...) is kFailed: an extras-only PC would be failed).
     // A match process whose X failed is refused on SetUpSuits' exit (MustRefuseExtras: its meta claims the copies).
     bool extras_installed = false;
-    if (!extras_built_.chrtwo.empty()) {
+    if (!extras_built_.Empty()) {
       std::map<std::string, std::vector<doa4::afs::Replacement>> x_entries =
           doa4::colour_costumes::Replacements(colours, guest_);  // empty unless colours.usable
       size_t x_colour_count = 0;
       for (const auto& [archive, list] : x_entries) x_colour_count += list.size();
-      x_entries["chrtwo.afs"] = extras_built_.chrtwo;  // the colours' key is avt.afs only (doa4_colour_costumes.h)
+      // the colours' key is avt.afs only (doa4_colour_costumes.h)
+      if (!extras_built_.chrtwo.empty()) x_entries["chrtwo.afs"] = extras_built_.chrtwo;
+      if (!extras_built_.chrthree.empty()) x_entries["chrthree.afs"] = extras_built_.chrthree;  // issue #24
       // First-read labels: the suits', the colours' when their entries are in, and one per built copy's two entries.
       auto x_labels = doa4::suits::EntryLabels(suits_status_, guest_);
       if (colours.usable) {
@@ -3559,8 +4919,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         }
       }
       for (const doa4::extras_copies::Costume& c : doa4::extras_copies::Costumes()) {
-        for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
-          if (r.entry == c.tpr_entry || r.entry == c.cat_entry) x_labels["chrtwo.afs"][r.entry] = c.label;
+        const char* archive = c.chrthree ? "chrthree.afs" : "chrtwo.afs";
+        for (const doa4::afs::Replacement& r : c.chrthree ? extras_built_.chrthree : extras_built_.chrtwo) {
+          if (r.entry == c.tpr_entry || r.entry == c.cat_entry) x_labels[archive][r.entry] = c.label;
         }
       }
       std::string x_error;
@@ -3573,8 +4934,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             doa4::colour_costumes::Decide(colours.usable, true, true, false);
         colour->outcome = outcome;  // kInstalled or kNotUsable: what the refusal on SetUpSuits' exit reads
         installed = std::move(x_overlays);
-        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs entries overlaid)", extras_built_.chrtwo.size() / 2,
-                    extras_built_.chrtwo.size());
+        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs, {} chrthree.afs entries overlaid)",
+                    extras_built_.Copies(), extras_built_.chrtwo.size(), extras_built_.chrthree.size());
         if (outcome == doa4::colour_costumes::InstallOutcome::kInstalled) {
           REXLOG_INFO("[doa4][COLOURS] installed: {} colour entries overlaid, beside {} swimsuits", x_colour_count,
                       suits_status_.suits.size());
@@ -3960,6 +5321,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     } else {
       loaded = lib::Load(UserData(), heads);
       for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
+      if (doa4::duplicate_costumes::Running()) {
+        const std::vector<std::string> hidden = doa4::duplicate_costumes::FilterOutfits(loaded.outfits);
+        std::string names;
+        for (size_t i = 0; i < hidden.size(); ++i) {
+          if (i) names += ", ";
+          names += hidden[i];
+        }
+        REXLOG_INFO("[doa4][DUPES] hidden {} duplicate imported outfits (DOA4 > DOA2U > DOA3){}{}",
+                    hidden.size(), names.empty() ? "" : ": ", names);
+      }
       if (colours.usable && !colour->test_unequal) {
         builtin = cc::LibraryEntries(colours);
         held = cc::Held(colours);
@@ -3995,6 +5366,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     uint32_t chrone_count = 0, second_table = 0, second_rows = 0;
     size_t holding = 0;  // appended entries that hold bytes
     std::map<uint32_t, std::string> appended_labels;
+    std::map<uint32_t, doa4::doa2u_props::AttachedPart> prop_parts;
+    std::vector<doa4::doa2u::PropSidecar> prop_sidecars;
     doa4::archive_grow::Grown moved;
     bool grew = false;
     if (listed) {
@@ -4017,6 +5390,73 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         for (size_t i = 0; i < appended.size(); ++i) {
           if (appended[i].data) ++holding;
           appended_labels[chrone_count + uint32_t(i)] = layout.UseLabel(i);  // from layout.uses[i] (DOA2U Task 6)
+        }
+        // Story Mode nunchuck virtual part-1 sidecars for DOA2U/DOA3 Ryu & Jann Lee outfits: appended AFTER
+        // Layout::NumberCount() so existing file numbers 1640..1640+N-1 never shift.
+        if (!vanilla) {
+          std::set<uint32_t> need_prop_chars;
+          for (const lib::Entry& e : layout.list) {
+            if (!e.outfit) continue;
+            if (!lib::IsDoa2uSource(e.costume.source) && !lib::IsDoa3Source(e.costume.source)) continue;
+            if (doa4::doa2u_props::NunchuckDonorForCharacter(e.costume.character)) {
+              need_prop_chars.insert(e.costume.character);
+            }
+          }
+          for (uint32_t chr : need_prop_chars) {
+            const auto donor = doa4::doa2u_props::NunchuckDonorForCharacter(chr);
+            if (!donor) continue;
+            const uint64_t next_file = 1640ull + appended.size();
+            const uint64_t next_entry = uint64_t(chrone_count) + appended.size();
+            if (next_file + 2 > 0xFFFFull || next_entry + 2 > doa4::afs::kCountLimit) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: archive entry limit reached", donor->label);
+              continue;
+            }
+            std::string prop_why;
+            const auto dtpr = doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->tpr_name, &prop_why);
+            const auto dcat = dtpr ? doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->cat_name, &prop_why)
+                                   : std::nullopt;
+            const auto sidecar = (dtpr && dcat)
+                                     ? doa4::doa2u_props::ExtractNunchuckSidecar(*dtpr, *dcat, &prop_why)
+                                     : std::nullopt;
+            if (!sidecar) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: {}", donor->label, prop_why);
+              continue;
+            }
+            const doa4::costumes::Split existing_split = doa4::costumes::ReadSplits(guest_)[chr];
+            const doa4::costumes::Split eff_split =
+                (existing_split.tpr != 0 || existing_split.cat != 0) ? existing_split : doa4::costumes::kPropPartSplit;
+            const uint64_t max_part_tpr =
+                eff_split.tpr < doa4::costumes::kWholeTpr ? doa4::costumes::kWholeTpr - eff_split.tpr : 0;
+            const uint64_t max_part_cat =
+                eff_split.cat < doa4::costumes::kWholeCat ? doa4::costumes::kWholeCat - eff_split.cat : 0;
+            if (sidecar->tpr.size() > max_part_tpr || sidecar->cat.size() > max_part_cat) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: tpr={} cat={} over split room", donor->label,
+                          sidecar->tpr.size(), sidecar->cat.size());
+              continue;
+            }
+            const uint16_t part_tpr = uint16_t(next_file);
+            const uint16_t part_cat = uint16_t(next_file + 1);
+            const uint32_t entry_tpr = uint32_t(next_entry);
+            const uint32_t entry_cat = uint32_t(next_entry + 1);
+            const uint64_t tpr_sz = sidecar->tpr.size();
+            const uint64_t cat_sz = sidecar->cat.size();
+            const std::string tpr_label = std::string(donor->label) + ".tpr";
+            const std::string cat_label = std::string(donor->label) + ".cat";
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->tpr)});
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->cat)});
+            holding += 2;
+            appended_labels[entry_tpr] = tpr_label;
+            appended_labels[entry_cat] = cat_label;
+            const auto r0 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_tpr));
+            const auto r1 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_cat));
+            table_rows.insert(table_rows.end(), r0.begin(), r0.end());
+            table_rows.insert(table_rows.end(), r1.begin(), r1.end());
+            prop_parts[chr] = {part_tpr, part_cat, tpr_sz, cat_sz, tpr_label, cat_label};
+            prop_sidecars.push_back({uint32_t(tpr_sz), sidecar->tpr_sha256});
+            REXLOG_INFO("[doa4][DOA2U] nunchuck prop sidecar ready: {} files={}/{} objects={} tex={} vb={} ib={} tpr={} cat={}",
+                        donor->label, part_tpr, part_cat, sidecar->object_count, sidecar->tex_count, sidecar->vb_count,
+                        sidecar->ib_count, tpr_sz, cat_sz);
+          }
         }
         grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
@@ -4041,6 +5481,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             }
           };
           check("chrtwo.afs", extras_built_.chrtwo);
+          check("chrthree.afs", extras_built_.chrthree);
           if (is_replaced) {
             uint8_t b[16] = {};
             safe = replaced && replaced->size() == doa4::suits::kPlaceholderSize && replaced->Read(0, b, 16) &&
@@ -4087,10 +5528,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       std::map<std::string, std::vector<doa4::afs::Replacement>> entries;
       std::map<std::string, std::map<uint32_t, std::string>> labels;
       if (with_copies) {
-        entries["chrtwo.afs"] = extras_built_.chrtwo;  // a lobby's only start-up replacements (ruling C94)
+        // a lobby's only start-up replacements (ruling C94)
+        if (!extras_built_.chrtwo.empty()) entries["chrtwo.afs"] = extras_built_.chrtwo;
+        if (!extras_built_.chrthree.empty()) entries["chrthree.afs"] = extras_built_.chrthree;  // issue #24
         for (const doa4::extras_copies::Costume& c : doa4::extras_copies::Costumes()) {
-          for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
-            if (r.entry == c.tpr_entry || r.entry == c.cat_entry) labels["chrtwo.afs"][r.entry] = c.label;
+          const char* archive = c.chrthree ? "chrthree.afs" : "chrtwo.afs";
+          for (const doa4::afs::Replacement& r : c.chrthree ? extras_built_.chrthree : extras_built_.chrtwo) {
+            if (r.entry == c.tpr_entry || r.entry == c.cat_entry) labels[archive][r.entry] = c.label;
           }
         }
       }
@@ -4116,15 +5560,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     bool library_installed = false;
     bool extras_installed = false;
-    if (!extras_built_.chrtwo.empty()) {
+    if (!extras_built_.Empty()) {
       // Attempt X: the extras copies and the library (its colour slots in it).
       std::string x_error;
       if (attempt(true, library_ready, &x_error)) {
         extras_installed = true;
         colour->extras_installed = true;
         library_installed = library_ready;
-        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs entries overlaid)", extras_built_.chrtwo.size() / 2,
-                    extras_built_.chrtwo.size());
+        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs, {} chrthree.afs entries overlaid)",
+                    extras_built_.Copies(), extras_built_.chrtwo.size(), extras_built_.chrthree.size());
       } else {
         colour->extras_error = x_error;
         REXLOG_WARN("[doa4][EXTRAS] the attempt with the extras copies failed: {}; installing without them", x_error);
@@ -4187,7 +5631,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::map<std::string, std::string> split_refused;
     if (library_installed && rows.offline_suit_rows) {
       extras = layout.TableRows(heads);  // row k is list entry k
-      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, layout.SplitRecords(extras));
+      std::vector<doa4::costumes::SplitRecord> split_records = layout.SplitRecords(extras);
+      if (!prop_parts.empty()) {
+        const size_t attached = doa4::doa2u_props::AttachNunchuckParts(layout.list, extras, split_records, prop_parts);
+        if (attached > 0) {
+          REXLOG_INFO("[doa4][DOA2U] attached nunchuck prop sidecar to {} DOA2U/DOA3 outfit(s)", attached);
+        }
+      }
+      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, split_records);
+    }
+    if (library_installed && rows.offline_suit_rows && !prop_sidecars.empty()) {
+      doa4::doa2u::SetPropSidecars(prop_sidecars);
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and
@@ -4211,6 +5665,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     force_models.fill(255);
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
     doa4::random_costume_slot::ClearLocalPolicies();
+    doa4::costume_filter::ClearCatalog();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -4233,6 +5688,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       // keyed by their first model (doa4_doa2u_select.h). Compiled first by Task 7's build; no host test runs this line.
       for (const auto& [character, dims] : doa4::doa2u_select::DimsFromApply(applied.applied, applied_rows, layout.list))
         doa4::doa2u_select::SetOutfits(character, dims);
+      if (!vanilla) {
+        doa4::costume_filter::SetCatalog(doa4::costume_filter::BuildCatalogFromApply(
+            max_before, applied.applied, applied_rows, layout.list));
+        if (doa4::costume_filter::AnyFilteredCharacters()) {
+          doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
+            PostToUI([this, want] { SetCostumeFilterOverlay(want); });
+          });
+        }
+      }
       {
         std::map<int, std::vector<std::pair<int, doa4::random_costume_slot::PartsPolicy>>> policies_by_char;
         for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
@@ -4538,8 +6002,41 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  // A wide ratio (doa4_ultrawide.h): the camera constant (READONLY_DATA) is written before any guest code runs, and the
+  // presenter stretches the 16:9 picture over the whole display (present_letterbox off, in memory only: never saved). The
+  // copies in doa4_ultrawide_copies.cpp follow the latched ratio by themselves.
+  void SetUpUltrawide() {
+    namespace uw = doa4::ultrawide;
+    if (!uw::Active()) return;
+    const uint32_t value = uw::Values().camera_aspect;
+    if (protect_(uw::kCameraAspect, 4, true)) {
+      guest_.write_be32(uw::kCameraAspect, value);
+      if (!protect_(uw::kCameraAspect, 4, false)) {
+        REXLOG_WARN("[doa4][ULTRAWIDE] {:#010x} could not be made read-only again", uw::kCameraAspect);
+      }
+    } else {
+      // The 3D view would stay 16:9: run all of it at 16:9 (letterboxed, the 2D copies off) rather than stretch it.
+      REXLOG_ERROR("[doa4][ULTRAWIDE] {:#010x} could not be made writable: running at 16:9", uw::kCameraAspect);
+      uw::FallBackTo16x9();
+      return;
+    }
+    // Set at kLock so SDK F4 "Save to config" never persists present_letterbox = false into dead_or_alive_4.toml.
+    if (!rex::GetSettingsRegistry().SetText(rex::SettingLayer::kLock, "gpu.xenos.present_letterbox", "false")) {
+      REXLOG_WARN("[doa4][ULTRAWIDE] could not switch present_letterbox off: the picture may be pillarboxed");
+    }
+    REXLOG_INFO("[doa4][ULTRAWIDE] running at {} (camera {:#010x}, 2D scale {:#010x})", uw::AspectText(uw::Running()), value,
+                uw::Values().scale);
+  }
+
   void SetUpExtras(rex::kernel::TitleRuntime& title) {
     doa4::vanilla::Latch(doa4::vanilla::LatchValue(kind_, rex::cvar::Query<bool>("doa4_vanilla_only")));
+    doa4::duplicate_costumes::Latch(
+        doa4::duplicate_costumes::LatchValue(kind_, rex::cvar::Query<bool>("doa4_hide_duplicate_costumes")));
+    {  // The aspect ratio (doa4_ultrawide.h): latched once, here, before any guest code; a match process runs 16:9.
+      namespace uw = doa4::ultrawide;
+      const bool lobby = kind_ == doa4::colour_costumes::ProcessKind::kLobby;
+      uw::Latch(uw::LatchValue(lobby, uw::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"))), lobby);
+    }
     auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
     const rex::memory::GuestMembase membase = title.GetMembase();
     if (!memory || membase.TranslateVirtual<uint8_t*>(0) == nullptr) {
@@ -4550,12 +6047,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return *membase.TranslateVirtual<uint8_t*>(address);
     };
     guest_.write = [membase](uint32_t address, uint8_t value) {
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint8_t*>(address), 1);
       *membase.TranslateVirtual<uint8_t*>(address) = value;
     };
     guest_.write_be32 = [membase](uint32_t address, uint32_t value) {
 #if defined(_WIN32)
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);
       *membase.TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);
 #else
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);
       *membase.TranslateVirtual<uint32_t*>(address) = std::byteswap(value);
 #endif
     };
@@ -4571,6 +6071,39 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const uint32_t block = memory->SystemHeapAlloc(doa4::move_guard::kEmptyBlockSize);
       if (block) doa4::move_guard::FillEmptyRecord(block, [this](uint32_t a, uint8_t v) { guest_.Write(a, v); });
       doa4::move_guard::Install(block);
+    }
+    {  // Offline Easy Mode: lobby processes only (never match/replay sessions).
+      if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+        const uint32_t buf = memory->SystemHeapAlloc(doa4::easy_mode::kGuestBufferSize);
+        if (!buf) {
+          REXLOG_ERROR("[doa4][EASY] SystemHeapAlloc({}) failed; offline Easy mode skipped",
+                       doa4::easy_mode::kGuestBufferSize);
+        } else {
+          const std::string err = doa4::easy_mode::Install(guest_, buf);
+          if (err.empty()) {
+            REXLOG_INFO("[doa4][EASY] offline Easy mode installed (AI table at {:#010x})", buf);
+          } else {
+            memory->SystemHeapFree(buf);
+            REXLOG_ERROR("[doa4][EASY] offline Easy mode install failed: {}", err);
+          }
+        }
+      }
+    }
+    {  // Base-kit restoration of Jann Lee's CPU-only taunt (move 0x131) as Taunt 3 on 88 F+P+K / 8a.
+      const uint32_t buf = memory->SystemHeapAlloc(doa4::jannlee_taunt::kGuestBufferSize);
+      if (!buf) {
+        REXLOG_ERROR("[doa4][JANNLEE] SystemHeapAlloc({}) failed; Taunt 3 restoration skipped",
+                     doa4::jannlee_taunt::kGuestBufferSize);
+      } else {
+        const std::string err =
+            doa4::jannlee_taunt::GlobalPatcher().InstallCommandList(guest_, buf, protect_);
+        if (err.empty()) {
+          REXLOG_INFO("[doa4][JANNLEE] Taunt 3 (move 0x131 on 88 F+P+K / 8a) installed at {:#010x}",
+                      buf);
+        } else {
+          REXLOG_ERROR("[doa4][JANNLEE] Taunt 3 command list patch failed: {}", err);
+        }
+      }
     }
     {  // Alpha-152's teleport light block (doa4_teleport_light.h, plan D2 / ruling TC19).
       namespace tl = doa4::teleport_light;
@@ -4593,6 +6126,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
     }
     guest_ready_ = true;
+    SetUpUltrawide();
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
+      PostToUI([this] { SetHitboxOverlay(true); });
+    }
+    doa4::frame_data::runtime::SetTintEnabled(rex::cvar::Query<bool>("doa4_frame_data_tint"));
+    if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+        fd_mode != doa4::frame_data::DisplayMode::kOff) {
+      PostToUI([this, fd_mode] { SetFrameDataMode(fd_mode); });
+    }
     const auto& tweaks = doa4::tweaks::AllTweaks();
     if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
     for (size_t i = 0; i < tweaks.size(); ++i) {
@@ -4689,6 +6231,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           if (doa4::UnlockWithBackup(guest_, *profile, doa4::unlocks::Unlock::kEverything,
                                      SaveFolder(), BackupFolder(), doa4::BackupStamp(),
                                      &state, &error)) {
+#if defined(DOA4_ROLLBACK)
+            // T15g fix 2 G2: the extras test thread's guest write (ApplyUnlock), marked after it as the menu's unlock;
+            // a false return wrote nothing.
+            doa4::rb::NoteWindowChanged();
+#endif
             REXLOG_INFO("[doa4][EXTRAS] test unlock: {} backup: {}", state.last_change,
                         state.backup.empty() ? state.backup_note : doa4::Utf8(state.backup));
             REXLOG_INFO("[doa4][EXTRAS] after  {}", DumpProfile(*profile));

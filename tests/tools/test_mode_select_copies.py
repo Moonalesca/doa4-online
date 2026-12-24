@@ -16,6 +16,9 @@ import sys
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import fold_register_locals  # noqa: E402
+
 GENERATED = os.path.join(ROOT, "generated", "default")
 COPIES = os.path.join(ROOT, "src", "doa4_mode_select_copies.cpp")
 SCRIPT = os.path.join(ROOT, "tools", "make_mode_select_copies.py")
@@ -44,7 +47,7 @@ def generated_body(name):
     for path in glob.glob(os.path.join(GENERATED, "dead_or_alive_4_recomp.*.cpp")):
         lines = read_lines(path)
         if header in lines:
-            return body(lines, header)
+            return fold_register_locals(body(lines, header))
     raise AssertionError(f"{name}: not in generated/default")
 
 
@@ -65,6 +68,22 @@ class ModeSelectCopies(unittest.TestCase):
             self.assertEqual(len(marked), 1, f"{name}: {len(marked)} marked lines")
             rest = [line for line in ours if not line.endswith(MARKER)]
             self.assertEqual(rest, generated_body(name), f"{name}: differs from the generated body")
+
+    def test_the_init_hook_runs_the_copy(self):
+        # sub_8252DAB8 has one hook, doa4_ta_tag_all_hooks.cpp's; it must call the copy in place of the original, or
+        # QUIT GAME and PC SETTINGS leave MODE SELECT without a build error.
+        with open(os.path.join(ROOT, "src", "doa4_ta_tag_all_hooks.cpp"), encoding="utf-8") as f:
+            text = f.read()
+        # exactly one hook in the whole of src (a second one is the linker's duplicate symbol)
+        hooks_in_src = 0
+        for path in glob.glob(os.path.join(ROOT, "src", "**", "*.cpp"), recursive=True):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                hooks_in_src += len(re.findall(r"^REX_HOOK(?:_RAW)?\(sub_8252DAB8\)", f.read(), re.M))
+        self.assertEqual(hooks_in_src, 1, "src must hook sub_8252DAB8 exactly once")
+        hook = re.search(r"REX_HOOK_RAW\(sub_8252DAB8\) \{(.*?)\n\}", text, re.S)
+        self.assertIsNotNone(hook, "doa4_ta_tag_all_hooks.cpp has no sub_8252DAB8 hook")
+        self.assertIn("doa4_mode_select_init(ctx, base);", hook.group(1))
+        self.assertNotIn("__imp__sub_8252DAB8", hook.group(1))
 
     def test_file_is_the_script_output(self):
         result = subprocess.run([sys.executable, "-I", SCRIPT, "--check"], cwd=ROOT)

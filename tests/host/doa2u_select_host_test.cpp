@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <map>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 static int g_checks = 0;
@@ -527,6 +528,125 @@ int main() {
 
     sel::ClearRemoteDimsProvider();
     sel::ClearOutfits();
+  }
+  {
+    Group("leon_default_glasses_row");  // DOA2U Leon C4 (leo03)->row 1, C5 (leo04)->row 2, C7 (leo06)->row 3
+    auto make_leon_entry = [](const char* label) {
+      doa4::library::Entry e;
+      e.costume.character = uint8_t(doa4::library::kLeon);
+      e.costume.label = label;
+      doa4::library::Outfit o;
+      o.character = doa4::library::kLeon;
+      o.label = label;
+      o.underwear = 1;
+      doa4::library::PartRef none;
+      none.kind = doa4::library::PartRef::Kind::kNone;
+      none.row_name = "NO_GLASSES";
+      auto make_g = [](const char* id, const char* tpr, const char* rn) {
+        doa4::library::PartRef p;
+        p.kind = doa4::library::PartRef::Kind::kPart;
+        p.id = id;
+        p.files.tpr.name = tpr;
+        p.row_name = rn;
+        return p;
+      };
+      o.parts = {none, make_g("g1", "leo03-ed.tpr", "GLASSES_1"), make_g("g2", "leo04-ed.tpr", "GLASSES_2"),
+                 make_g("g3", "leo06-ed.tpr", "GLASSES_3")};
+      e.outfit = std::move(o);
+      return e;
+    };
+    const std::vector<doa4::library::Entry> list{
+        make_leon_entry("leo00"), make_leon_entry("leo01"), make_leon_entry("leo02"), make_leon_entry("leo03"),
+        make_leon_entry("leo04"), make_leon_entry("leo05"), make_leon_entry("leo06"),
+    };
+    const std::vector<doa4::costumes::Applied> applied{
+        AppliedRow(8, 20, 4, 4), AppliedRow(8, 24, 5, 4), AppliedRow(8, 28, 6, 4), AppliedRow(8, 32, 7, 4),
+        AppliedRow(8, 36, 8, 4), AppliedRow(8, 40, 9, 4), AppliedRow(8, 44, 10, 4),
+    };
+    const std::vector<size_t> rows{0, 1, 2, 3, 4, 5, 6};
+    const sel::DimsByCharacter d = sel::DimsFromApply(applied, rows, list);
+    CHECK(d.count(8) == 1 && d.at(8).size() == 7);
+    const int want_def[7] = {0, 0, 0, 1, 2, 0, 3};
+    for (size_t i = 0; i < 7; ++i) {
+      CHECK(d.at(8)[i].second.underwear == 1 && d.at(8)[i].second.rows == 4 &&
+            d.at(8)[i].second.default_row == want_def[i]);
+    }
+    // Out-of-range default_row clamps to 0.
+    CHECK(sel::DefaultRow(Dims{1, 4, -1}) == 0);
+    CHECK(sel::DefaultRow(Dims{1, 4, 4}) == 0);
+    CHECK(sel::DefaultRow(Dims{1, 4, 3}) == 3);
+
+    // Hovering C4 (row 1), C5 (row 2), C7 (row 3) previews default glasses at all 4 preview sites; non-preview passes through.
+    const Dims leo_c4{1, 4, 1}, leo_c5{1, 4, 2}, leo_c7{1, 4, 3}, leo_c1{1, 4, 0};
+    sel::Players players{};
+    for (uint32_t lr : {sel::kPreviewLookup, sel::kPreviewCancelLookup, sel::kPreviewTeamLookup, sel::kPreviewInitLookup}) {
+      CHECK(!sel::PreviewSubstitute(lr, &players[0], 8, 4, &leo_c1).has_value());
+      CHECK(sel::PreviewSubstitute(lr, &players[0], 8, 7, &leo_c4) == std::optional<int>(1));
+      CHECK(sel::PreviewSubstitute(lr, &players[0], 8, 8, &leo_c5) == std::optional<int>(2));
+      CHECK(sel::PreviewSubstitute(lr, &players[0], 8, 10, &leo_c7) == std::optional<int>(3));
+      CHECK(!sel::PreviewSubstitute(lr, nullptr, 8, 7, &leo_c4).has_value());
+    }
+    CHECK(!sel::PreviewSubstitute(0x82523200, &players[0], 8, 7, &leo_c4).has_value());
+    CHECK(sel::PreviewVariant(players[0], leo_c4) == 1);
+    CHECK(sel::PreviewVariant(players[0], leo_c5) == 2);
+    CHECK(sel::PreviewVariant(players[0], leo_c7) == 3);
+
+    // Pressing A on C4/C5/C7 opens 2nd list with cursor at default_row (1/2/3); immediate A commits default glasses.
+    for (const auto& [cos, dims, want] :
+         std::vector<std::tuple<int, Dims, int>>{{7, leo_c4, 1}, {8, leo_c5, 2}, {10, leo_c7, 3}}) {
+      sel::Players ps{};
+      Counts n;
+      CHECK(Frame(ps, {0, cos, sel::kA, &dims}, n) == sel::SelectStep::kOpened);
+      CHECK(ps[0].open && ps[0].cursor == want && ps[0].costume == cos);
+      CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &ps[0], 8, cos, &dims) == std::optional<int>(want));
+      Events ev;
+      const auto run_list = [&](int step, uint32_t btn) {
+        return sel::OnOpenList(
+            ps[0], step, btn, &dims, [&](uint32_t id) { ev.push_back({'s', int(id), ps[0].cursor, ps[0].open}); },
+            [&] {
+              const auto v = sel::PreviewSubstitute(sel::kPreviewLookup, &ps[0], 8, cos, &dims);
+              ev.push_back({'p', v ? *v : -1, ps[0].cursor, ps[0].open});
+            },
+            [&](int variant) { ev.push_back({'c', variant, ps[0].cursor, ps[0].open}); });
+      };
+      CHECK(run_list(0, sel::kA) == sel::ListStep::kCommitted);
+      CHECK(ev == (Events{{'c', want, want, true}, {'s', 60, want, true}}));
+    }
+
+    // Player can still scroll up to NO_GLASSES (row 0) on C4 and commit 0; fight-pose box keeps committed 0 (not 1).
+    {
+      sel::Players ps{};
+      Counts n;
+      CHECK(Frame(ps, {0, 7, sel::kA, &leo_c4}, n) == sel::SelectStep::kOpened);
+      CHECK(ps[0].cursor == 1);
+      Events ev;
+      const auto run_list = [&](int step, uint32_t btn) {
+        return sel::OnOpenList(
+            ps[0], step, btn, &leo_c4, [&](uint32_t id) { ev.push_back({'s', int(id), ps[0].cursor, ps[0].open}); },
+            [&] {
+              const auto v = sel::PreviewSubstitute(sel::kPreviewLookup, &ps[0], 8, 7, &leo_c4);
+              ev.push_back({'p', v ? *v : -1, ps[0].cursor, ps[0].open});
+            },
+            [&](int variant) { ev.push_back({'c', variant, ps[0].cursor, ps[0].open}); });
+      };
+      CHECK(run_list(-1, 0) == sel::ListStep::kMoved && ps[0].cursor == 0);
+      CHECK(ev.back() == (Event{'p', 0, 0, true}));
+      CHECK(run_list(0, sel::kA) == sel::ListStep::kCommitted);
+      CHECK(ev[ev.size() - 2] == (Event{'c', 0, 0, true}));
+      CHECK(!sel::CommitDecision(ps, 0, 0x825246D4, 0, &leo_c4, 8, 7).has_value());
+      CHECK(!ps[0].open && ps[0].committed_variant == 0);
+      CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &ps[0], 8, 7, &leo_c4) == std::optional<int>(0));
+
+      // Reopen C4 -> starts at default row 1 again; scroll to row 3, then press B -> preview returns to default row 1.
+      CHECK(Frame(ps, {0, 7, sel::kA, &leo_c4}, n) == sel::SelectStep::kOpened);
+      CHECK(ps[0].cursor == 1);
+      CHECK(run_list(-1, 0) == sel::ListStep::kMoved && ps[0].cursor == 0);
+      CHECK(run_list(-1, 0) == sel::ListStep::kMoved && ps[0].cursor == 3);
+      ev.clear();
+      CHECK(run_list(0, sel::kBack) == sel::ListStep::kClosed);
+      CHECK(ev == (Events{{'s', 5, 3, false}, {'p', 1, 3, false}}));
+      CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &ps[0], 8, 7, &leo_c4) == std::optional<int>(1));
+    }
   }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

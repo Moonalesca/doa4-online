@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "doa4_doa2u_import_flow.h"  // kBusyText and kUnsupportedLine only (the view links no flow code)
+#include "doa4_doa3_import_flow.h"  // kBusyText and kUnsupportedLine only (the view links no flow code)
 #include "doa4_launcher.h"  // kUpdatesText (header only)
 #include "doa4_updater.h"  // kOnlineText only (the view links no updater code)
 #include "net/np_rules.h"
@@ -61,6 +62,9 @@ MatchBox DescribeMatchBox(const MatchBoxIn& in) {
   if (!box.overlay || (in.fight_state != 2 && in.fight_state != 3) || in.delay < 1) return box;
   const std::string delay = "Delay " + std::to_string(in.delay) + (in.delay == 1 ? " frame" : " frames");
   box.text = in.ping_ms ? "Ping " + std::to_string(*in.ping_ms) + " ms   " + delay : delay;
+  if (in.rollback_window > 0) {
+    box.text += "   Rollback " + std::to_string(in.rollback_depth) + "/" + std::to_string(in.rollback_window) + "f";
+  }
   return box;
 }
 
@@ -75,14 +79,18 @@ std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxL
   if (now.shown) {
     now.has_ping = in.ping_ms.has_value();
     now.delay = in.delay;
+    now.rollback_window = in.rollback_window;
   }
-  const bool changed = now.shown ? (!last->shown || last->delay != now.delay || last->has_ping != now.has_ping)
-                                 : last->shown;
+  const bool changed = now.shown
+                           ? (!last->shown || last->delay != now.delay || last->has_ping != now.has_ping ||
+                              last->rollback_window != now.rollback_window)
+                           : last->shown;
   *last = now;
   if (!changed) return {};
   if (!now.shown) return "[doa4][NET] match box: hidden";
   return "[doa4][NET] match box: shown delay=" + std::to_string(now.delay) +
-         " ping=" + (in.ping_ms ? std::to_string(*in.ping_ms) : std::string("none"));
+         " ping=" + (in.ping_ms ? std::to_string(*in.ping_ms) : std::string("none")) +
+         (now.rollback_window > 0 ? " rb=" + std::to_string(now.rollback_window) : std::string());
 }
 
 View Describe(const In& in) {
@@ -96,7 +104,8 @@ View Describe(const In& in) {
 
   if (session) {
     v.status_line = std::string("In an online session as the ") + (st.is_host ? "host" : "joiner") + " - delay " +
-                    DelayText(in.delay) + ", ping " + PingText(in.ping_ms);
+                    DelayText(in.delay) + ", ping " + PingText(in.ping_ms) +
+                    (in.rollback_window > 0 ? ", rollback " + std::to_string(in.rollback_window) + "f" : std::string());
     v.suits_line = st.suits_text;
     v.show_leave = true;
     v.display_note = kDisplayNote;
@@ -152,6 +161,8 @@ View Describe(const In& in) {
   }
 
   v.delay_enabled = !SessionLocks(in);  // locked while starting and in a session (one notion, fix round M2)
+  v.show_rollback = in.rollback_supported;
+  v.rollback_enabled = in.rollback_supported && !SessionLocks(in);
 
   // Check for Updates (plan 1b Task 4): only offline. The swap renames this exe, and a restart into a session relaunches
   // that path (DOA2U's reason, doa2u_ui.cpp 435-437); `open` is true in every lobby state but Offline and in a session.
@@ -179,13 +190,14 @@ View Describe(const In& in) {
   // Release plan Task 3 (D3): and inside a DOA ONLINE room, whose note (the user's wording) is first in the order.
   v.suits_import_enabled = !open;
   v.join_host_enabled = !in.update_busy && !in.restart_pending && !in.suits_import_busy && !in.suits_restart_pending &&
-                        !in.doa2u_import_busy && !in.retail_room;
+                        !in.doa2u_import_busy && !in.doa3_import_busy && !in.retail_room;
   v.join_host_note = in.retail_room                ? kRetailRoomText
                      : in.restart_pending          ? updater::kRestartText
                      : in.suits_restart_pending    ? kSuitsRestartText
                      : in.update_busy              ? updater::kBusyText
                      : in.suits_import_busy        ? kSuitsBusyText
                      : in.doa2u_import_busy        ? doa2u_import::kBusyText.data()
+                     : in.doa3_import_busy         ? doa3_import::kBusyText.data()
                                                    : "";
   v.join_host_note_wraps = in.retail_room;  // fix round 1 (T3-R3): the room's note is drawn wrapped, not measured
 
@@ -231,7 +243,8 @@ View Describe(const In& in) {
         continue;
       }
       v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", auto input delay = " +
-                                  std::to_string(np::rules::RoomAutoDelay(int(*p.ms))) + " frames");
+                                  std::to_string(np::rules::RoomAutoDelay(int(p.delay_ms.value_or(*p.ms)))) +
+                                  " frames");
     }
   }
   return v;
@@ -253,17 +266,26 @@ bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_sessi
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }
 
 bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
-                    const std::function<void(const std::string&)>& log) {
-  if (!doa2u_import_busy) return false;
-  if (status) *status = std::string(doa2u_import::kBusyText);
-  if (log) log("[doa4][DOA2U-IMPORT] refused " + std::string(action) + ": the import is busy");
-  return true;
+                    const std::function<void(const std::string&)>& log, bool doa3_import_busy) {
+  if (doa2u_import_busy) {
+    if (status) *status = std::string(doa2u_import::kBusyText);
+    if (log) log("[doa4][DOA2U-IMPORT] refused " + std::string(action) + ": the import is busy");
+    return true;
+  }
+  if (doa3_import_busy) {
+    if (status) *status = std::string(doa3_import::kBusyText);
+    if (log) log("[doa4][DOA3-IMPORT] refused " + std::string(action) + ": the import is busy");
+    return true;
+  }
+  return false;
 }
 
-std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy) {
+std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy,
+                                          bool doa3_import_busy) {
   std::vector<const char*> lines;
   if (session_locked) lines.push_back(kQuitSessionLine);
   if (doa2u_import_busy) lines.push_back(kQuitDoa2uImportLine);
+  if (doa3_import_busy) lines.push_back(kQuitDoa3ImportLine);
   if (suits_import_busy) lines.push_back(kQuitSuitsImportLine);
   return lines;
 }
@@ -272,11 +294,30 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& g) {
   if (!g.flow) return "no import in this build";
   if (!g.windows) return std::string(doa2u_import::kUnsupportedLine);
   if (g.busy) return std::string(doa2u_import::kBusyText);
+  if (g.doa3_import_busy) return std::string(doa3_import::kBusyText);
   if (g.vanilla) return kDoa2uVanillaText;
   if (g.session_locked) return kLockedText;
   if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
   if (!g.lobby) return kDoa2uNotLobbyText;  // StartAllowed's rule (the view links no flow code)
   return {};
+}
+
+std::string Doa3ImportDisabledWhy(const Doa3ImportGate& g) {
+  if (!g.flow) return "no import in this build";
+  if (!g.windows) return std::string(doa3_import::kUnsupportedLine);
+  if (g.busy) return std::string(doa3_import::kBusyText);
+  if (g.doa2u_import_busy) return std::string(doa2u_import::kBusyText);
+  if (g.vanilla) return kDoa2uVanillaText;
+  if (g.session_locked) return kLockedText;
+  if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
+  if (!g.lobby) return kDoa2uNotLobbyText;  // StartAllowed's rule (the view links no flow code)
+  return {};
+}
+
+StartupOffer PickStartupImportOffer(bool doa2u_due, bool doa3_due) {
+  if (doa2u_due) return StartupOffer::kDoa2u;
+  if (doa3_due) return StartupOffer::kDoa3;
+  return StartupOffer::kNone;
 }
 
 bool LockedInSession(Control, bool in_session) { return in_session; }
@@ -396,7 +437,7 @@ std::vector<const std::string*> UnwrappedNotes(const View& v) {
   return notes;
 }
 
-std::string ReleasesPageUrl(std::string_view repo) {
+std::string RepoPageUrl(std::string_view repo) {
   // The ShellExecuteW guard: only owner/name with [A-Za-z0-9._-] on both sides of one '/' reaches the OS.
   size_t slashes = 0;
   for (const char c : repo) {
@@ -413,6 +454,12 @@ std::string ReleasesPageUrl(std::string_view repo) {
   // string + string_view is C++26 only (the product builds at C++23): append.
   std::string s = "https://github.com/";
   s.append(repo);
+  return s;
+}
+
+std::string ReleasesPageUrl(std::string_view repo) {
+  std::string s = RepoPageUrl(repo);
+  if (s.empty()) return "";
   s.append("/releases");
   return s;
 }

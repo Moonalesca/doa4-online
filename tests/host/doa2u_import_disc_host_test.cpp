@@ -519,6 +519,89 @@ void TestConstants() {
   CHECK(imp::kDiscChunk == uint64_t(8) * 1024 * 1024);
 }
 
+void TestSelectiveAfsCompaction() {
+  Group("selective AFS compaction keeps costume entries and drops stages");
+  auto put32 = [](std::string& s, size_t off, uint32_t v) {
+    s[off + 0] = char(v & 0xFFu);
+    s[off + 1] = char((v >> 8) & 0xFFu);
+    s[off + 2] = char((v >> 16) & 0xFFu);
+    s[off + 3] = char((v >> 24) & 0xFFu);
+  };
+  auto get32 = [](const std::string& s, size_t off) -> uint32_t {
+    return uint32_t(uint8_t(s[off])) | (uint32_t(uint8_t(s[off + 1])) << 8) |
+           (uint32_t(uint8_t(s[off + 2])) << 16) | (uint32_t(uint8_t(s[off + 3])) << 24);
+  };
+  auto build_afs = [&](const std::vector<std::pair<std::string, std::string>>& items) {
+    const uint32_t n = uint32_t(items.size());
+    const size_t hdr_end = ((8 + (n + 1) * 8 + 2047) / 2048) * 2048;
+    std::string out(hdr_end, '\0');
+    out[0] = 'A'; out[1] = 'F'; out[2] = 'S'; out[3] = '\0';
+    put32(out, 4, n);
+    size_t cur = hdr_end;
+    for (uint32_t i = 0; i < n; ++i) {
+      put32(out, 8 + i * 8, uint32_t(cur));
+      put32(out, 8 + i * 8 + 4, uint32_t(items[i].second.size()));
+      out.append(items[i].second);
+      const size_t pad = ((items[i].second.size() + 2047) / 2048) * 2048 - items[i].second.size();
+      out.append(pad, '\0');
+      cur += items[i].second.size() + pad;
+    }
+    const size_t ft_sz = size_t(n) * 48;
+    put32(out, 8 + n * 8, uint32_t(cur));
+    put32(out, 8 + n * 8 + 4, uint32_t(ft_sz));
+    std::string ft(ft_sz, '\0');
+    for (uint32_t i = 0; i < n; ++i) {
+      std::memcpy(ft.data() + i * 48, items[i].first.data(), std::min<size_t>(items[i].first.size(), 31));
+    }
+    out.append(ft);
+    const size_t pad = ((ft_sz + 2047) / 2048) * 2048 - ft_sz;
+    out.append(pad, '\0');
+    return out;
+  };
+
+  const std::string kas_xpr = Bytes(3000, 11);
+  const std::string kas_cat = Bytes(1500, 12);
+  const std::string stage_big = Bytes(60000, 13);
+  const std::string dvd = build_afs({{"stage_GL1.xpr", stage_big}, {"kas00.xpr", kas_xpr}, {"kas00.cat", kas_cat}});
+  const std::string hdd = build_afs({{"stage_DS1.xpr", stage_big}, {"efc0.xpr", Bytes(20000, 14)}});
+  const std::string hdd2 = build_afs({{"aya01.xpr", Bytes(2500, 15)}, {"stage_OH.xpr", stage_big}});
+
+  const fs::path row = Row("selective_afs");
+  const fs::path image = WriteImage(row, {{"DOA2/datadvd.afs", dvd},
+                                          {"DOA2/datahdd.afs", hdd},
+                                          {"DOA2/datahdd2.afs", hdd2},
+                                          {"DOA2/DOA2.xbe", kXbe}});
+  Progress pr;
+  const fs::path target = row / "doa2u-disc";
+  const R r = imp::ExtractDoa2uFiles(image, target, [] { return false; }, pr.Fn(), kSmallChunk);
+  CHECK(r.outcome == R::kOk);
+  CHECK(!pr.calls.empty() && pr.Monotonic() && pr.calls.back().first == pr.calls.back().second);
+  const fs::path out = target / "DOA2";
+  const std::string got_dvd = ReadAll(out / "datadvd.afs");
+  const std::string got_hdd = ReadAll(out / "datahdd.afs");
+  const std::string got_hdd2 = ReadAll(out / "datahdd2.afs");
+  CHECK(got_dvd.size() < dvd.size());
+  CHECK(got_hdd.size() < hdd.size());
+  CHECK(got_hdd2.size() < hdd2.size());
+  // Entry count preserved, stage entry 0 zeroed, costume entries 1 and 2 byte-exact!
+  CHECK(got_dvd.substr(0, 4) == std::string("AFS\0", 4));
+  CHECK(get32(got_dvd, 4) == 3u);
+  CHECK(get32(got_dvd, 8) == 0u && get32(got_dvd, 12) == 0u);
+  const uint32_t off1 = get32(got_dvd, 16), sz1 = get32(got_dvd, 20);
+  const uint32_t off2 = get32(got_dvd, 24), sz2 = get32(got_dvd, 28);
+  CHECK(sz1 == kas_xpr.size() && got_dvd.substr(off1, sz1) == kas_xpr);
+  CHECK(sz2 == kas_cat.size() && got_dvd.substr(off2, sz2) == kas_cat);
+  // Filename table preserved and reachable.
+  const uint32_t ftoff = get32(got_dvd, 32), ftsz = get32(got_dvd, 36);
+  CHECK(ftsz == 3u * 48u && ftoff + ftsz <= got_dvd.size());
+  CHECK(std::string(got_dvd.data() + ftoff + 48, 9) == "kas00.xpr");
+  // Second call on same image keeps compacted files without rewriting.
+  Progress pr2;
+  const R r2 = imp::ExtractDoa2uFiles(image, target, [] { return false; }, pr2.Fn(), kSmallChunk);
+  CHECK(r2.outcome == R::kOk);
+  CHECK(pr2.calls.size() == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -541,6 +624,7 @@ int main() {
   TestKeepSameSize();
   TestSourceStamp();
   TestNoWriteAccess();
+  TestSelectiveAfsCompaction();
   if (g_failures == 0) {
     fs::remove_all(g_data, ec);
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

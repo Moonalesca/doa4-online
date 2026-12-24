@@ -107,6 +107,8 @@ func samples() []sample {
 		{name: "room_end", side: "tcp", typ: 19, msg: RoomEnd{Sid: a8(0x71)}, decode: dec(UnmarshalRoomEnd)},
 		{name: "room_heartbeat", side: "tcp", typ: 20, msg: RoomHeartbeat{Sid: a8(0x81), Filled: 2, Qos: seqBytes(7, 0x91)}, decode: dec(UnmarshalRoomHeartbeat)},
 		{name: "catalog_set", side: "tcp", typ: 21, msg: CatalogSet{Catalog: seqBytes(12, 0xA1)}, decode: dec(UnmarshalCatalogSet)},
+		{name: "room_claim", side: "tcp", typ: 22, msg: RoomClaim{Sid: a8(0x22), PublicSlots: 4, PrivateSlots: 2,
+			Record: seqBytes(24, 0x15), Qos: seqBytes(8, 0xE1)}, decode: dec(UnmarshalRoomClaim)},
 		{name: "stats_write", side: "tcp", typ: 30, msg: StatsWrite{WriteId: a16(0x12), Xuid: 0x0009000000ABCD02,
 			Views: []View{sampleView(), {ViewId: 0x99AABBCC}}}, decode: dec(UnmarshalStatsWrite)},
 		{name: "stats_read", side: "tcp", typ: 31, msg: StatsRead{Xuid: 0x0009000000ABCD03, ViewIds: []uint32{0x01020304, 0x05060708}}, decode: dec(UnmarshalStatsRead)},
@@ -121,9 +123,115 @@ func samples() []sample {
 			{Number: 0x000102AA, Xuid: 0x00090000000102AA, Name: "Host", Flags: 1, Ip: [4]byte{192, 0, 2, 10}, Port: 0xC350},
 			{Number: 0x000203BB, Xuid: 0x00090000000203BB, Name: "Guest", Flags: 0, Ip: [4]byte{198, 51, 100, 20}, Port: 0xC351},
 		}}, decode: dec(UnmarshalMembers)},
+		{name: "members_conn_flags", side: "tcp", typ: 50, msg: Members{Sid: a8(0x95), Token: a16(0xF5), Verdict: 1, Members: []Member{
+			{Number: 0x000102CC, Xuid: 0x00090000000102CC, Name: "HostWifi", Flags: MemberFlagHost | (ConnWifi << MemberFlagConnShift), Ip: [4]byte{192, 0, 2, 30}, Port: 0xC360},
+			{Number: 0x000203DD, Xuid: 0x00090000000203DD, Name: "GuestWired", Flags: ConnWired << MemberFlagConnShift, Ip: [4]byte{198, 51, 100, 40}, Port: 0xC361},
+		}}, decode: dec(UnmarshalMembers)},
 		{name: "room_gone", side: "tcp", typ: 51, msg: RoomGone{Sid: a8(0xA1), Reason: 2}, decode: dec(UnmarshalRoomGone)},
 		{name: "replaced", side: "tcp", typ: 52, msg: Replaced{}, decode: dec(UnmarshalReplaced)},
 		{name: "member_catalog", side: "tcp", typ: 53, msg: MemberCatalog{Sid: a8(0xB1), Number: 0x000102AA, Catalog: seqBytes(14, 0xC1)}, decode: dec(UnmarshalMemberCatalog)},
+		{name: "promo_list", side: "tcp", typ: 60, msg: PromoList{}, decode: dec(UnmarshalPromoList)},
+		{name: "promos", side: "tcp", typ: 61, msg: Promos{ZackCashPct: 150, Items: []PromoItem{
+			{
+				Id:             "holiday-2026",
+				Flags:          PromoFlagPopupPending | PromoFlagLobbyPending | PromoFlagLobbyFallbackPick,
+				ZackCash:       10000,
+				LobbyId:        7,
+				PopupText:      "Happy Holidays! +10,000 Zack Cash — enjoy!",
+				NikkiGrantText: "Welcome to the Holiday Lobby!",
+				NikkiPickText:  "Holiday Lobby selected.",
+			},
+		}}, decode: dec(UnmarshalPromos)},
+		{name: "promo_claim", side: "tcp", typ: 62, msg: PromoClaim{Id: "holiday-2026", Stage: PromoStageLobby, LobbyId: 7}, decode: dec(UnmarshalPromoClaim)},
+		// Proto 3 match attestation & economy
+		{name: "match_start", side: "tcp", typ: 70, msg: MatchStart{Sid: a8(0xC1), MatchSeq: 0x01020304, Track: 1, Mode: 1, Rounds: 3,
+			TeamA: []uint64{0x0009000000010203, 0x0009000000040506}, TeamB: []uint64{0x0009000000070809}}, decode: dec(UnmarshalMatchStart)},
+		{name: "match_result", side: "tcp", typ: 71, msg: MatchResult{Sid: a8(0xC2), MatchSeq: 0x05060708, Outcome: MatchOutcomeForfeitByOther}, decode: dec(UnmarshalMatchResult)},
+		{name: "match_settled", side: "tcp", typ: 72, msg: MatchSettled{Sid: a8(0xC3), MatchSeq: 0x090A0B0C, Track: 1, Status: MatchStatusSettled,
+			NewGp: 9850, GpDelta: -150, NewCash: 25400, CashDelta: 400}, decode: dec(UnmarshalMatchSettled)},
+		{name: "room_bonus_claim", side: "tcp", typ: 73, msg: RoomBonusClaim{Sid: a8(0xC4), Track: 1, Mode: 1, Rounds: 3}, decode: dec(UnmarshalRoomBonusClaim)},
+		{name: "economy_get", side: "tcp", typ: 74, msg: EconomyGet{}, decode: dec(UnmarshalEconomyGet)},
+		{name: "economy_state", side: "tcp", typ: 75, msg: EconomyState{Req: 0x11223344, Flags: EconomyFlagMigrated | EconomyFlagForceClearNewBadges,
+			ResetEpoch: 2, Gp0e: 9850, Gp0f: 12500, ZackCash: 54321, PlaytimeSec: 7200, MilestoneSec: 3600,
+			OwnedZ: seqBytes(16, 0xD1), EquipZ: seqBytes(12, 0xE1)}, decode: dec(UnmarshalEconomyState)},
+		{name: "economy_migrate", side: "tcp", typ: 76, msg: EconomyMigrate{ZackCash: 45000, PlaytimeSec: 9000, MilestoneSec: 3600,
+			OwnedZ: seqBytes(14, 0xB1), EquipZ: seqBytes(10, 0xC1)}, decode: dec(UnmarshalEconomyMigrate)},
+		{name: "economy_buy", side: "tcp", typ: 77, msg: EconomyBuy{Cost: 5000, IsFreeStarter: 1, OwnedZ: seqBytes(18, 0xA1)}, decode: dec(UnmarshalEconomyBuy)},
+		{name: "economy_milestone", side: "tcp", typ: 78, msg: EconomyMilestone{OwnedZ: seqBytes(20, 0x91)}, decode: dec(UnmarshalEconomyMilestone)},
+		{name: "economy_equip", side: "tcp", typ: 79, msg: EconomyEquip{EquipZ: seqBytes(22, 0x81)}, decode: dec(UnmarshalEconomyEquip)},
+		// Friends, presence, invites & room lookup (proto 3 additive)
+		{name: "friends_sync", side: "tcp", typ: 80, msg: FriendsSync{}, decode: dec(UnmarshalFriendsSync)},
+		{name: "friends_state", side: "tcp", typ: 81, msg: FriendsState{
+			Req:          0x21222324,
+			PrivacyFlags: PrivacyAppearOffline | PrivacyInviteOnlyRooms,
+			Friends: []FriendEntry{
+				{
+					Number: 0x00010101, Xuid: 0x0009000000010101, Name: "Kasumi",
+					Flags: FriendFlagOnline | FriendFlagInRoom | FriendFlagSameBuild | FriendFlagHasInvite,
+					Activity: 9, Sid: a8(0xD1), PubSlots: 4, PrivSlots: 2, FilledPub: 2, FilledPriv: 1, EffectiveCap: 6,
+				},
+				{
+					Number: 0x00020202, Xuid: 0x0009000000020202, Name: "Ryu",
+					Flags: FriendFlagOnline | FriendFlagSameBuild, Activity: 1,
+				},
+			},
+			Incoming: []FriendReqEntry{{Number: 0x00030303, Name: "Ayane"}},
+			Outgoing: []FriendReqEntry{{Number: 0x00040404, Name: "Hayate"}},
+			Invites: []FriendInviteEntry{{
+				Sid: a8(0xD1), InviterNumber: 0x00010101, InviterName: "Kasumi",
+				PubSlots: 4, PrivSlots: 2, FilledPub: 2, FilledPriv: 1, EffectiveCap: 6, ExpiresS: 295,
+			}},
+		}, decode: dec(UnmarshalFriendsState)},
+		{name: "friend_search", side: "tcp", typ: 82, msg: FriendSearch{Prefix: "Kas"}, decode: dec(UnmarshalFriendSearch)},
+		{name: "friend_search_result", side: "tcp", typ: 83, msg: FriendSearchResult{
+			Req: 0x31323335,
+			Hits: []FriendSearchHit{
+				{Number: 0x00010101, Name: "Kasumi", Relation: FriendRelationFriend},
+				{Number: 0x00050505, Name: "Kasumi2", Relation: FriendRelationNone},
+			},
+		}, decode: dec(UnmarshalFriendSearchResult)},
+		{name: "friend_action", side: "tcp", typ: 84, msg: FriendAction{Op: FriendActionReqByName, TargetNumber: 0x00050505, TargetName: "Kasumi"}, decode: dec(UnmarshalFriendAction)},
+		{name: "friend_action_result", side: "tcp", typ: 85, msg: FriendActionResult{Req: 0x41424345, Status: FriendActionStatusAutoAccepted, TargetNumber: 0x00050505, TargetName: "Kasumi"}, decode: dec(UnmarshalFriendActionResult)},
+		{name: "presence_set", side: "tcp", typ: 86, msg: PresenceSet{Activity: 9, PrivacyFlags: PrivacyInviteOnlyRooms | PrivacyPersistOptions}, decode: dec(UnmarshalPresenceSet)},
+		{name: "friend_invite", side: "tcp", typ: 87, msg: FriendInvite{Sid: a8(0xD2), TargetNumber: 0x00020202}, decode: dec(UnmarshalFriendInvite)},
+		{name: "friend_invite_result", side: "tcp", typ: 88, msg: FriendInviteResult{Req: 0x51525355, Status: FriendInviteStatusOk, SentCount: 3}, decode: dec(UnmarshalFriendInviteResult)},
+		{name: "room_lookup", side: "tcp", typ: 89, msg: RoomLookup{Sid: a8(0xD3)}, decode: dec(UnmarshalRoomLookup)},
+		{name: "room_lookup_result", side: "tcp", typ: 90, msg: RoomLookupResult{
+			Req: 0x61626365, Status: RoomLookupStatusOk, Flags: LookupFlagHasRoom | LookupFlagHasInvite,
+			PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 1, EffectiveCap: 4,
+			Room: &RoomEntry{
+				Sid: a8(0xD3), HostNumber: 0x00010101, Filled: 3, Total: 4, HostRttMs: 0x002A, Verdict: 1,
+				Record: seqBytes(8, 0x41), Qos: seqBytes(4, 0x51),
+			},
+		}, decode: dec(UnmarshalRoomLookupResult)},
+		{name: "room_lookup_result_no_room", side: "tcp", typ: 90, msg: RoomLookupResult{
+			Req: 0x61626366, Status: RoomLookupStatusInviteOnly, Flags: LookupFlagInviteOnly,
+			PubSlots: 4, PrivSlots: 0, FilledPub: 2, FilledPriv: 0, EffectiveCap: 4,
+		}, decode: dec(UnmarshalRoomLookupResult)},
+		{name: "friend_presence_push", side: "tcp", typ: 91, msg: FriendPresencePush{Entry: FriendEntry{
+			Number: 0x00010101, Xuid: 0x0009000000010101, Name: "Kasumi",
+			Flags: FriendFlagOnline | FriendFlagInRoom | FriendFlagInMatch | FriendFlagSameBuild | FriendFlagInviteOnly,
+			Activity: 10, Sid: a8(0xD4), PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 1, EffectiveCap: 4,
+		}}, decode: dec(UnmarshalFriendPresencePush)},
+		{name: "friend_event_push", side: "tcp", typ: 92, msg: FriendEventPush{Event: FriendEventReqReceived, Number: 0x00030303, Name: "Ayane"}, decode: dec(UnmarshalFriendEventPush)},
+		{name: "friend_invite_push", side: "tcp", typ: 93, msg: FriendInvitePush{Invite: FriendInviteEntry{
+			Sid: a8(0xD5), InviterNumber: 0x00010101, InviterName: "Kasumi",
+			PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 0, EffectiveCap: 4, ExpiresS: 300,
+		}}, decode: dec(UnmarshalFriendInvitePush)},
+		// Connection type, pre-join ping probe, and room rejoin (proto 3 additive)
+		{name: "conn_type_set", side: "tcp", typ: 94, msg: ConnTypeSet{ConnType: ConnWifi}, decode: dec(UnmarshalConnTypeSet)},
+		{name: "room_probe_req", side: "tcp", typ: 96, msg: RoomProbeReq{Sid: a8(0xE1)}, decode: dec(UnmarshalRoomProbeReq)},
+		{name: "room_probe_grant", side: "tcp", typ: 97, msg: RoomProbeGrant{
+			Req: 0x71727374, Status: StatusProbeRequired, MaxPingMs: 150,
+			HostNumber: 0x00010203, HostIp: [4]byte{203, 0, 113, 10}, HostPort: 0xD440,
+			ProbeToken: a16(0xE2),
+		}, decode: dec(UnmarshalRoomProbeGrant)},
+		{name: "room_join_ping", side: "tcp", typ: 98, msg: RoomJoinPing{
+			Sid: a8(0xE3), ProbeToken: a16(0xE4), MeasuredRttMs: 84, Path: 2,
+		}, decode: dec(UnmarshalRoomJoinPing)},
+		{name: "room_rejoin", side: "tcp", typ: 99, msg: RoomRejoin{
+			Sid: a8(0xE5), Token: a16(0xE6),
+		}, decode: dec(UnmarshalRoomRejoin)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -134,6 +242,13 @@ func samples() []sample {
 		{name: "udp_relay", side: "udp", typ: 7, msg: Relay{Token: a16(0x33), From: 0x00000102, To: 0x00000203, Chan: 2, Payload: seqBytes(8, 0x01)}, decode: dec(UnmarshalRelay)},
 		{name: "udp_relay_game", side: "udp", typ: 7, msg: Relay{Token: a16(0x35), From: 0x00000104, To: 0x00000205, Chan: 0, Payload: seqBytes(20, 0x21)}, decode: dec(UnmarshalRelay)},
 		{name: "udp_direct", side: "udp", typ: 8, msg: Direct{Token: a16(0x43), From: 0x00000304, To: 0x00000405, Chan: 1, Payload: seqBytes(8, 0x11)}, decode: dec(UnmarshalDirect)},
+		{name: "udp_pre_probe", side: "udp", typ: 9, msg: PreProbe{
+			ProbeToken: a16(0x53), From: 0x00000501, To: 0x00000602, Id: 0x00000007, TMs: 0x0001E250,
+			PeerIp: [4]byte{198, 51, 100, 55}, PeerPort: 0xC444,
+		}, decode: dec(UnmarshalPreProbe)},
+		{name: "udp_pre_pong", side: "udp", typ: 10, msg: PrePong{
+			ProbeToken: a16(0x63), From: 0x00000602, To: 0x00000501, Id: 0x00000007, TMs: 0x0001E251,
+		}, decode: dec(UnmarshalPrePong)},
 	}
 }
 
@@ -179,20 +294,53 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"welcome": {TypeWelcome, 5}, "ack": {TypeAck, 9}, "room_create": {TypeRoomCreate, 10}, "room_created": {TypeRoomCreated, 11},
 		"room_search": {TypeRoomSearch, 12}, "room_list": {TypeRoomList, 13}, "room_join": {TypeRoomJoin, 14}, "room_joined": {TypeRoomJoined, 15},
 		"room_leave": {TypeRoomLeave, 16}, "room_delete": {TypeRoomDelete, 17}, "room_start": {TypeRoomStart, 18}, "room_end": {TypeRoomEnd, 19},
-		"room_heartbeat": {TypeRoomHeartbeat, 20}, "catalog_set": {TypeCatalogSet, 21}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
+		"room_heartbeat": {TypeRoomHeartbeat, 20}, "catalog_set": {TypeCatalogSet, 21}, "room_claim": {TypeRoomClaim, 22}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
 		"board_read": {TypeBoardRead, 33}, "board": {TypeBoard, 34}, "rtt_report": {TypeRttReport, 40}, "ping": {TypePing, 41},
 		"pong": {TypePong, 42}, "members": {TypeMembers, 50}, "room_gone": {TypeRoomGone, 51}, "replaced": {TypeReplaced, 52},
 		"member_catalog": {TypeMemberCatalog, 53},
-		"udp_hello0":     {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
+		"promo_list":        {TypePromoList, 60},
+		"promos":            {TypePromos, 61},
+		"promo_claim":       {TypePromoClaim, 62},
+		"match_start":       {TypeMatchStart, 70},
+		"match_result":      {TypeMatchResult, 71},
+		"match_settled":     {TypeMatchSettled, 72},
+		"room_bonus_claim":  {TypeRoomBonusClaim, 73},
+		"economy_get":       {TypeEconomyGet, 74},
+		"economy_state":     {TypeEconomyState, 75},
+		"economy_migrate":   {TypeEconomyMigrate, 76},
+		"economy_buy":       {TypeEconomyBuy, 77},
+		"economy_milestone": {TypeEconomyMilestone, 78},
+		"economy_equip":        {TypeEconomyEquip, 79},
+		"friends_sync":         {TypeFriendsSync, 80},
+		"friends_state":        {TypeFriendsState, 81},
+		"friend_search":        {TypeFriendSearch, 82},
+		"friend_search_result": {TypeFriendSearchResult, 83},
+		"friend_action":        {TypeFriendAction, 84},
+		"friend_action_result": {TypeFriendActionResult, 85},
+		"presence_set":         {TypePresenceSet, 86},
+		"friend_invite":        {TypeFriendInvite, 87},
+		"friend_invite_result": {TypeFriendInviteResult, 88},
+		"room_lookup":          {TypeRoomLookup, 89},
+		"room_lookup_result":   {TypeRoomLookupResult, 90},
+		"friend_presence_push": {TypeFriendPresencePush, 91},
+		"friend_event_push":    {TypeFriendEventPush, 92},
+		"friend_invite_push":   {TypeFriendInvitePush, 93},
+		"conn_type_set":        {TypeConnTypeSet, 94},
+		"room_probe_req":       {TypeRoomProbeReq, 96},
+		"room_probe_grant":     {TypeRoomProbeGrant, 97},
+		"room_join_ping":       {TypeRoomJoinPing, 98},
+		"room_rejoin":          {TypeRoomRejoin, 99},
+		"udp_hello0":        {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
+		"udp_pre_probe": {KindPreProbe, 9}, "udp_pre_pong": {KindPrePong, 10},
 	}
 	for name, p := range tcp {
 		if p[0] != p[1] {
 			t.Errorf("%s: constant %d, WIRE.md says %d", name, p[0], p[1])
 		}
 	}
-	if Proto != 2 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 || MaxCatalog != 32768 {
-		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d MaxCatalog %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload, MaxCatalog)
+	if Proto != 3 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 || MaxCatalog != 32768 || MaxEconomyBlob != 16384 {
+		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d MaxCatalog %d MaxEconomyBlob %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload, MaxCatalog, MaxEconomyBlob)
 	}
 	if DirClient != 0x43 || DirServer != 0x53 {
 		t.Errorf("dir bytes %#x %#x", DirClient, DirServer)
@@ -202,12 +350,12 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
 	}
-	for n := 1; n <= 8; n++ {
+	for n := 1; n <= 10; n++ {
 		if !have[fmt.Sprintf("udp/%d", n)] {
 			t.Errorf("no sample for udp kind %d", n)
 		}
@@ -271,7 +419,7 @@ func TestTrailingByteFails(t *testing.T) {
 
 func TestLayoutHello(t *testing.T) {
 	b := Hello{Proto: Proto, BuildId: "ab", ClientEph: a32(0x40), ClientNonce: a16(0x80)}.Marshal()
-	want := append(mustHex(t, "4434524f"+"0200"+"02"+"6162"), seqBytes(32, 0x40)...)
+	want := append(mustHex(t, "4434524f"+"0300"+"02"+"6162"), seqBytes(32, 0x40)...)
 	want = append(want, seqBytes(16, 0x80)...)
 	if !bytes.Equal(b, want) {
 		t.Fatalf("HELLO layout\n got  %x\n want %x", b, want)
@@ -340,7 +488,7 @@ func TestLayoutUdp(t *testing.T) {
 	if len(b) != 64 || !bytes.Equal(b[:10], mustHex(t, "4434524d"+"01"+"01"+"56341200")) || !bytes.Equal(b[10:], make([]byte, 54)) {
 		t.Errorf("HELLO0 layout %x", b)
 	}
-	sizes := map[string]int{"udp_cookie": 22, "udp_hello1": 64, "udp_hello_ok": 16, "udp_ping": 30, "udp_pong": 10}
+	sizes := map[string]int{"udp_cookie": 22, "udp_hello1": 64, "udp_hello_ok": 16, "udp_ping": 30, "udp_pong": 10, "udp_pre_probe": 44, "udp_pre_pong": 38}
 	for _, s := range samples() {
 		if want, ok := sizes[s.name]; ok {
 			if got := len(marshal(t, s.msg)); got != want {
@@ -461,6 +609,15 @@ func boundCases() []boundCase {
 	stats := func(n int) Stats { return Stats{Req: 1, Views: []View{{ViewId: 1, Props: propsN(n)}}} }
 	relay := func(n int) Relay { return Relay{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
 	direct := func(n int) Direct { return Direct{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
+	promoItemsN := func(n int) []PromoItem {
+		items := make([]PromoItem, n)
+		for i := range items {
+			items[i] = PromoItem{Id: fmt.Sprintf("promo-%d", i), Flags: PromoFlagPopupPending, ZackCash: 100, LobbyId: 1}
+		}
+		return items
+	}
+	promoWith := func(it PromoItem) Promos { return Promos{ZackCashPct: 100, Items: []PromoItem{it}} }
+	validItem := PromoItem{Id: "ok-1", Flags: 0x07, ZackCash: 500, LobbyId: 10}
 	return []boundCase{
 		{"hello build_id 32/33", "build_id", ErrBound, Hello{Proto: Proto, BuildId: name(32)}, Hello{Proto: Proto, BuildId: name(33)}, dec(UnmarshalHello)},
 		{"refuse text 120/121", "text", ErrBound, Refuse{Code: 1, Text: name(120)}, Refuse{Code: 1, Text: name(121)}, dec(UnmarshalRefuse)},
@@ -488,6 +645,39 @@ func boundCases() []boundCase {
 		{"member name 15/16", "name", ErrBound, Members{Members: []Member{{Name: name(15)}}}, Members{Members: []Member{{Name: name(16)}}}, dec(UnmarshalMembers)},
 		{"relay payload 1210/1211", "payload", ErrBound, relay(1210), relay(1211), dec(UnmarshalRelay)},
 		{"direct payload 1210/1211", "payload", ErrBound, direct(1210), direct(1211), dec(UnmarshalDirect)},
+		{"promos zack_cash_pct 100/99", "zack_cash_pct", ErrValue, Promos{ZackCashPct: 100}, Promos{ZackCashPct: 99}, dec(UnmarshalPromos)},
+		{"promos zack_cash_pct 1000/1001", "zack_cash_pct", ErrValue, Promos{ZackCashPct: 1000}, Promos{ZackCashPct: 1001}, dec(UnmarshalPromos)},
+		{"promos count 8/9", "count", ErrBound, Promos{ZackCashPct: 100, Items: promoItemsN(8)}, Promos{ZackCashPct: 100, Items: promoItemsN(9)}, dec(UnmarshalPromos)},
+		{"promos lobby_id 10/11", "lobby_id", ErrValue, promoWith(validItem), promoWith(PromoItem{Id: "ok-1", LobbyId: 11}), dec(UnmarshalPromos)},
+		{"promos id len 1/0", "id", ErrBound, promoWith(PromoItem{Id: "a"}), promoWith(PromoItem{Id: ""}), dec(UnmarshalPromos)},
+		{"promos id len 32/33", "id", ErrBound, promoWith(PromoItem{Id: strings.Repeat("a", 32)}), promoWith(PromoItem{Id: strings.Repeat("a", 33)}), dec(UnmarshalPromos)},
+		{"promos id invalid char", "id", ErrValue, promoWith(PromoItem{Id: "a_b-0"}), promoWith(PromoItem{Id: "Bad Id"}), dec(UnmarshalPromos)},
+		{"promos flags 0x07/0x08", "flags", ErrValue, promoWith(PromoItem{Id: "ok-1", Flags: 0x07}), promoWith(PromoItem{Id: "ok-1", Flags: 0x08}), dec(UnmarshalPromos)},
+		{"promos popup_text 512/513", "popup_text", ErrBound, promoWith(PromoItem{Id: "ok-1", PopupText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", PopupText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos nikki_grant_text 512/513", "nikki_grant_text", ErrBound, promoWith(PromoItem{Id: "ok-1", NikkiGrantText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", NikkiGrantText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos nikki_pick_text 512/513", "nikki_pick_text", ErrBound, promoWith(PromoItem{Id: "ok-1", NikkiPickText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", NikkiPickText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos popup_text invalid utf8", "popup_text", ErrValue, promoWith(PromoItem{Id: "ok-1", PopupText: "ok"}), promoWith(PromoItem{Id: "ok-1", PopupText: string([]byte{0xff, 0xfe})}), dec(UnmarshalPromos)},
+		{"promos nikki_grant_text invalid utf8", "nikki_grant_text", ErrValue, promoWith(PromoItem{Id: "ok-1", NikkiGrantText: "ok"}), promoWith(PromoItem{Id: "ok-1", NikkiGrantText: string([]byte{0xc0, 0xaf})}), dec(UnmarshalPromos)},
+		{"promos nikki_pick_text invalid utf8", "nikki_pick_text", ErrValue, promoWith(PromoItem{Id: "ok-1", NikkiPickText: "ok"}), promoWith(PromoItem{Id: "ok-1", NikkiPickText: string([]byte{0x80})}), dec(UnmarshalPromos)},
+		{"promo_claim stage 1/0", "stage", ErrValue, PromoClaim{Id: "ok-1", Stage: 1}, PromoClaim{Id: "ok-1", Stage: 0}, dec(UnmarshalPromoClaim)},
+		{"promo_claim stage 2/3", "stage", ErrValue, PromoClaim{Id: "ok-1", Stage: 2}, PromoClaim{Id: "ok-1", Stage: 3}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id len 1/0", "id", ErrBound, PromoClaim{Id: "a", Stage: 1}, PromoClaim{Id: "", Stage: 1}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id len 32/33", "id", ErrBound, PromoClaim{Id: strings.Repeat("a", 32), Stage: 1}, PromoClaim{Id: strings.Repeat("a", 33), Stage: 1}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id invalid char", "id", ErrValue, PromoClaim{Id: "a_b-0", Stage: 2}, PromoClaim{Id: "Bad Id", Stage: 2}, dec(UnmarshalPromoClaim)},
+		{"promo_claim lobby_id 10/11", "lobby_id", ErrValue, PromoClaim{Id: "ok-1", Stage: 2, LobbyId: 10}, PromoClaim{Id: "ok-1", Stage: 2, LobbyId: 11}, dec(UnmarshalPromoClaim)},
+		{"match_start team_a 1/0", "team_a", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2}}, MatchStart{TeamA: nil, TeamB: []uint64{2}}, dec(UnmarshalMatchStart)},
+		{"match_start team_a 2/3", "team_a", ErrBound, MatchStart{TeamA: []uint64{1, 2}, TeamB: []uint64{3}}, MatchStart{TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}}, dec(UnmarshalMatchStart)},
+		{"match_start team_b 1/0", "team_b", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2}}, MatchStart{TeamA: []uint64{1}, TeamB: nil}, dec(UnmarshalMatchStart)},
+		{"match_start team_b 2/3", "team_b", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2, 3}}, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2, 3, 4}}, dec(UnmarshalMatchStart)},
+		{"economy_state owned_z 16384/16385", "owned_z", ErrBound, EconomyState{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyState{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyState)},
+		{"economy_state equip_z 16384/16385", "equip_z", ErrBound, EconomyState{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyState{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyState)},
+		{"economy_migrate owned_z 16384/16385", "owned_z", ErrBound, EconomyMigrate{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyMigrate{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_migrate equip_z 16384/16385", "equip_z", ErrBound, EconomyMigrate{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyMigrate{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_buy owned_z 16384/16385", "owned_z", ErrBound, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyBuy)},
+		{"economy_milestone owned_z 16384/16385", "owned_z", ErrBound, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMilestone)},
+		{"economy_equip equip_z 16384/16385", "equip_z", ErrBound, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyEquip)},
+		{"conn_type_set conn_type 2/3", "conn_type", ErrValue, ConnTypeSet{ConnType: ConnWifi}, ConnTypeSet{ConnType: 3}, dec(UnmarshalConnTypeSet)},
+		{"room_join_ping path 2/3", "path", ErrValue, RoomJoinPing{Sid: a8(1), ProbeToken: a16(2), MeasuredRttMs: 50, Path: 2}, RoomJoinPing{Sid: a8(1), ProbeToken: a16(2), MeasuredRttMs: 50, Path: 3}, dec(UnmarshalRoomJoinPing)},
 	}
 }
 
@@ -851,6 +1041,22 @@ func TestEnumFieldsDecodeAnyValue(t *testing.T) {
 	if p := got.Views[0].Props[0]; p.Op != 200 || p.Type != 201 {
 		t.Errorf("PROP op %d type %d, want 200 and 201", p.Op, p.Type)
 	}
+	mr := MatchResult{Sid: a8(1), MatchSeq: 2, Outcome: 200}
+	if got, err := UnmarshalMatchResult(mr.Marshal()); err != nil || !reflect.DeepEqual(got, mr) {
+		t.Errorf("MATCH_RESULT outcome 200: %#v %v", got, err)
+	}
+	ms := MatchSettled{Sid: a8(1), MatchSeq: 2, Track: 200, Status: 201}
+	if got, err := UnmarshalMatchSettled(ms.Marshal()); err != nil || !reflect.DeepEqual(got, ms) {
+		t.Errorf("MATCH_SETTLED track 200 status 201: %#v %v", got, err)
+	}
+	es := EconomyState{Req: 1, Flags: 200}
+	if got, err := UnmarshalEconomyState(es.Marshal()); err != nil || !reflect.DeepEqual(got, es) {
+		t.Errorf("ECONOMY_STATE flags 200: %#v %v", got, err)
+	}
+	eb := EconomyBuy{Cost: 1, IsFreeStarter: 200}
+	if got, err := UnmarshalEconomyBuy(eb.Marshal()); err != nil || !reflect.DeepEqual(got, eb) {
+		t.Errorf("ECONOMY_BUY is_free_starter 200: %#v %v", got, err)
+	}
 }
 
 func TestParseRelayHeader(t *testing.T) {
@@ -961,5 +1167,451 @@ func TestMac16MatchesStdlibHmac(t *testing.T) {
 		_ = frameMac(k32, DirServer, f64)
 	}); allocs != 0 {
 		t.Errorf("frameMac allocs = %v, want 0", allocs)
+	}
+}
+
+func TestPromoCodecs(t *testing.T) {
+	// promo_list: empty body round-trip; trailing byte rejected.
+	plBytes := (PromoList{}).Marshal()
+	if len(plBytes) != 0 {
+		t.Fatalf("PromoList layout: got %x, want empty", plBytes)
+	}
+	if _, err := UnmarshalPromoList(plBytes); err != nil {
+		t.Fatalf("UnmarshalPromoList(empty): %v", err)
+	}
+	if _, err := UnmarshalPromoList([]byte{0x00}); !errors.Is(err, ErrTrailing) {
+		t.Fatalf("UnmarshalPromoList(trailing): got %v, want ErrTrailing", err)
+	}
+
+	// promos: 0 items round-trip (ZackCashPct: 200).
+	pEmpty := Promos{ZackCashPct: 200}
+	pEmptyBytes := pEmpty.Marshal()
+	wantEmpty := []byte{0xc8, 0x00, 0x00} // u16(200) LE | u8(0)
+	if !bytes.Equal(pEmptyBytes, wantEmpty) {
+		t.Fatalf("empty Promos layout: got %x, want %x", pEmptyBytes, wantEmpty)
+	}
+	if got, err := UnmarshalPromos(pEmptyBytes); err != nil || !reflect.DeepEqual(got, pEmpty) {
+		t.Fatalf("empty Promos round-trip: got %#v (%v), want %#v", got, err, pEmpty)
+	}
+	if _, err := UnmarshalPromos(append(pEmptyBytes, 0x01)); !errors.Is(err, ErrTrailing) {
+		t.Fatalf("Promos trailing byte: got %v, want ErrTrailing", err)
+	}
+
+	// promos: 1 item round-trip with UTF-8 texts.
+	pOne := Promos{
+		ZackCashPct: 150,
+		Items: []PromoItem{{
+			Id:             "holiday-2026",
+			Flags:          0x07,
+			ZackCash:       10000,
+			LobbyId:        7,
+			PopupText:      "Happy Holidays! +10,000 Zack Cash — enjoy!",
+			NikkiGrantText: "Welcome to the Holiday Lobby! ❄",
+			NikkiPickText:  "Holiday Lobby selected.",
+		}},
+	}
+	pOneBytes := pOne.Marshal()
+	if got, err := UnmarshalPromos(pOneBytes); err != nil || !reflect.DeepEqual(got, pOne) {
+		t.Fatalf("1-item Promos round-trip: got %#v (%v), want %#v", got, err, pOne)
+	}
+
+	// promo_claim: stage 1 and stage 2 (with default lobby_id=0 and explicit lobby_id=10) round-trip + trailing byte rejection.
+	for _, pc := range []PromoClaim{
+		{Id: "holiday-2026", Stage: PromoStagePopup},
+		{Id: "holiday-2026", Stage: PromoStageLobby},
+		{Id: "holiday-2026", Stage: PromoStageLobby, LobbyId: MaxLobbyId},
+	} {
+		b := pc.Marshal()
+		got, err := UnmarshalPromoClaim(b)
+		if err != nil || !reflect.DeepEqual(got, pc) {
+			t.Fatalf("PromoClaim %#v round-trip: got %#v (%v)", pc, got, err)
+		}
+		if _, err := UnmarshalPromoClaim(append(b, 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("PromoClaim %#v trailing byte: got %v, want ErrTrailing", pc, err)
+		}
+	}
+}
+
+func TestProto3MatchAndEconomyCodecs(t *testing.T) {
+	if Proto != 3 {
+		t.Fatalf("Proto = %d, want 3", Proto)
+	}
+	if MatchOutcomeTeamAWin != 1 || MatchOutcomeTeamBWin != 2 || MatchOutcomeDraw != 3 ||
+		MatchOutcomeForfeitByOther != 4 || MatchOutcomeForfeitBySelf != 5 {
+		t.Fatalf("unexpected MatchOutcome constants")
+	}
+	if MatchStatusSettled != 0 || MatchStatusConflict != 1 || MatchStatusTimeout != 2 || MatchStatusForfeit != 3 {
+		t.Fatalf("unexpected MatchStatus constants")
+	}
+	if EconomyFlagMigrated != 1 || EconomyFlagMigrationEligible != 2 || EconomyFlagForceClearNewBadges != 4 {
+		t.Fatalf("unexpected EconomyFlag constants")
+	}
+
+	// Round-trip all 10 new Proto 3 messages.
+	msgs := []struct {
+		name   string
+		msg    encoder
+		decode func([]byte) (any, error)
+	}{
+		{"match_start_1v1", MatchStart{Sid: a8(1), MatchSeq: 10, Track: 1, Mode: 0, Rounds: 2, TeamA: []uint64{101}, TeamB: []uint64{202}}, dec(UnmarshalMatchStart)},
+		{"match_start_2v2", MatchStart{Sid: a8(2), MatchSeq: 11, Track: 0, Mode: 4, Rounds: 3, TeamA: []uint64{101, 102}, TeamB: []uint64{201, 202}}, dec(UnmarshalMatchStart)},
+		{"match_result", MatchResult{Sid: a8(3), MatchSeq: 12, Outcome: MatchOutcomeTeamBWin}, dec(UnmarshalMatchResult)},
+		{"match_settled_neg", MatchSettled{Sid: a8(4), MatchSeq: 13, Track: 1, Status: MatchStatusForfeit, NewGp: 9550, GpDelta: -450, NewCash: 10000, CashDelta: 0}, dec(UnmarshalMatchSettled)},
+		{"match_settled_bonus", MatchSettled{Sid: a8(5), MatchSeq: 0, Track: 1, Status: MatchStatusSettled, NewGp: 10200, GpDelta: 200, NewCash: 10400, CashDelta: 400}, dec(UnmarshalMatchSettled)},
+		{"room_bonus_claim", RoomBonusClaim{Sid: a8(6), Track: 1, Mode: 1, Rounds: 3}, dec(UnmarshalRoomBonusClaim)},
+		{"economy_get", EconomyGet{}, dec(UnmarshalEconomyGet)},
+		{"economy_state_empty_blobs", EconomyState{Req: 0, Flags: EconomyFlagMigrationEligible, ResetEpoch: 0, Gp0e: 10000, Gp0f: 10000, ZackCash: 10000}, dec(UnmarshalEconomyState)},
+		{"economy_state_full", EconomyState{Req: 7, Flags: EconomyFlagMigrated | EconomyFlagForceClearNewBadges, ResetEpoch: 3, Gp0e: 9900, Gp0f: 15000, ZackCash: 25000, PlaytimeSec: 3600, MilestoneSec: 1800, OwnedZ: seqBytes(24, 0x10), EquipZ: seqBytes(16, 0x40)}, dec(UnmarshalEconomyState)},
+		{"economy_migrate", EconomyMigrate{ZackCash: 50000, PlaytimeSec: 12000, MilestoneSec: 7200, OwnedZ: seqBytes(20, 0x20), EquipZ: seqBytes(14, 0x50)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_buy", EconomyBuy{Cost: 1500, IsFreeStarter: 0, OwnedZ: seqBytes(18, 0x30)}, dec(UnmarshalEconomyBuy)},
+		{"economy_milestone", EconomyMilestone{OwnedZ: seqBytes(12, 0x60)}, dec(UnmarshalEconomyMilestone)},
+		{"economy_equip", EconomyEquip{EquipZ: seqBytes(10, 0x70)}, dec(UnmarshalEconomyEquip)},
+	}
+	for _, tc := range msgs {
+		b := marshal(t, tc.msg)
+		got, err := tc.decode(b)
+		if err != nil {
+			t.Fatalf("%s decode: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(got, tc.msg) {
+			t.Fatalf("%s round-trip:\n got  %#v\n want %#v", tc.name, got, tc.msg)
+		}
+		if _, err := tc.decode(append(append([]byte(nil), b...), 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("%s trailing byte: got %v, want ErrTrailing", tc.name, err)
+		}
+	}
+
+	// UnmarshalMatchStart rejects len(TeamA) == 0, len(TeamA) == 3, and trailing bytes.
+	if _, err := UnmarshalMatchStart(encodeLax(MatchStart{Sid: a8(1), TeamA: nil, TeamB: []uint64{1}})); !errors.Is(err, ErrBound) {
+		t.Fatalf("MatchStart TeamA=0: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalMatchStart(encodeLax(MatchStart{Sid: a8(1), TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}})); !errors.Is(err, ErrBound) {
+		t.Fatalf("MatchStart TeamA=3: got %v, want ErrBound", err)
+	}
+
+	// UnmarshalEconomyState and UnmarshalEconomyBuy reject OwnedZ / EquipZ > MaxEconomyBlob (16384).
+	over := make([]byte, MaxEconomyBlob+1)
+	if _, err := UnmarshalEconomyState(encodeLax(EconomyState{OwnedZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyState OwnedZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalEconomyState(encodeLax(EconomyState{EquipZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyState EquipZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalEconomyBuy(encodeLax(EconomyBuy{OwnedZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyBuy OwnedZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+}
+
+func TestRoomClaimBounds(t *testing.T) {
+	empty := RoomClaim{Sid: a8(0x33), PublicSlots: 2, PrivateSlots: 1}
+	b := empty.Marshal()
+	got, err := UnmarshalRoomClaim(b)
+	if err != nil {
+		t.Fatalf("empty RoomClaim decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, empty) {
+		t.Fatalf("empty RoomClaim round-trip: got %#v want %#v", got, empty)
+	}
+	if _, err := UnmarshalRoomClaim(encodeLax(RoomClaim{Sid: a8(0x33), Record: make([]byte, MaxRecord+1)})); !errors.Is(err, ErrBound) {
+		t.Fatalf("RoomClaim Record>MaxRecord: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalRoomClaim(encodeLax(RoomClaim{Sid: a8(0x33), Qos: make([]byte, MaxQos+1)})); !errors.Is(err, ErrBound) {
+		t.Fatalf("RoomClaim Qos>MaxQos: got %v, want ErrBound", err)
+	}
+	if msg := marshalPanics(RoomClaim{Sid: a8(0x33), Record: make([]byte, MaxRecord+1)}); msg == "" {
+		t.Fatalf("RoomClaim.Marshal with Record>MaxRecord did not panic")
+	}
+	if msg := marshalPanics(RoomClaim{Sid: a8(0x33), Qos: make([]byte, MaxQos+1)}); msg == "" {
+		t.Fatalf("RoomClaim.Marshal with Qos>MaxQos did not panic")
+	}
+}
+
+func friendEntriesN(n int) []FriendEntry {
+	out := make([]FriendEntry, n)
+	for i := range out {
+		out[i] = FriendEntry{Number: uint32(i + 1), Xuid: 0x0009000000000000 + uint64(i+1), Name: "f"}
+	}
+	return out
+}
+
+func friendReqsN(n int) []FriendReqEntry {
+	out := make([]FriendReqEntry, n)
+	for i := range out {
+		out[i] = FriendReqEntry{Number: uint32(i + 1), Name: "r"}
+	}
+	return out
+}
+
+func friendInvitesN(n int) []FriendInviteEntry {
+	out := make([]FriendInviteEntry, n)
+	for i := range out {
+		out[i] = FriendInviteEntry{Sid: a8(byte(i + 1)), InviterNumber: uint32(i + 1), InviterName: "i", ExpiresS: 60}
+	}
+	return out
+}
+
+func friendHitsN(n int) []FriendSearchHit {
+	out := make([]FriendSearchHit, n)
+	for i := range out {
+		out[i] = FriendSearchHit{Number: uint32(i + 1), Name: "h", Relation: FriendRelationNone}
+	}
+	return out
+}
+
+func TestFriendsWireRoundTripAndBounds(t *testing.T) {
+	// Constants pinned from spec.
+	if MaxFriends != 100 || MaxFriendReqs != 50 || MaxFriendInvites != 32 || MaxFriendSearch != 20 {
+		t.Fatalf("unexpected friend bounds: %d %d %d %d", MaxFriends, MaxFriendReqs, MaxFriendInvites, MaxFriendSearch)
+	}
+	if FriendFlagOnline != 1 || FriendFlagInRoom != 2 || FriendFlagInMatch != 4 ||
+		FriendFlagSameBuild != 8 || FriendFlagInviteOnly != 16 || FriendFlagHasInvite != 32 {
+		t.Fatalf("unexpected FriendFlag constants")
+	}
+	if FriendRelationNone != 0 || FriendRelationFriend != 1 || FriendRelationOutgoing != 2 || FriendRelationIncoming != 3 {
+		t.Fatalf("unexpected FriendRelation constants")
+	}
+	if FriendActionReqByName != 1 || FriendActionReqByNum != 2 || FriendActionAccept != 3 ||
+		FriendActionDecline != 4 || FriendActionCancel != 5 || FriendActionRemove != 6 ||
+		FriendActionAcceptAll != 7 || FriendActionDeclineAll != 8 {
+		t.Fatalf("unexpected FriendAction op constants")
+	}
+	if FriendActionStatusOk != 0 || FriendActionStatusAutoAccepted != 1 || FriendActionStatusNotFound != 2 ||
+		FriendActionStatusSelf != 3 || FriendActionStatusAlreadyFriend != 4 || FriendActionStatusAlreadyRequested != 5 ||
+		FriendActionStatusListFull != 6 || FriendActionStatusTargetFull != 7 || FriendActionStatusTooManyPending != 8 ||
+		FriendActionStatusGone != 9 || FriendActionStatusInvalid != 10 {
+		t.Fatalf("unexpected FriendActionStatus constants")
+	}
+	if PrivacyAppearOffline != 1 || PrivacyInviteOnlyRooms != 2 || PrivacyPersistOptions != 4 {
+		t.Fatalf("unexpected Privacy flag constants")
+	}
+	if FriendInviteStatusOk != 0 || FriendInviteStatusNotInRoom != 1 || FriendInviteStatusRoomFull != 2 ||
+		FriendInviteStatusNotFriend != 3 || FriendInviteStatusOffline != 4 || FriendInviteStatusAlreadyInRoom != 5 ||
+		FriendInviteStatusCooldown != 6 {
+		t.Fatalf("unexpected FriendInviteStatus constants")
+	}
+	if RoomLookupStatusOk != 0 || RoomLookupStatusNoRoom != 1 || RoomLookupStatusFull != 2 ||
+		RoomLookupStatusInviteOnly != 3 || RoomLookupStatusWrongBuild != 4 {
+		t.Fatalf("unexpected RoomLookupStatus constants")
+	}
+	if LookupFlagHasRoom != 1 || LookupFlagHasInvite != 2 || LookupFlagInviteOnly != 4 {
+		t.Fatalf("unexpected LookupFlag constants")
+	}
+	if FriendEventReqReceived != 1 || FriendEventReqAccepted != 2 || FriendEventReqDeclined != 3 ||
+		FriendEventReqCancelled != 4 || FriendEventFriendRemoved != 5 {
+		t.Fatalf("unexpected FriendEvent constants")
+	}
+
+	// Round-trip, short-input, and trailing-byte checks for all 14 friend message types (80..93).
+	friendMsgs := []struct {
+		name   string
+		msg    encoder
+		decode func([]byte) (any, error)
+	}{
+		{"friends_sync", FriendsSync{}, dec(UnmarshalFriendsSync)},
+		{"friends_state_empty", FriendsState{Req: 1, PrivacyFlags: PrivacyAppearOffline}, dec(UnmarshalFriendsState)},
+		{"friends_state_full", FriendsState{
+			Req: 2, PrivacyFlags: PrivacyInviteOnlyRooms,
+			Friends:  []FriendEntry{{Number: 10, Xuid: 0x000900000000000A, Name: "Alice", Flags: FriendFlagOnline | FriendFlagInRoom, Activity: 9, Sid: a8(1), PubSlots: 2, PrivSlots: 2, FilledPub: 1, FilledPriv: 1, EffectiveCap: 4}},
+			Incoming: []FriendReqEntry{{Number: 11, Name: "Bob"}},
+			Outgoing: []FriendReqEntry{{Number: 12, Name: "Cara"}},
+			Invites:  []FriendInviteEntry{{Sid: a8(1), InviterNumber: 10, InviterName: "Alice", PubSlots: 2, PrivSlots: 2, FilledPub: 1, FilledPriv: 1, EffectiveCap: 4, ExpiresS: 180}},
+		}, dec(UnmarshalFriendsState)},
+		{"friend_search", FriendSearch{Prefix: "Al"}, dec(UnmarshalFriendSearch)},
+		{"friend_search_result", FriendSearchResult{Req: 3, Hits: []FriendSearchHit{{Number: 10, Name: "Alice", Relation: FriendRelationFriend}}}, dec(UnmarshalFriendSearchResult)},
+		{"friend_action", FriendAction{Op: FriendActionAccept, TargetNumber: 11, TargetName: "Bob"}, dec(UnmarshalFriendAction)},
+		{"friend_action_result", FriendActionResult{Req: 4, Status: FriendActionStatusOk, TargetNumber: 11, TargetName: "Bob"}, dec(UnmarshalFriendActionResult)},
+		{"presence_set", PresenceSet{Activity: 10, PrivacyFlags: PrivacyPersistOptions}, dec(UnmarshalPresenceSet)},
+		{"friend_invite", FriendInvite{Sid: a8(2), TargetNumber: 10}, dec(UnmarshalFriendInvite)},
+		{"friend_invite_result", FriendInviteResult{Req: 5, Status: FriendInviteStatusOk, SentCount: 1}, dec(UnmarshalFriendInviteResult)},
+		{"room_lookup", RoomLookup{Sid: a8(3)}, dec(UnmarshalRoomLookup)},
+		{"room_lookup_result_with_room", RoomLookupResult{
+			Req: 6, Status: RoomLookupStatusOk, Flags: LookupFlagHasRoom | LookupFlagHasInvite,
+			PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 0, EffectiveCap: 4,
+			Room: &RoomEntry{Sid: a8(3), HostNumber: 10, Filled: 2, Total: 4, HostRttMs: 42, Verdict: 1, Record: []byte{1, 2}, Qos: []byte{3}},
+		}, dec(UnmarshalRoomLookupResult)},
+		{"room_lookup_result_no_room", RoomLookupResult{
+			Req: 7, Status: RoomLookupStatusFull, Flags: 0,
+			PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 1, EffectiveCap: 4,
+		}, dec(UnmarshalRoomLookupResult)},
+		{"friend_presence_push", FriendPresencePush{Entry: FriendEntry{Number: 10, Xuid: 0x000900000000000A, Name: "Alice", Flags: FriendFlagOnline, Activity: 1}}, dec(UnmarshalFriendPresencePush)},
+		{"friend_event_push", FriendEventPush{Event: FriendEventFriendRemoved, Number: 10, Name: "Alice"}, dec(UnmarshalFriendEventPush)},
+		{"friend_invite_push", FriendInvitePush{Invite: FriendInviteEntry{Sid: a8(4), InviterNumber: 10, InviterName: "Alice", PubSlots: 4, PrivSlots: 0, FilledPub: 1, FilledPriv: 0, EffectiveCap: 4, ExpiresS: 300}}, dec(UnmarshalFriendInvitePush)},
+	}
+	for _, tc := range friendMsgs {
+		b := marshal(t, tc.msg)
+		got, err := tc.decode(b)
+		if err != nil {
+			t.Fatalf("%s decode: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(got, tc.msg) {
+			t.Fatalf("%s round-trip:\n got  %#v\n want %#v", tc.name, got, tc.msg)
+		}
+		if _, err := tc.decode(append(append([]byte(nil), b...), 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("%s trailing byte: got %v, want ErrTrailing", tc.name, err)
+		}
+		for n := 0; n < len(b); n++ {
+			if _, err := tc.decode(b[:n]); !errors.Is(err, ErrShort) {
+				t.Fatalf("%s short %d/%d: got %v, want ErrShort", tc.name, n, len(b), err)
+			}
+		}
+	}
+
+	// Count and string length bounds: at bound passes, past bound fails both Marshal and Unmarshal.
+	bounds := []boundCase{
+		{"friends_state friends 100/101", "n_friends", ErrBound, FriendsState{Friends: friendEntriesN(MaxFriends)}, FriendsState{Friends: friendEntriesN(MaxFriends + 1)}, dec(UnmarshalFriendsState)},
+		{"friends_state incoming 50/51", "n_in", ErrBound, FriendsState{Incoming: friendReqsN(MaxFriendReqs)}, FriendsState{Incoming: friendReqsN(MaxFriendReqs + 1)}, dec(UnmarshalFriendsState)},
+		{"friends_state outgoing 50/51", "n_out", ErrBound, FriendsState{Outgoing: friendReqsN(MaxFriendReqs)}, FriendsState{Outgoing: friendReqsN(MaxFriendReqs + 1)}, dec(UnmarshalFriendsState)},
+		{"friends_state invites 32/33", "n_invites", ErrBound, FriendsState{Invites: friendInvitesN(MaxFriendInvites)}, FriendsState{Invites: friendInvitesN(MaxFriendInvites + 1)}, dec(UnmarshalFriendsState)},
+		{"friend_search_result hits 20/21", "count", ErrBound, FriendSearchResult{Hits: friendHitsN(MaxFriendSearch)}, FriendSearchResult{Hits: friendHitsN(MaxFriendSearch + 1)}, dec(UnmarshalFriendSearchResult)},
+		{"friend_search prefix 15/16", "prefix", ErrBound, FriendSearch{Prefix: name(15)}, FriendSearch{Prefix: name(16)}, dec(UnmarshalFriendSearch)},
+		{"friend_search_result hit name 15/16", "name", ErrBound, FriendSearchResult{Hits: []FriendSearchHit{{Name: name(15)}}}, FriendSearchResult{Hits: []FriendSearchHit{{Name: name(16)}}}, dec(UnmarshalFriendSearchResult)},
+		{"friend_action target_name 15/16", "target_name", ErrBound, FriendAction{Op: 1, TargetName: name(15)}, FriendAction{Op: 1, TargetName: name(16)}, dec(UnmarshalFriendAction)},
+		{"friend_action_result target_name 15/16", "target_name", ErrBound, FriendActionResult{TargetName: name(15)}, FriendActionResult{TargetName: name(16)}, dec(UnmarshalFriendActionResult)},
+		{"friend_presence_push name 15/16", "name", ErrBound, FriendPresencePush{Entry: FriendEntry{Name: name(15)}}, FriendPresencePush{Entry: FriendEntry{Name: name(16)}}, dec(UnmarshalFriendPresencePush)},
+		{"friend_event_push name 15/16", "name", ErrBound, FriendEventPush{Event: 1, Name: name(15)}, FriendEventPush{Event: 1, Name: name(16)}, dec(UnmarshalFriendEventPush)},
+		{"friend_invite_push inviter_name 15/16", "inviter_name", ErrBound, FriendInvitePush{Invite: FriendInviteEntry{InviterName: name(15)}}, FriendInvitePush{Invite: FriendInviteEntry{InviterName: name(16)}}, dec(UnmarshalFriendInvitePush)},
+		{"room_lookup_result record 8192/8193", "record", ErrBound,
+			RoomLookupResult{Flags: LookupFlagHasRoom, Room: &RoomEntry{Sid: a8(1), Record: zeros(MaxRecord)}},
+			RoomLookupResult{Flags: LookupFlagHasRoom, Room: &RoomEntry{Sid: a8(1), Record: zeros(MaxRecord + 1)}},
+			dec(UnmarshalRoomLookupResult)},
+		{"room_lookup_result qos 4096/4097", "qos", ErrBound,
+			RoomLookupResult{Flags: LookupFlagHasRoom, Room: &RoomEntry{Sid: a8(1), Qos: zeros(MaxQos)}},
+			RoomLookupResult{Flags: LookupFlagHasRoom, Room: &RoomEntry{Sid: a8(1), Qos: zeros(MaxQos + 1)}},
+			dec(UnmarshalRoomLookupResult)},
+	}
+	for _, c := range bounds {
+		b := marshal(t, c.at)
+		got, err := c.decode(b)
+		if err != nil {
+			t.Errorf("%s: at bound: %v", c.name, err)
+		} else if !reflect.DeepEqual(got, any(c.at)) {
+			t.Errorf("%s: at bound: round-trip differs", c.name)
+		}
+		lax := encodeLax(c.past)
+		if _, err := c.decode(lax); !errors.Is(err, c.want) || !strings.Contains(err.Error(), c.field) {
+			t.Errorf("%s: past bound decode got %v, want %v naming %q", c.name, err, c.want, c.field)
+		}
+		if p := marshalPanics(c.past); !strings.Contains(p, c.field) {
+			t.Errorf("%s: Marshal past bound: panic %q, want one naming %q", c.name, p, c.field)
+		}
+	}
+
+	// RoomLookupResult HasRoom mismatch rejection (both encode and decode).
+	hasRoomNil := RoomLookupResult{Req: 9, Status: RoomLookupStatusOk, Flags: LookupFlagHasRoom, Room: nil}
+	if p := marshalPanics(hasRoomNil); !strings.Contains(p, "room") {
+		t.Errorf("RoomLookupResult HasRoom=1 with Room=nil: panic %q, want one naming room", p)
+	}
+	if _, err := UnmarshalRoomLookupResult(encodeLax(hasRoomNil)); !errors.Is(err, ErrShort) {
+		t.Errorf("RoomLookupResult HasRoom=1 with missing RoomEntry: got %v, want ErrShort", err)
+	}
+	noRoomSet := RoomLookupResult{Req: 10, Status: RoomLookupStatusNoRoom, Flags: 0, Room: &RoomEntry{Sid: a8(9)}}
+	if p := marshalPanics(noRoomSet); !strings.Contains(p, "room") {
+		t.Errorf("RoomLookupResult HasRoom=0 with Room!=nil: panic %q, want one naming room", p)
+	}
+	if _, err := UnmarshalRoomLookupResult(encodeLax(noRoomSet)); !errors.Is(err, ErrTrailing) {
+		t.Errorf("RoomLookupResult HasRoom=0 with trailing RoomEntry: got %v, want ErrTrailing", err)
+	}
+}
+
+func TestLobbyUxConstantsAndLayouts(t *testing.T) {
+	if MemberFlagHost != 1 || MemberFlagConnMask != 0x06 || MemberFlagConnShift != 1 {
+		t.Fatalf("MemberFlag constants: host=%d mask=%#x shift=%d", MemberFlagHost, MemberFlagConnMask, MemberFlagConnShift)
+	}
+	if ConnUnknown != 0 || ConnWired != 1 || ConnWifi != 2 {
+		t.Fatalf("Conn constants: unknown=%d wired=%d wifi=%d", ConnUnknown, ConnWired, ConnWifi)
+	}
+	if StatusPingTooHigh != 11 || StatusProbeRequired != 12 {
+		t.Fatalf("Status constants: ping_too_high=%d probe_required=%d", StatusPingTooHigh, StatusProbeRequired)
+	}
+
+	// Member.Flags conn bits: 0x01 | (2 << 1) = 0x05.
+	flags := MemberFlagHost | (ConnWifi << MemberFlagConnShift)
+	if flags != (0x01 | (2 << 1)) {
+		t.Fatalf("flags=%#x, want 0x05", flags)
+	}
+	m := Members{Sid: a8(1), Token: a16(2), Verdict: 1, Members: []Member{
+		{Number: 1, Xuid: 0x0009000000000001, Name: "H", Flags: flags, Ip: [4]byte{192, 0, 2, 1}, Port: 5000},
+	}}
+	gotM, err := UnmarshalMembers(m.Marshal())
+	if err != nil {
+		t.Fatalf("Members decode: %v", err)
+	}
+	if gotF := gotM.Members[0].Flags; gotF != 0x05 || (gotF&MemberFlagHost) == 0 || ((gotF&MemberFlagConnMask)>>MemberFlagConnShift) != ConnWifi {
+		t.Fatalf("Members flags=%#x, want 0x05 (host + wifi)", gotF)
+	}
+
+	// ConnTypeSet accepts 0..2 and rejects 3 and 255.
+	for _, ct := range []uint8{ConnUnknown, ConnWired, ConnWifi} {
+		b := ConnTypeSet{ConnType: ct}.Marshal()
+		if !bytes.Equal(b, []byte{ct}) {
+			t.Fatalf("ConnTypeSet(%d) bytes=%x", ct, b)
+		}
+		if got, err := UnmarshalConnTypeSet(b); err != nil || got.ConnType != ct {
+			t.Fatalf("ConnTypeSet(%d) decode: %#v %v", ct, got, err)
+		}
+	}
+	for _, bad := range []uint8{3, 255} {
+		if _, err := UnmarshalConnTypeSet([]byte{bad}); !errors.Is(err, ErrValue) {
+			t.Fatalf("ConnTypeSet(%d) decode: got %v, want ErrValue", bad, err)
+		}
+		if p := marshalPanics(ConnTypeSet{ConnType: bad}); !strings.Contains(p, "conn_type") {
+			t.Fatalf("ConnTypeSet(%d) Marshal panic=%q, want conn_type", bad, p)
+		}
+	}
+
+	// RoomJoinPing accepts path 0..2 and rejects 3 and 255.
+	for _, path := range []uint8{0, 1, 2} {
+		jp := RoomJoinPing{Sid: a8(0x11), ProbeToken: a16(0x22), MeasuredRttMs: 0x0123, Path: path}
+		b := jp.Marshal()
+		if got, err := UnmarshalRoomJoinPing(b); err != nil || !reflect.DeepEqual(got, jp) {
+			t.Fatalf("RoomJoinPing(path=%d) round-trip: %#v %v", path, got, err)
+		}
+	}
+	for _, bad := range []uint8{3, 255} {
+		jp := RoomJoinPing{Sid: a8(0x11), ProbeToken: a16(0x22), MeasuredRttMs: 50, Path: bad}
+		if _, err := UnmarshalRoomJoinPing(encodeLax(jp)); !errors.Is(err, ErrValue) {
+			t.Fatalf("RoomJoinPing(path=%d) decode: got %v, want ErrValue", bad, err)
+		}
+		if p := marshalPanics(jp); !strings.Contains(p, "path") {
+			t.Fatalf("RoomJoinPing(path=%d) Marshal panic=%q, want path", bad, p)
+		}
+	}
+
+	// RoomProbeGrant accepts any u8 status (R6).
+	pg := RoomProbeGrant{Req: 9, Status: 200, MaxPingMs: 150, HostNumber: 42, HostIp: [4]byte{192, 0, 2, 7}, HostPort: 9999, ProbeToken: a16(0x33)}
+	if got, err := UnmarshalRoomProbeGrant(pg.Marshal()); err != nil || !reflect.DeepEqual(got, pg) {
+		t.Fatalf("RoomProbeGrant status 200: %#v %v", got, err)
+	}
+
+	// Exact UDP wire layouts & header refusals for PreProbe (44 bytes) and PrePong (38 bytes).
+	pp := PreProbe{ProbeToken: a16(0x10), From: 0x04030201, To: 0x08070605, Id: 0x0C0B0A09, TMs: 0x100F0E0D, PeerIp: [4]byte{192, 0, 2, 9}, PeerPort: 0x1234}
+	ppBytes := pp.Marshal()
+	wantPp := append(mustHex(t, "4434524d0109"), seqBytes(16, 0x10)...)
+	wantPp = append(wantPp, mustHex(t, "01020304"+"05060708"+"090a0b0c"+"0d0e0f10"+"c0000209"+"3412")...)
+	if len(ppBytes) != 44 || !bytes.Equal(ppBytes, wantPp) {
+		t.Fatalf("PreProbe layout (%d bytes):\n got  %x\n want %x", len(ppBytes), ppBytes, wantPp)
+	}
+	pn := PrePong{ProbeToken: a16(0x20), From: 0x08070605, To: 0x04030201, Id: 0x0C0B0A09, TMs: 0x100F0E0D}
+	pnBytes := pn.Marshal()
+	wantPn := append(mustHex(t, "4434524d010a"), seqBytes(16, 0x20)...)
+	wantPn = append(wantPn, mustHex(t, "05060708"+"01020304"+"090a0b0c"+"0d0e0f10")...)
+	if len(pnBytes) != 38 || !bytes.Equal(pnBytes, wantPn) {
+		t.Fatalf("PrePong layout (%d bytes):\n got  %x\n want %x", len(pnBytes), pnBytes, wantPn)
+	}
+	badMagic := append([]byte(nil), ppBytes...)
+	badMagic[0] ^= 1
+	if _, err := UnmarshalPreProbe(badMagic); !errors.Is(err, ErrMagic) {
+		t.Errorf("PreProbe bad magic: %v", err)
+	}
+	badVer := append([]byte(nil), pnBytes...)
+	badVer[4] = 2
+	if _, err := UnmarshalPrePong(badVer); !errors.Is(err, ErrVersion) {
+		t.Errorf("PrePong bad ver: %v", err)
+	}
+	if _, err := UnmarshalPrePong(ppBytes[:38]); !errors.Is(err, ErrKind) {
+		t.Errorf("PreProbe read as PrePong: %v", err)
+	}
+	if _, err := UnmarshalPreProbe(append(append([]byte(nil), pnBytes...), 0, 0, 0, 0, 0, 0)); !errors.Is(err, ErrKind) {
+		t.Errorf("PrePong read as PreProbe: %v", err)
 	}
 }

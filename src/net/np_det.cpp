@@ -89,7 +89,14 @@
 #include "np_det_internal.h"
 #include "np_det_lanes.h"
 #include "np_digest.h"
+#include "np_rpo_workers_pure.h"
 #include "np_session.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>  // T18b: KindOfCurrentThread, KindNameOfCurrentThread (the clock registry)
+
+#include "../retail/rpo_rollback_runtime.h"
+#include "np_rollback_glue.h"  // T18b: rung 2's det frame, counters and clock registry (rollback exe only)
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -155,6 +162,37 @@ std::atomic<uint32_t> g_reader_threads{0}, g_reader_fallbacks{0};
 // The formulas and the never-backwards rule are in np_core.h; each thread keeps its own clock.
 thread_local ThreadClock t_clock;
 
+#if defined(DOA4_ROLLBACK)
+// T18b (G4-R11, G4-F B1, M1; ledger R404, R405): every thread's t_clock is registered with the rollback exe's clock
+// registry at its first use (each path that hands out t_clock calls RegisterClock first) and unregistered by the
+// guard's destructor at thread end; the cut's snapshot and rung 2's restore reach it through the registry. The kind
+// is read here, on the registering thread, before the registry's mutex: the thread record's kind (KindOfStart at
+// XThread::Create), or for a host XThread the kind its body bound (BindHostThreadKind). A thread ended from another
+// thread (TerminateThread) runs no destructor: its row stays, pointing at the thread's leaked TLS block.
+struct ClockGuard {
+  ThreadClock* clock = nullptr;
+  uint32_t thread_id = 0;
+  ~ClockGuard() {
+    if (clock != nullptr) doa4::rb::rewind::TheClocks().Unregister(clock, thread_id);
+  }
+};
+thread_local ClockGuard t_clock_guard;
+
+void RegisterClock() {
+  if (t_clock_guard.clock != nullptr) return;  // registered at this thread's first clock use
+  const uint8_t kind = rex::savestate::KindOfCurrentThread();
+  const char* kind_name = rex::savestate::KindNameOfCurrentThread();
+  // The four callers run on an XThread (GuestTime returns before t_clock on any other; the hooks run guest code). A
+  // thread that is not one is registered under id 0 with the kind read above (a host thread's: 0 unless bound), so
+  // the snapshot refuses it rather than missing it.
+  const uint32_t id =
+      rex::kernel::KernelThread::IsInThread() ? rex::kernel::KernelThread::GetCallingThread()->GetThreadID() : 0;
+  doa4::rb::rewind::TheClocks().Register(&t_clock, id, kind, kind_name);
+  t_clock_guard.thread_id = id;
+  t_clock_guard.clock = &t_clock;
+}
+
+#endif
 // The SDK's guest-time override: guest threads get the virtual clocks; host
 // threads (GPU vblank, kernel dispatch) keep the host clock; the audio worker, while it runs
 // a guest audio callback, gets time from its callback number (np_core.h AudioTimebase).
@@ -169,6 +207,9 @@ bool GuestTime(int kind, uint64_t* value) {
   if (!rex::kernel::KernelThread::IsInThread()) return false;  // a plain host thread (no KernelThread)
   rex::kernel::KernelThread* thread = rex::kernel::KernelThread::GetCallingThread();
   if (!thread->IsGuestThread()) return false;
+#if defined(DOA4_ROLLBACK)
+  RegisterClock();  // T18b: the clock registry (G4-R11)
+#endif
   *value = kind == 0 ? VirtualTimebase(&t_clock, Frame()) : VirtualFileTime(&t_clock, Frame());
   if (Tracing()) {
     auto* ts = rex::kernel::ThreadState::Get();
@@ -179,7 +220,13 @@ bool GuestTime(int kind, uint64_t* value) {
 
 // The keepalive fix for one call of sub_8275AD70 / sub_8275AEE0: true = return at once.
 bool KeepAliveSkip(KeepAliveFn fn, uint32_t lr) {
-  if (!doa4::np::Active() || !On(kKeepAlive)) return false;
+  const bool np_keepalive = doa4::np::Active() && On(kKeepAlive);
+#if defined(DOA4_ROLLBACK)
+  const bool rb_keepalive = doa4::rpo::rollback::Active();
+#else
+  const bool rb_keepalive = false;
+#endif
+  if (!np_keepalive && !rb_keepalive) return false;
   switch (ClassifyKeepAlive(fn, ThreadStart(), lr)) {
     case KeepAliveCall::kPass:
       return false;
@@ -254,6 +301,28 @@ void CounterValues(std::vector<uint32_t>* out) {
   for (int i = 0; i < kCounterCount; ++i) (*out)[i] = g_counters[i].load(std::memory_order_relaxed);
 }
 
+#if defined(DOA4_ROLLBACK)
+// T18b (G4-T: the det frame and the 19 counters; ledger R404): rung 2's snapshot and restore.
+static_assert(kGlueCounterCount == kCounterCount, "np_rollback_glue.h's counter count is np_det_internal.h's");
+void SetFrameForLoad(uint32_t F) { g_frame.store(F, std::memory_order_release); }
+bool CountersGet(uint32_t* out, int n) {
+  if (out == nullptr || n != kCounterCount) return false;
+  for (int i = 0; i < kCounterCount; ++i) out[i] = g_counters[i].load(std::memory_order_relaxed);
+  return true;
+}
+bool CountersSet(const uint32_t* in, int n) {
+  if (in == nullptr || n != kCounterCount) return false;
+  for (int i = 0; i < kCounterCount; ++i) g_counters[i].store(in[i], std::memory_order_relaxed);
+  return true;
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> SeedsGet() { return g_seeds.Snapshot(); }
+void SeedsSet(const std::vector<std::pair<uint32_t, uint32_t>>& snap) { g_seeds.Restore(snap); }
+
+doa4::np::ThreadClock SaveCurrentThreadClock() { return t_clock; }
+void RestoreCurrentThreadClock(const doa4::np::ThreadClock& saved) { t_clock = saved; }
+
+#endif
 bool Stopped() { return g_stopped.load(std::memory_order_relaxed); }
 uint32_t Frame() { return g_frame.load(std::memory_order_acquire); }
 
@@ -403,6 +472,9 @@ REX_HOOK_RAW(sub_82790138) {
       return;
     }
     if (IsMainThread()) SpinRead(ctx, base, uint32_t(ctx.lr));
+#if defined(DOA4_ROLLBACK)
+    RegisterClock();  // T18b: the clock registry (G4-R11)
+#endif
     ctx.r3.u64 = doa4::np::VirtualTickCount(&t_clock, Frame());
     TraceRead(kRdTick, uint32_t(ctx.lr));
     return;
@@ -419,6 +491,9 @@ REX_HOOK_RAW(sub_82792660) {
       ctx.r3.u64 = 1;
       return;
     }
+#if defined(DOA4_ROLLBACK)
+    RegisterClock();  // T18b: the clock registry (G4-R11)
+#endif
     rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::VirtualTimebase(&t_clock, Frame()));
     TraceRead(kRdQpc, uint32_t(ctx.lr));
     ctx.r3.u64 = 1;
@@ -435,6 +510,9 @@ REX_HOOK_RAW(sub_82790130) {
       rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::AudioFileTime(cb));
       return;
     }
+#if defined(DOA4_ROLLBACK)
+    RegisterClock();  // T18b: the clock registry (G4-R11)
+#endif
     rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::VirtualFileTime(&t_clock, Frame()));
     TraceRead(kRdFileTime, uint32_t(ctx.lr));
     return;
@@ -463,7 +541,17 @@ REX_HOOK_RAW(sub_82793B68) {
 #endif
     }
   }
-  if (!doa4::np::Active()) return;
+  if (!doa4::np::Active()) {
+    if (doa4::np::rpo_workers::IsJobWorkerEntry(start)) {
+      const uint32_t handle = ctx.r3.u32;
+      uint32_t tid = 0;
+      if (auto* title = rex::kernel::GetProcessRuntime(); title && handle) {
+        if (const auto thread = title->GetThreadRegistry().FindByHandle(handle)) tid = thread->GetThreadID();
+      }
+      RpoWorkerCreated(start, tid);
+    }
+    return;
+  }
   const uint32_t handle = ctx.r3.u32;
   uint32_t tid = 0;
   if (auto* title = rex::kernel::GetProcessRuntime(); title && handle) {

@@ -15,7 +15,7 @@ namespace doa4::setup {
 namespace fs = std::filesystem;
 
 std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start, const wchar_t* title) {
-  static constexpr sdl_dialog::Filter kTypes[] = {{"Disc images (*.iso)", "iso"}, {"All files", "*"}};
+  static constexpr sdl_dialog::Filter kTypes[] = {{"Disc images (*.iso; *.xiso)", "iso;xiso"}, {"All files", "*"}};
   return sdl_dialog::PickFile(static_cast<SDL_Window*>(owner_hwnd),
                               Utf8(fs::path(title ? title : L"Choose your Dead or Alive 4 disc image")), start, kTypes,
                               2);

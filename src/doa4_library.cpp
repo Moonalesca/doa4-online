@@ -133,6 +133,9 @@ std::array<uint8_t, 20> Identity(const Outfit& o) {
       case PartRef::Kind::kPart:
         text += "row " + sha(p.files.tpr) + " " + sha(p.files.cat) + "\n";
         break;
+      case PartRef::Kind::kWhole:
+        text += "whole " + sha(p.files.tpr) + " " + sha(p.files.cat) + "\n";
+        break;
       case PartRef::Kind::kNone:
         text += "row none\n";
         break;
@@ -195,7 +198,8 @@ class Format2 {
   std::string Line(size_t n, const std::vector<std::string_view>& w) {
     if (open_ && w[0] != "body") return Short();
     if (w[0] == "file") return FileLine(n, w);
-    if (w[0] == "part") return PartLine(n, w);
+    if (w[0] == "part") return PartLine(n, w, false);
+    if (w[0] == "whole") return PartLine(n, w, true);
     if (w[0] == "outfit") return OutfitLine(n, w);
     if (w[0] == "body") return BodyLine(n, w);
     if (w[0] == "package") return PackageLine(n, w);
@@ -216,7 +220,9 @@ class Format2 {
     for (Outfit& o : out_.outfits) {
       for (const FilePair& b : o.bodies) o.packages.push_back(PackageOf(b.tpr));
       for (const PartRef& p : o.parts) {
-        if (p.kind == PartRef::Kind::kPart) o.packages.push_back(PackageOf(p.files.tpr));
+        if (p.kind == PartRef::Kind::kPart || p.kind == PartRef::Kind::kWhole) {
+          o.packages.push_back(PackageOf(p.files.tpr));
+        }
       }
     }
     return {};
@@ -269,7 +275,7 @@ class Format2 {
     return {};
   }
 
-  std::string PartLine(size_t n, const std::vector<std::string_view>& w) {
+  std::string PartLine(size_t n, const std::vector<std::string_view>& w, bool whole) {
     if (w.size() != 6) return At(n, "a part line has 6 words, this one has " + std::to_string(w.size()));
     uint64_t v = 0;
     if (!Number(w[1], kCharacters - 1, &v)) return At(n, "bad character " + Quoted(w[1]));
@@ -289,7 +295,7 @@ class Format2 {
     }
     part_lines_.emplace(key, std::make_pair(n, out_.parts.size()));
     model_tprs_.insert(tpr->name);
-    out_.parts.push_back(Part{int(v), std::string(w[2]), FilePair{*tpr, *cat}, std::string(w[5]), {}});
+    out_.parts.push_back(Part{int(v), std::string(w[2]), FilePair{*tpr, *cat}, std::string(w[5]), {}, whole});
     return {};
   }
 
@@ -336,7 +342,7 @@ class Format2 {
           return At(n, Quoted(e) + " is not a part of character " + std::to_string(o.character) + " in this source");
         }
         const Part& part = out_.parts[it->second.second];
-        ref.kind = PartRef::Kind::kPart;
+        ref.kind = part.whole ? PartRef::Kind::kWhole : PartRef::Kind::kPart;
         ref.id = part.id;
         ref.files = part.files;
         ref.row_name = part.row_name;
@@ -689,7 +695,9 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
   }
   std::vector<const FilePair*> models;  // bodies, then part rows (null for none and retail rows)
   for (const FilePair& b : outfit.bodies) models.push_back(&b);
-  for (const PartRef& p : outfit.parts) models.push_back(p.kind == PartRef::Kind::kPart ? &p.files : nullptr);
+  for (const PartRef& p : outfit.parts) {
+    models.push_back((p.kind == PartRef::Kind::kPart || p.kind == PartRef::Kind::kWhole) ? &p.files : nullptr);
+  }
   for (const FilePair* m : models) {
     for (const File* f : {m ? &m->tpr : nullptr, m ? &m->cat : nullptr}) {
       if (f && f->size >= afs::kEntryLimit) return f->name + " is above " + std::to_string(afs::kEntryLimit - 1) + " bytes";

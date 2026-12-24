@@ -30,8 +30,10 @@
 
 #include "doa4_alpha_colours.h"
 #include "doa4_colour_costumes.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_guest.h"
 #include "doa4_teleport_light.h"
+#include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (rollback levelling, ledger R216): empty in the plain target
 
 extern "C" {
 REX_EXTERN(__imp__sub_82378CB8);
@@ -48,11 +50,13 @@ namespace tl = doa4::teleport_light;
 doa4::GuestBytes Guest(uint8_t* base) {
   return doa4::GuestBytes{
       [base](uint32_t a) { return *rex::memory::GuestPtr(base, a); },
-      [base](uint32_t a, uint8_t v) { *rex::memory::GuestPtr(base, a) = v; },
+      [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(rex::memory::GuestPtr(base, a), 1); *rex::memory::GuestPtr(base, a) = v; },
       [base](uint32_t a, uint32_t v) { rex::memory::store_and_swap<uint32_t>(rex::memory::GuestPtr(base, a), v); }};
 }
 
-tl::SetStore g_store;
+// Deterministic per-recipe block indices: in mixed-colour Alpha-152 mirrors under rollback, a speculative teleport on
+// one peer must not shift the other colour's light-set descriptor VA stored in guest FxNodeObjects.
+tl::SetStore g_store{/*deterministic_per_recipe=*/true};
 tl::RefusalLatch g_latch;
 ac::HookSite g_light_site;
 
@@ -154,7 +158,11 @@ std::atomic<bool> g_full_said{false};
 }  // namespace
 
 // D5: the fighter of this thread's effect commands, for the call.
+// While Free Camera is paused (fx_UpdateEffectNodeLists skipped), skip spawning
+// fighter effects so persistent (bit-31 / 0x8302F048) emitters cannot pile up in
+// fx_GetEffectManager()->liveNodes and overflow g_gfx_FrameArena.
 REX_HOOK_RAW(sub_82378CB8) {
+  if (doa4::freecam::runtime::ShouldFreezeTimers()) return;
   tl::FighterScope scope(ctx.r3.u32 < 4 ? int(ctx.r3.u32) : -1);
   __imp__sub_82378CB8(ctx, base);
 }

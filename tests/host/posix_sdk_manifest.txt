@@ -15,5 +15,15 @@
 # The rules of tests/host/posix_manifest.txt for which test gets a run line and for the words of a left-out reason
 # are not applied to this file: a left-out reason here is free text.
 
+cp_discard | tests/host/cp_discard_host_test.cpp | -I include
+cp_drain | tests/host/cp_drain_host_test.cpp | -I include
+pad_calibration | tests/host/pad_calibration_host_test.cpp | -I include
+!savestate_announce | Windows-only memory_win.cpp and VirtualProtect test harness
+!savestate_log | Windows-only memory_win.cpp and VirtualProtect test harness
+!savestate_map | Windows-only memory_win.cpp and VirtualProtect test harness
+!savestate_observe | Windows-only memory_win.cpp and VirtualProtect test harness
+!savestate_threads | Windows-only memory_win.cpp and VirtualProtect test harness
+!savestate_view | Windows-only memory_win.cpp and VirtualProtect test harness
 submit_snapshot | tests/host/submit_snapshot_host_test.cpp src/gpu/submit_snapshot.cpp | -I include -DREX_SUBMIT_SNAPSHOT_HOST_TEST -pthread
 unlocked | tests/host/unlocked_host_test.cpp | -I include -ffp-contract=off
+upload_segment | tests/host/upload_segment_host_test.cpp | -I include -I src

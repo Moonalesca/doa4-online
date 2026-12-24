@@ -28,7 +28,7 @@
 // sub_82758800 the device's, the camera's projection and view-projection (64 bytes each) and through sub_8276A6F0 the
 // matrix store's projection, the device's scissor enable and rectangle and through sub_82758738 its window scissor,
 // and, with the colour slots installed, her RefractColor and outline words (doa4_alpha_colours.h, BeginFighterDraw).
-// The first time the pass runs for a view (player 1's panel, player 2's panel), one log line says whether a snapshot of
+// The first time the pass runs for a view (views 0..3: main panels and Tag partner panels), one log line says whether a snapshot of
 // those fields taken before equals one taken after. What the game's own functions leave behind as they do in a match is
 // not put back and needs no putting back: the pass's resources (made once), the zoom box the pass works out anew every
 // time (0x82C4D0C4, 0x831A61CC), and the render states, shader constants and matrices of its own draws, which the next
@@ -62,8 +62,10 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_guest.h"
+#include "doa4_lobby_tv.h"
 #include "doa4_tweaks.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_82A3DCB0);
@@ -80,6 +82,20 @@ REX_EXTERN(__imp__sub_82758738);  // (device, rectangle): the scissor rectangle
 REX_EXTERN(__imp__sub_82758800);  // (device, viewport): the viewport
 REX_EXTERN(__imp__sub_82378918);  // the aura pass
 REX_EXTERN(__imp__sub_82733A90);  // the effect draw
+// Single-frame 60 fps lobby TV pass helpers (called by REX_HOOK_RAW(sub_824F4E90)).
+// Using the public sub_* names ensures any hook (notably np_det_workers's sub_82566920
+// stage-wait) still runs as in retail codegen.
+REX_EXTERN(sub_824F53A0);  // scene_TransitionSetupViewport
+REX_EXTERN(sub_824F54F0);  // gfx_ClearViaQuadWithColorVector
+REX_EXTERN(sub_82566B80);  // stage_CallObjectVfunc18
+REX_EXTERN(sub_824F5320);  // scene_TransitionCommitFrame
+REX_EXTERN(sub_82566920);  // stage_StepObjectAndQueueRender (hooked for stage-wait)
+REX_EXTERN(sub_82354EB8);  // gfx_DrawFighterModelsAllPassIndices
+REX_EXTERN(sub_82354F30);  // fx_RunEffectManagerAndResetFrameCounters
+REX_EXTERN(sub_824F10D8);  // gfx_FlushQueuedDrawListArrays
+REX_EXTERN(sub_824F5230);  // scene_TransitionCaptureFrame
+REX_EXTERN(sub_824B2EE0);  // gfx_RenderSplitScreenViewPasses
+REX_EXTERN(sub_824F0F00);  // gfx_BeginFrameTilingAndClearDrawLists
 }
 
 namespace {
@@ -101,6 +117,7 @@ struct GuestMem {
 
 uint32_t Get32(const uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }
 void Put32(uint8_t* base, uint32_t a, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + a, 4);
   base[a] = uint8_t(v >> 24), base[a + 1] = uint8_t(v >> 16), base[a + 2] = uint8_t(v >> 8), base[a + 3] = uint8_t(v);
 }
 void GetFloats(const uint8_t* base, uint32_t a, float* out, uint32_t n) {
@@ -159,6 +176,7 @@ void SetProjection(PPCContext& ctx, uint8_t* base) {
   ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);
   ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);
   ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);
+  DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);
   std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);
   __imp__sub_8276A6F0(ctx, base);
 }
@@ -255,7 +273,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   // previewed costume goes in around them (doa4_alpha_colours.h; the hook on sub_8245C270 does not see this __imp__ call),
   // the panel's player being the view; nothing is written without the colour slots installed or for a model with no row.
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
-                               [base](uint32_t address, uint8_t value) { base[address] = value; }};
+                               [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
   const doa4::alpha_colours::Saved colour = doa4::alpha_colours::BeginFighterDraw(guest, call.view);
   if (doa4::alpha_colours::Installed()) doa4::alpha_colours::NoteFighterRow(call.view, colour);
   t_in_pass = true;
@@ -272,9 +290,12 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
 
   // Everything back: scissor, viewport, the camera's matrices and the store's projection, the gate.
   SetScissor(ctx, base, device, scissor_on, scissor_rect);
+  DOA4_RB_ANNOUNCE(base + as::kViewport, sizeof(viewport));
   std::memcpy(base + as::kViewport, viewport, sizeof(viewport));
   SetViewport(ctx, base, device);
+  DOA4_RB_ANNOUNCE(base + as::kProjection, 64);
   std::memcpy(base + as::kProjection, projection, 64);
+  DOA4_RB_ANNOUNCE(base + as::kViewProjection, 64);
   std::memcpy(base + as::kViewProjection, view_projection, 64);
   SetProjection(ctx, base);
   Put32(base, as::kGate, call.gate);
@@ -294,7 +315,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
 struct GuestRW {
   uint8_t* base;
   uint8_t operator()(uint32_t address) const { return base[address]; }
-  void Put8(uint32_t address, uint8_t value) const { base[address] = value; }
+  void Put8(uint32_t address, uint8_t value) const { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }
 };
 struct GuestOk {  // every guest pointer the aura code follows is checked first
   const uint8_t* base;
@@ -379,7 +400,7 @@ void Enable(bool on) { g_enabled.store(on, std::memory_order_release); }
 REX_HOOK_RAW(sub_82A3DCB0) {
   __imp__sub_82A3DCB0(ctx, base);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
-                               [base](uint32_t address, uint8_t value) { base[address] = value; }};
+                               [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
   const size_t written = doa4::tweaks::FillAlpha152RandomCell(guest, g_enabled.load(std::memory_order_acquire));
   if (written != 0) {
     REXLOG_INFO("[doa4][ALPHA152] the 24th select cell: Random's record written after the game's boot copy ({} bytes at "
@@ -396,6 +417,62 @@ REX_HOOK_RAW(sub_824F4E90) {
     if (screen) {
       g_screen_w.store(screen->w, std::memory_order_relaxed);
       g_screen_h.store(screen->h, std::memory_order_relaxed);
+    }
+  }
+  // Fix retail's broken single-frame TV pass (case 1 of sub_824F4E90, enabled by sub_823EAE20's
+  // 60 fps lobby TV hook). See doa4_lobby_tv.h for why retail's case 1 double-calls BeginTiling.
+  const uint32_t obj = ctx.r3.u32;
+  if (obj != 0u) {
+    namespace tv = doa4::lobby_tv;
+    const uint32_t state = Get32(base, obj + tv::kStateOffset);
+    const uint32_t phase = Get32(base, obj + tv::kPhaseOffset);
+    const uint32_t tex0 = Get32(base, obj + tv::kTex0Offset);
+    const uint32_t tex1 = Get32(base, obj + tv::kTex1Offset);
+    if (tv::ShouldRunFixedSingleFramePass(state, phase, tex0, tex1)) {
+      const uint64_t saved_lr = ctx.lr;
+      struct GuestCallbacks {
+        PPCContext& ctx;
+        uint8_t* base;
+        uint32_t obj;
+        void setup_viewport() {
+          ctx.r3.u64 = obj;
+          sub_824F53A0(ctx, base);
+        }
+        void clear_target() {
+          ctx.r3.u64 = obj;
+          sub_824F54F0(ctx, base);
+        }
+        void stage_vfunc18() { sub_82566B80(ctx, base); }
+        void commit_frame() {
+          ctx.r3.u64 = obj;
+          sub_824F5320(ctx, base);
+        }
+        void stage_update() {
+          ctx.lr = tv::kStageUpdateReturnAddr;
+          sub_82566920(ctx, base);
+        }
+        void draw_fighters() { sub_82354EB8(ctx, base); }
+        void run_effects() { sub_82354F30(ctx, base); }
+        void flush_draw_lists() { sub_824F10D8(ctx, base); }
+        void capture_frame() {
+          ctx.r3.u64 = obj;
+          sub_824F5230(ctx, base);
+        }
+        void render_split_banner() { sub_824B2EE0(ctx, base); }
+        void begin_frame_tiling() { sub_824F0F00(ctx, base); }
+        void schedule_idle_skip(int32_t idle_skip) {
+          DOA4_RB_ANNOUNCE(base + obj + tv::kCountdownOffset, 4);
+          rex::memory::store_and_swap<uint32_t>(base + obj + tv::kCountdownOffset,
+                                                static_cast<uint32_t>(idle_skip));
+          DOA4_RB_ANNOUNCE(base + obj + tv::kPhaseOffset, 4);
+          rex::memory::store_and_swap<uint32_t>(base + obj + tv::kPhaseOffset, 0u);
+        }
+      } cb{ctx, base, obj};
+      const int32_t idle_skip = static_cast<int32_t>(Get32(base, obj + tv::kIdleSkipOffset));
+      tv::RunSingleFrameTvPass(cb, idle_skip);
+      ctx.lr = saved_lr;
+      ctx.r3.u64 = 1u;
+      return;
     }
   }
   __imp__sub_824F4E90(ctx, base);

@@ -121,9 +121,10 @@ core::Vec3 AnchorSum(const core::Blend& blend, const core::Maps& maps, const cor
 void WriteRecordHeader(std::vector<uint8_t>& rec, const core::Vec3& piv, bool rest_pull);
 
 // ---------------------------------------------------------------- X040 Task 7b: rule H2 (--head-fit, convert.py:1672-1704)
-// head_box(m, origin): every decl of object 0, each decl's position element (stream 0, usage 0, usage index 0) over its
-// head[5] vertices, '>3f' widened to double, plus origin; returns (P.min(0), P.max(0)).
-std::pair<core::Vec3, core::Vec3> HeadBox(const core::Model& m, const core::Vec3& origin);
+// head_box(m, origin, obj_index): every decl of object `obj_index` (default 0; 2 for vcoAA.tpr whose geo[0..1] are eyes),
+// each decl's position element (stream 0, usage 0, usage index 0) over its head[5] vertices, '>3f' widened to double, plus
+// origin; returns (P.min(0), P.max(0)).
+std::pair<core::Vec3, core::Vec3> HeadBox(const core::Model& m, const core::Vec3& origin, size_t obj_index = 0);
 // HeadBox's last two lines on given points (test seam): P = np.array(P) + np.array(origin); P.min(0), P.max(0).
 std::pair<core::Vec3, core::Vec3> BoxOf(std::span<const core::Vec3> P, const core::Vec3& origin);
 // The shape assert (`np.abs((hi4 - lo4) - (hi2 - lo2)).max() < 0.001`, else "rule H2: the two heads differ in shape";

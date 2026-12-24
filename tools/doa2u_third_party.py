@@ -43,6 +43,7 @@ RUNTIME_PACKS = ("runtimepack.Microsoft.NETCore.App.Runtime.", "runtimepack.Micr
 NATIVE = (".dll", ".pyd", ".exe", ".lib")
 ROOTS = ("engine/_internal/python/", "engine/_internal/native/")
 SP = "engine/_internal/python/Lib/site-packages/"
+SP_LINUX = "engine/_internal/python/lib/python3.12/site-packages/"
 # R2-4: the extension modules by name (the bundle's own today), never a folder pattern: a new .pyd is not proposed
 _CPYTHON_PYD = ("_asyncio", "_bz2", "_ctypes", "_ctypes_test", "_decimal", "_elementtree", "_hashlib", "_lzma", "_msi",
                 "_multiprocessing", "_overlapped", "_queue", "_socket", "_sqlite3", "_ssl", "_testbuffer", "_testcapi",
@@ -80,6 +81,12 @@ SOURCES = (
     ("openblas", SP + r"numpy\.libs/libopenblas[^/]*\.dll", "numpy",
      (SP + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"), "numpy {version} (OpenBLAS)", "1.26.x"),
     ("unicorn", SP + r"unicorn/lib/unicorn\.(dll|lib)", "unicorn", None, "unicorn {version}", "2.x"),
+    ("cpython-linux", r"engine/_internal/python/bin/python3", None, None,
+     "CPython {version} (python-build-standalone Linux x86_64)", "3.12.16"),
+    ("numpy-linux", SP_LINUX + r"numpy/" + _names(_NUMPY_PYD) + r"\.cpython-312-x86_64-linux-gnu\.so", "numpy",
+     (SP_LINUX + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"), "numpy {version}", "1.26.3"),
+    ("pillow-libs-linux", SP_LINUX + r"pillow\.libs/lib(jpeg|lcms2)-[^/]+\.so(?:\.[0-9]+)*", "pillow",
+     (SP_LINUX + "PIL/_version.py", r"__version__\s*=\s*['\"]([^'\"]+)['\"]"), "Pillow {version} (bundled native libs)", "10.2.0"),
 )
 
 

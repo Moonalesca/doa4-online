@@ -45,7 +45,7 @@ std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start, con
                               IID_PPV_ARGS(&dialog)))) {
     return std::nullopt;
   }
-  const COMDLG_FILTERSPEC types[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
+  const COMDLG_FILTERSPEC types[] = {{L"Disc images (*.iso; *.xiso)", L"*.iso;*.xiso"}, {L"All files", L"*.*"}};
   dialog->SetFileTypes(2, types);
   dialog->SetFileTypeIndex(1);
   DWORD options = 0;

@@ -84,6 +84,7 @@ MSVC_CALL = re.compile(r"(?<![\w.>:])(_[a-z]\w*|\w+_s)\s*\(")
 # Names of that spelling that are portable all the same (a project function, a C11 Annex K name with a fallback):
 # Add a name here only with a comment that says where it is defined for every platform.
 PORTABLE_CALLS = frozenset((
+    "_exit",       # POSIX <unistd.h> child-process exit after fork()
     "_mm_getcsr",  # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
     "_mm_setcsr",  # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
     "on_s",        # local helper lambda in src/doa4_suitconv_neck.cpp (not C11 Annex K)

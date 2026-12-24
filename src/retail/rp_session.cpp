@@ -239,22 +239,34 @@ SearchRequest DecodeSearch(std::span<const uint8_t, kSearchRequestSize> b) {
   return r;
 }
 
-SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index, HostForm form) {
+SearchByIdRequest DecodeSearchById(std::span<const uint8_t, kSearchByIdRequestSize> b) {
+  SearchByIdRequest r;
+  r.user_index = Get32(b.data());
+  r.sid = Get64(b.data() + 4);
+  r.results_size = Get32(b.data() + 12);
+  r.results_ptr = Get32(b.data() + 16);
+  return r;
+}
+
+namespace {
+
+SearchReply BuildSearchImpl(uint32_t num_results, uint32_t results_size, uint32_t results_ptr,
+                            const std::vector<Session>& sessions, std::optional<int> own_index, HostForm form) {
   SearchReply reply;
-  if (r.results_ptr == 0 || r.results_size < kHeaderSize ||
-      uint64_t(r.results_ptr) + r.results_size > 0x100000000ull) {
+  if (results_ptr == 0 || results_size < kHeaderSize ||
+      uint64_t(results_ptr) + results_size > 0x100000000ull) {
     reply.code = kInvalidArg;
     return reply;
   }
   std::vector<const Session*> found;
   for (const Session& s : sessions) {
-    if (s.host == own_index) {
+    if (own_index && s.host == *own_index) {
       ++reply.own;
     } else {
       found.push_back(&s);
     }
   }
-  const size_t asked = std::min<size_t>(found.size(), r.num_results);
+  const size_t asked = std::min<size_t>(found.size(), num_results);
   reply.over_count = uint32_t(found.size() - asked);
   // The longest prefix of `asked` whose results array and blocks fit whole (64-bit sums: no wrap).
   auto end_for = [&](size_t k) {
@@ -276,13 +288,13 @@ SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sess
     return end;
   };
   size_t k = asked;
-  while (k > 0 && end_for(k) > r.results_size) --k;
+  while (k > 0 && end_for(k) > results_size) --k;
   reply.no_room = uint32_t(asked - k);
   const uint64_t total = end_for(k);
   reply.bytes.assign(size_t(total), 0);
   uint8_t* out = reply.bytes.data();
   Put32(out, uint32_t(k));
-  Put32(out + 4, r.results_ptr + kHeaderSize);
+  Put32(out + 4, results_ptr + kHeaderSize);
   uint32_t at = Align8(kHeaderSize + kResultSize * uint32_t(k));
   for (size_t i = 0; i < k; ++i) {
     const Session& s = *found[i];
@@ -297,7 +309,7 @@ SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sess
     Put32(res + 80, uint32_t(s.contexts.size()));
     if (!s.contexts.empty()) {
       at = Align8(at);
-      Put32(res + 88, r.results_ptr + at);
+      Put32(res + 88, results_ptr + at);
       for (const auto& [id, value] : s.contexts) {
         Put32(out + at, id);
         Put32(out + at + 4, value);
@@ -306,7 +318,7 @@ SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sess
     }
     if (!s.properties.empty()) {
       at = Align8(at);
-      Put32(res + 84, r.results_ptr + at);
+      Put32(res + 84, results_ptr + at);
       for (const auto& [id, value] : s.properties) {
         Put32(out + at, id);
         out[at + 8] = uint8_t(id >> 28);  // X_USER_DATA type
@@ -318,6 +330,39 @@ SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sess
   }
   reply.code = kSuccess;
   return reply;
+}
+
+}  // namespace
+
+SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index, HostForm form) {
+  return BuildSearchImpl(r.num_results, r.results_size, r.results_ptr, sessions, own_index, form);
+}
+
+SearchReply BuildSearchById(const SearchByIdRequest& r, const std::optional<Session>& session, HostForm form) {
+  std::vector<Session> list;
+  if (session) {
+    Session compact;
+    compact.id = session->id;
+    compact.host = session->host;
+    compact.open_public = session->open_public;
+    compact.open_private = session->open_private;
+    compact.filled_public = session->filled_public;
+    compact.filled_private = session->filled_private;
+    for (const auto& [id, value] : session->contexts) {
+      if (id == 3u || id == 4u || id == 5u || id == 0x0000800Au) {
+        compact.contexts.emplace_back(id, value);
+      }
+    }
+    for (const auto& [id, value] : session->properties) {
+      if (id == 0x10000001u) {
+        compact.properties.emplace_back(id, value);
+      }
+    }
+    std::sort(compact.contexts.begin(), compact.contexts.end());
+    std::sort(compact.properties.begin(), compact.properties.end());
+    list.push_back(std::move(compact));
+  }
+  return BuildSearchImpl(1u, r.results_size, r.results_ptr, list, std::nullopt, form);
 }
 
 meet::Status Putter::Put(uint64_t id, const meet::Record& record) {

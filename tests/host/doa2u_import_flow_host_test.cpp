@@ -104,7 +104,7 @@ static void WriteFile(const fs::path& p, const std::string& bytes) {
 static fs::path MakeExe(const fs::path& root, bool with_python = true) {
   const fs::path exe = root / "exe";
   fs::create_directories(exe / "doa2u" / "importer");
-  if (with_python) WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+  if (with_python) WriteFile(PythonExe(exe), "MZ");
   return exe;
 }
 
@@ -117,7 +117,7 @@ static std::string MarkerJson(const std::string& content_id, int library_version
 // What a finished download leaves (SwapIn): <exe>/doa2u with the marker and python.exe.
 static void InstallImporter(const fs::path& exe, const std::string& content_id) {
   WriteFile(exe / "doa2u" / "importer.json", MarkerJson(content_id));
-  WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+  WriteFile(PythonExe(exe), "MZ");
 }
 
 // ---- The fake job ------------------------------------------------------------------------------------------------------
@@ -450,7 +450,7 @@ static fs::path LogOf(const Env& e) { return e.ud / "costumes_work" / "doa2u-imp
 // constraints.md "Exact player texts", copied here as literals (the rows below compare against the constants).
 static void TestTexts() {
   g_row = "texts";
-  CHECK(kSectionTitle == "DOA2U costumes (optional): needs your own copy of Dead or Alive 2 Ultimate");
+  CHECK(kSectionTitle == "DOA2U (NTSC) costumes (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate");
   CHECK(kReadyLine == "The DOA2U costumes are ready. They are put in place when the game next starts.");
   CHECK(kRestartLine == "Restart the game to use them.");
   CHECK(kCancelledLine == "Import cancelled. Nothing was changed.");
@@ -942,13 +942,20 @@ static void TestBuildRequest() {
   g_row = "build_request";
   const fs::path exe = "E:/DOA4 Online", ud = "C:/ud x", game = "D:/game", src = "F:/DOA2U", log = "C:/ud x/l.log";
   const JobRequest r = BuildRequest(exe, ud, game, src, log);
+#if defined(_WIN32)
   CHECK(PythonExe(exe) == exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe");
+  const fs::path want_probe = (exe / "dead_or_alive_4.exe").make_preferred();
+#else
+  CHECK(PythonExe(exe) == exe / "doa2u" / "engine" / "_internal" / "python" / "bin" / "python3");
+  const fs::path want_probe = (exe / "dead_or_alive_4").make_preferred();
+#endif
   CHECK(r.exe == PythonExe(exe));
   CHECK(r.cwd == exe / "doa2u" / "importer");
   CHECK(r.log == log);
   const std::vector<std::wstring> want = {L"-X", L"utf8", L"-E", L"-s", L"-B", L"-m", L"doa2u_importer", L"import",
                                           L"--user-data", ud.wstring(), L"--engine", (exe / "doa2u" / "engine").wstring(),
-                                          L"--game", game.wstring(), L"--doa2u", src.wstring(), L"--from-game",
+                                          L"--game", game.wstring(), L"--doa2u", src.wstring(),
+                                          L"--probe-exe", want_probe.wstring(), L"--from-game",
                                           L"--progress"};
   CHECK(r.args == want);
   for (const auto& a : r.args) CHECK(a != L"--cache");

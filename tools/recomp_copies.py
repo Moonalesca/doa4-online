@@ -8,12 +8,17 @@ comment is not the instruction expected.
 import glob
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
+from generated_bodies import fold_register_locals  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 GENERATED = os.path.join(ROOT, "generated", "default")
 
 
 def generated_body(func):
+    """The body as the copies in src write it: register locals back in ctx (tools/generated_bodies.py)."""
     header = f"DEFINE_REX_FUNC(sub_{func}) {{"
     for path in sorted(glob.glob(os.path.join(GENERATED, "dead_or_alive_4_recomp.*.cpp"))):
         with open(path, encoding="utf-8", newline="") as f:
@@ -24,7 +29,7 @@ def generated_body(func):
             while lines[i] != "}":
                 out.append(lines[i])
                 i += 1
-            return out
+            return fold_register_locals(out)
     raise SystemExit(f"sub_{func}: not in generated/default")
 
 

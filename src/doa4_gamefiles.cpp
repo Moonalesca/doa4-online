@@ -234,7 +234,8 @@ UserDataChoice ChooseUserData(const fs::path& sdk_value, bool from_command_line,
 }
 
 StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
-                            const std::function<bool(const fs::path&)>& has_xex) {
+                            const std::function<bool(const fs::path&)>& has_xex,
+                            const fs::path& portable_default) {
   StartChoice choice;
   if (!command_line.empty()) {
     if (has_xex(command_line)) {
@@ -252,6 +253,10 @@ StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
     } else {
       choice.reason = "The game files were not found at " + Utf8(saved) + ".";
     }
+    return choice;
+  }
+  if (!portable_default.empty() && has_xex(portable_default)) {
+    choice.path = portable_default;
   }
   return choice;
 }
@@ -313,6 +318,35 @@ Verdict CheckFolder(const fs::path& dir, std::string_view expected_sha1) {
   const auto digest = Sha1OfFile(dir / kXexName);
   if (!digest) return Verdict::kUnreadable;
   return *digest == expected_sha1 ? Verdict::kOk : Verdict::kWrongVersion;
+}
+
+Verdict VerifyStartChoice(StartChoice* choice,
+                          const std::function<Verdict(const fs::path&)>& check_folder) {
+  if (!choice || choice->path.empty()) return Verdict::kNoXex;
+  const Verdict verdict = check_folder(choice->path);
+  if (verdict == Verdict::kOk) return Verdict::kOk;
+  const std::string bad_path = Utf8(choice->path);
+  choice->path.clear();
+  choice->from_command_line = false;
+  switch (verdict) {
+    case Verdict::kWrongVersion:
+      choice->reason = "The game files in \"" + bad_path + "\" are not " +
+                       std::string(kSupportedDisc) + " (expected default.xex SHA-1 " +
+                       std::string(kSupportedXexSha1) + ").";
+      break;
+    case Verdict::kIncomplete:
+      choice->reason = "The game files in \"" + bad_path +
+                       "\" hold an unfinished extraction (a .part file). Delete the folder and "
+                       "extract the disc image again.";
+      break;
+    case Verdict::kUnreadable:
+      choice->reason = "default.xex in \"" + bad_path + "\" could not be read.";
+      break;
+    default:
+      choice->reason = "The game files were not found at \"" + bad_path + "\".";
+      break;
+  }
+  return verdict;
 }
 
 TargetState InspectTarget(const fs::path& target) {

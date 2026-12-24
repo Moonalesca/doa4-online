@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../../src/doa4_updater.h"
+#include "miniz.h"
 
 namespace fs = std::filesystem;
 namespace up = doa4::updater;
@@ -1253,6 +1254,180 @@ static void TestCancelSkipsDone() {
   CHECK(!up::Cancelling());
 }
 
+static std::string MakeZipBytes(const std::vector<std::pair<std::string, std::string>>& entries) {
+  mz_zip_archive zip{};
+  if (!mz_zip_writer_init_heap(&zip, 0, 0)) return {};
+  for (const auto& [name, data] : entries) {
+    if (!mz_zip_writer_add_mem(&zip, name.c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION)) {
+      mz_zip_writer_end(&zip);
+      return {};
+    }
+  }
+  void* buf = nullptr;
+  size_t len = 0;
+  std::string out;
+  if (mz_zip_writer_finalize_heap_archive(&zip, &buf, &len) && buf) {
+    out.assign(static_cast<const char*>(buf), len);
+    mz_free(buf);
+  }
+  mz_zip_writer_end(&zip);
+  return out;
+}
+
+static void TestWindowsZipChooseAndUpdate() {
+  // GameEnv wires ExtractWindowsZip when built with DOA4_UPDATER_WITH_ZIP.
+  CHECK(bool(up::GameEnv().extract_zip));
+
+  // 1. Choose() prefers newer Windows archive release over older loose-asset release, skips newer Linux-only release,
+  //    and refuses SHA256SUMS-windows.txt without matching DOA4-<tag>-Windows-x64.zip.
+  {
+    const std::string json = "[" +
+        Release("alpha-v0.4.26", {"DOA4-alpha-v0.4.26-Linux-x64.tar.gz", "SHA256SUMS-linux.txt"}) + "," +
+        Release("alpha-v0.4.25", {"DOA4-alpha-v0.4.25-Windows-x64.zip", "SHA256SUMS-windows.txt",
+                                  "DOA4-alpha-v0.4.25-Linux-x64.tar.gz", "SHA256SUMS-linux.txt"}) + "," +
+        Release("alpha-v0.4.24", kAll) + "]";
+    const up::Choice c = up::Choose(json, "alpha", "alpha-v0.4.24", up::Platform::kWindows);
+    CHECK(c.update && !c.replaces_dev);
+    CHECK_EQ(c.tag, "alpha-v0.4.25");
+    CHECK(c.urls.count("DOA4-alpha-v0.4.25-Windows-x64.zip") == 1);
+    CHECK(c.urls.count(up::kWindowsSumsName) == 1);
+    CHECK(c.urls.count("rexapp.dll") == 0);
+  }
+  {
+    const std::string missing_zip = "[" + Release("alpha-v0.4.25", {"SHA256SUMS-windows.txt"}) + "]";
+    const up::Choice c = up::Choose(missing_zip, "alpha", "alpha-v0.4.24", up::Platform::kWindows);
+    CHECK(!c.update && c.tag.empty());
+    CHECK(Has(c.message, "Windows release archive"));
+  }
+
+  // 2. Real ExtractWindowsZip: extracts only SHA256SUMS.txt and top-level .exe/.dll, skips docs/subfolders,
+  //    refuses missing SHA256SUMS.txt, corrupt zip, and case-insensitive duplicates.
+  {
+    const fs::path d = NewDir("winzip_extract");
+    const fs::path zip_p = d / "rel.zip";
+    const fs::path dest = d / "out";
+    std::error_code ec;
+    fs::create_directories(dest, ec);
+    const std::string bytes = MakeZipBytes({
+        {"dead_or_alive_4.exe", NewContent(0)},
+        {"rexapp.dll", NewContent(1)},
+        {"TracyClient.dll", NewContent(2)},
+        {"SHA256SUMS.txt", SumsText()},
+        {"README-netplay.txt", "readme"},
+        {"THIRD_PARTY_NOTICES.md", "notices"},
+        {"recomplauncher.json", "{}"},
+        {"sub/evil.dll", "nope"},
+        {"../escape.dll", "nope"},
+    });
+    CHECK(!bytes.empty());
+    Write(zip_p, bytes);
+    std::string err;
+    CHECK(up::ExtractWindowsZip(zip_p, dest, &err));
+    CHECK(err.empty());
+    std::string got;
+    CHECK(Read(dest / "dead_or_alive_4.exe", &got) && got == NewContent(0));
+    CHECK(Read(dest / "rexapp.dll", &got) && got == NewContent(1));
+    CHECK(Read(dest / "TracyClient.dll", &got) && got == NewContent(2));
+    CHECK(Read(dest / "SHA256SUMS.txt", &got) && got == SumsText());
+    CHECK(!Exists(dest / "README-netplay.txt"));
+    CHECK(!Exists(dest / "THIRD_PARTY_NOTICES.md"));
+    CHECK(!Exists(dest / "recomplauncher.json"));
+    CHECK(!Exists(dest / "sub"));
+    CHECK(!Exists(d / "escape.dll"));
+  }
+  {
+    const fs::path d = NewDir("winzip_bad");
+    auto fresh_dest = [&](const char* name) {
+      const fs::path p = d / name;
+      std::error_code ec;
+      fs::create_directories(p, ec);
+      return p;
+    };
+    Write(d / "notzip.zip", "definitely not a zip");
+    std::string err;
+    CHECK(!up::ExtractWindowsZip(d / "notzip.zip", fresh_dest("o1"), &err) && !err.empty());
+    Write(d / "nosums.zip", MakeZipBytes({{"dead_or_alive_4.exe", "abc"}, {"rexapp.dll", "abc"}}));
+    err.clear();
+    CHECK(!up::ExtractWindowsZip(d / "nosums.zip", fresh_dest("o2"), &err) && Has(err, "SHA256SUMS.txt"));
+    Write(d / "dup.zip", MakeZipBytes({{"SHA256SUMS.txt", SumsText()}, {"rexapp.dll", "a"}, {"REXAPP.DLL", "b"}}));
+    err.clear();
+    CHECK(!up::ExtractWindowsZip(d / "dup.zip", fresh_dest("o3"), &err) && Has(err, "twice"));
+  }
+
+  // 3. End-to-end CheckAndUpdate with real ExtractWindowsZip:
+  //    a) Corrupted zip fails outer SHA256SUMS-windows.txt check BEFORE extract_zip runs.
+  //    b) Valid zip downloads only 3 URLs (API, SHA256SUMS-windows.txt, zip), unpacks, verifies inner SHA256SUMS.txt,
+  //       swaps files atomically, refreshes folder SHA256SUMS.txt, leaves .old backups, and does not place docs in dir.
+  const std::string tag = "alpha-v0.4.25";
+  const std::string zip_name = "DOA4-" + tag + "-Windows-x64.zip";
+  const std::string zip_bytes = MakeZipBytes({
+      {"dead_or_alive_4.exe", NewContent(0)},
+      {"rexapp.dll", NewContent(1)},
+      {"TracyClient.dll", NewContent(2)},
+      {"SHA256SUMS.txt", SumsText()},
+      {"README-netplay.txt", "readme"},
+      {"THIRD_PARTY_NOTICES.md", "notices"},
+      {"recomplauncher.json", "{}"},
+  });
+  const fs::path tmp_zip = NewDir("winzip_hash") / zip_name;
+  Write(tmp_zip, zip_bytes);
+  std::string hash_err;
+  const std::string zip_sha = up::Sha256File(tmp_zip, &hash_err);
+  CHECK(zip_sha.size() == 64 && hash_err.empty());
+  const std::string outer_sums = zip_sha + "  " + zip_name + "\n";
+  const std::string json = "[" + Release(tag, {zip_name, up::kWindowsSumsName}) + "]";
+  const std::string base = "https://github.com/o/r/releases/download/" + tag + "/";
+
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = "CORRUPT-ZIP-BYTES";
+    const fs::path d = GameDir("winzip_corrupt");
+    const auto d0 = Snapshot(d);
+    bool extracted = false;
+    up::Env e = MakeEnv(h, d, "alpha-v0.4.24");
+    e.channel = "alpha";
+    e.extract_zip = [&](const fs::path&, const fs::path&, std::string*) {
+      extracted = true;
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, e);
+    CHECK(!r.ok && !extracted && Has(r.message, "SHA256SUMS-windows.txt"));
+    ExpectUnchanged("corrupt windows zip", d, d0);
+  }
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = zip_bytes;
+    const fs::path d = GameDir("winzip_ok");
+    Write(d / "SHA256SUMS.txt", "old sums\n");
+    up::Env e = MakeEnv(h, d, "alpha-v0.4.24");
+    e.channel = "alpha";
+    e.extract_zip = up::ExtractWindowsZip;
+    const up::Result r = up::CheckAndUpdate(up::Request{}, e);
+    CHECK(r.ok);
+    CHECK_EQ(r.tag, tag);
+    CHECK_EQ(r.message, up::UpdatedText(tag, false));
+    CHECK(h.asked.size() == 3);  // API + SHA256SUMS-windows.txt + zip (no loose DLLs)
+    for (int i = 0; i < 3; ++i) {
+      std::string now, old;
+      CHECK(Read(d / kTestFiles[i], &now) && now == NewContent(i));
+      CHECK(Read(d / (std::string(kTestFiles[i]) + ".old"), &old) && old == kOld[i]);
+    }
+    std::string refreshed;
+    CHECK(Read(d / "SHA256SUMS.txt", &refreshed) && refreshed == SumsText());
+    CHECK(!Exists(d / "README-netplay.txt"));
+    CHECK(!Exists(d / "recomplauncher.json"));
+    CHECK(!Exists(d / up::kStagingName));
+    CHECK(up::RestartPending());
+  }
+  up::ResetForTest();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   wchar_t tmp[MAX_PATH];
@@ -1282,6 +1457,7 @@ int main() {
   TestStartDone();
   TestCancelSkipsDone();
   TestSumsRefresh();
+  TestWindowsZipChooseAndUpdate();
   TestShutdown();  // last: the cancel flag stays set
   fs::remove_all(g_root, ec);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

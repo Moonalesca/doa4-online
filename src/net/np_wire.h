@@ -45,6 +45,9 @@ struct Packet {
 
 // Header + body; empty when header + body would exceed kMaxDatagram.
 std::vector<uint8_t> Encode(Type type, uint32_t token, std::span<const uint8_t> body);
+// The same bytes into the caller's buffer, no allocation: the datagram's size, or 0 (nothing written) where Encode
+// returns an empty vector, and when `out` is too small.
+size_t EncodeTo(Type type, uint32_t token, std::span<const uint8_t> body, std::span<uint8_t> out);
 // kNone and *out filled, or the reason the datagram is dropped. Never throws, never reads past the span.
 Drop Decode(std::span<const uint8_t> datagram, Packet* out);
 
