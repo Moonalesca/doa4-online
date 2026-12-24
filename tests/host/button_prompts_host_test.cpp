@@ -605,7 +605,7 @@ void TestCmdlst() {
         for (int x = 0; x < kCellW; ++x) CHECK(ReadIndexed(f, t, p, 128, x, y) == ReadIndexed(orig.file, t, p, 128, x, y));
       }
     }
-    // Dots: the coloured ones take the new colours (hue), white and black stay.
+    // Dots: the coloured ones take the new colours (hue, or white), white and black stay.
     const Rgba green_dot = ReadIndexed(f, orig.at[24], orig.at[25], 64, 30, 5);
     const Rgba red_dot = ReadIndexed(f, orig.at[24], orig.at[25], 64, 50, 5);
     const Rgba blue_dot = ReadIndexed(f, orig.at[26], orig.at[27], 64, 5, 5);
@@ -613,10 +613,10 @@ void TestCmdlst() {
     const Rgba white_dot = ReadIndexed(f, orig.at[26], orig.at[27], 64, 50, 5);
     CHECK(black_dot == kBlack);
     CHECK(white_dot == kWhite);
-    if (style != Style::kPlayStation) {
-      CHECK(green_dot == kGreen);
-      CHECK(red_dot == kRed);
-      CHECK(blue_dot == kBlue);
+    if (style != Style::kPlayStation) {  // DualSense, Switch and Steam: white (no colour left)
+      for (const Rgba& d : {green_dot, red_dot, blue_dot}) {
+        CHECK(std::abs(int(d.r) - int(d.g)) <= 2 && std::abs(int(d.g) - int(d.b)) <= 2 && d.r > 0);
+      }
     } else {
       CHECK(std::abs(Hue(green_dot) - Hue(kKenney[0])) < 6);
       CHECK(Hue(red_dot) < 6 || Hue(red_dot) > 354);

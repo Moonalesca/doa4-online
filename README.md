@@ -247,7 +247,7 @@ Press **Esc** (or the **Xbox / PS** controller button) anytime to open the overl
 
 ### PC SETTINGS and QUIT GAME in the game's own menus
 
-- **PC SETTINGS** is a row of the game's own OPTIONS screen, between WARNING and EXIT, with the most-used settings in four groups: **Display** (display mode, VSync, FPS counter), **Graphics** (render scale, frame rate, anti-aliasing, texture filtering, GPU uploads), **Audio** (volume, follow game speed, speakers) and **Game** (skip intro, Discord status). Pick a group with **A**, change a value with left / right, and go back with **B**. The last row, **More Settings**, opens the Esc menu for everything else. The page's texts are English only for now.
+- **PC SETTINGS** is a row of the game's own OPTIONS screen, between WARNING and EXIT, with the most-used settings in five groups: **Display** (display mode, VSync, FPS counter, aspect ratio), **Graphics** (render scale, frame rate, anti-aliasing, texture filtering, GPU uploads), **Audio** (volume, follow game speed, speakers), **Game** (skip intro, skippable endings, earn extra costumes, Discord status) and **Controls** (button prompts). Pick a group with **A**, change a value with left / right, and go back with **B**. The last row, **More Settings**, opens the Esc menu for everything else. The page's texts are English only for now.
 - **QUIT GAME** is on the main menu (MODE SELECT), between DOA ONLINE and STORY. It asks first with the game's own prompt (**A** Yes, **B** No) and does nothing during an online match.
 
 ### Controller navigation

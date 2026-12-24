@@ -1825,7 +1825,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     std::vector<ps::Page> pages;
     {  // Display
-      ps::Page p{"Display", "Display mode, VSync and the FPS counter.", {}};
+      ps::Page p{"Display", "Display mode, VSync, the FPS counter and the screen shape.", {}};
       ps::Row mode;
       mode.label = "Display Mode";
       mode.choices = {"Windowed", "Borderless"};
@@ -1846,6 +1846,24 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       p.rows.push_back(std::move(mode));
       p.rows.push_back(toggle("VSync", "present_vsync", "Removes tearing on monitors without G-Sync or FreeSync."));
       p.rows.push_back(toggle("Show FPS", "doa4_show_fps", "Shows the frame rate in a corner of the screen."));
+      ps::Row aspect;
+      aspect.label = "Aspect Ratio";
+      for (const char* a : doa4::ultrawide::kAspectLabels) aspect.choices.push_back(a);
+      aspect.help = "Widens the 3D view for ultrawide screens. Applies after a restart; online matches stay 16:9.";
+      aspect.get = [] { return int(doa4::ultrawide::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"))); };
+      aspect.set = [this, ui](int v) {
+        ui([this, v] {
+          if (SessionLocked() || !doa4::ultrawide::Lobby()) return;  // as the Esc menu: locked in a match process
+          const char* text = doa4::ultrawide::kAspectLabels[v];
+          const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_aspect_ratio", doa4::TomlString(text));
+          if (error.empty() && rex::cvar::SetFlagByName("doa4_aspect_ratio", text)) {
+            REXLOG_INFO("[doa4][UI] doa4_aspect_ratio = {} saved for the next start", text);
+          } else {
+            REXLOG_WARN("[doa4][PC] could not save the aspect ratio: {}", error);
+          }
+        });
+      };
+      p.rows.push_back(std::move(aspect));
       pages.push_back(std::move(p));
     }
     {  // Graphics
@@ -1939,12 +1957,52 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       pages.push_back(std::move(p));
     }
     {  // Game
-      ps::Page p{"Game", "Movies and Discord.", {}};
+      ps::Page p{"Game", "Movies, story endings, costumes and Discord.", {}};
       p.rows.push_back(toggle("Skip Intro", "doa4_skip_intro", "Skips the opening movies at start-up."));
+      p.rows.push_back(toggle("Skippable Endings", "doa4_skippable_endings",
+                              "Story endings can be skipped the first time too."));
+      ps::Row earned = toggle("Earn Extra Costumes", "doa4_earned_extra_costumes",
+                              "Extra and imported costumes unlock one at a time, as the game's own do.",
+                              [](bool on) { doa4::unlocks::SetEarnedExtras(on); });
+      const auto earned_set = earned.set;
+      earned.set = [this, ui, earned_set](int v) {
+        ui([this, earned_set, v] {
+          if (!SessionLocked()) earned_set(v);  // locked near a session, as in the Esc menu
+        });
+      };
+      p.rows.push_back(std::move(earned));
       if (doa4::discord::Available()) {
         p.rows.push_back(toggle("Discord Status", "doa4_discord_status", "Shows what you are playing on Discord.",
                                 [](bool on) { doa4::discord::SetEnabled(on); }));
       }
+      pages.push_back(std::move(p));
+    }
+    {  // Controls
+      ps::Page p{"Controls", "Button prompts.", {}};
+      ps::Row prompts;
+      prompts.label = "Button Prompts";
+      for (const doa4::prompts::SettingChoice& c : doa4::prompts::kSettingChoices) prompts.choices.push_back(c.label);
+      prompts.help = "The buttons shown in menus and the Command List. Auto picks them from the controller. Applies after a restart.";
+      prompts.get = [] {
+        const doa4::prompts::Setting setting =
+            doa4::prompts::SettingFromValue(rex::cvar::Query<std::string>("doa4_button_prompts"));
+        for (size_t i = 0; i < doa4::prompts::kSettingChoices.size(); ++i) {
+          if (doa4::prompts::kSettingChoices[i].setting == setting) return int(i);
+        }
+        return 0;
+      };
+      prompts.set = [this, ui](int v) {
+        ui([this, v] {
+          const char* value = doa4::prompts::kSettingChoices[size_t(v)].value;
+          const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_button_prompts", doa4::TomlString(value));
+          if (error.empty() && rex::cvar::SetFlagByName("doa4_button_prompts", value)) {
+            REXLOG_INFO("[doa4][UI] doa4_button_prompts = {} saved for the next start", value);
+          } else {
+            REXLOG_WARN("[doa4][PC] could not save the button prompts: {}", error);
+          }
+        });
+      };
+      p.rows.push_back(std::move(prompts));
       pages.push_back(std::move(p));
     }
     ps::SetPages(std::move(pages));
