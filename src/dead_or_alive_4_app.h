@@ -33,6 +33,7 @@
 
 #include <rex/app/app.h>
 #include <rex/app/title_app.h>
+#include <rex/apu/output_gain.h>
 #include <rex/cli.h>
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
@@ -1851,7 +1852,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       ps::Page p{"Graphics", "Render scale, frame rate, anti-aliasing and texture filtering.", {}};
       ps::Row scale;
       scale.label = "Render Scale";
-      scale.choices = {"x1 (720p)", "x2 (1440p)", "x3 (4K)", "x4 (5K)"};
+      static constexpr std::array<const char*, 5> kScaleNames = {"x1 (720p)", "x2 (1440p)", "x3 (4K)", "x4 (5K)", "x5 (3600p)"};
+      static_assert(kScaleNames.size() == gfx::kRenderScales.size(), "one short name for each of the Esc menu's scales");
+      for (const char* name : kScaleNames) scale.choices.push_back(name);
       scale.help = "The resolution the game draws at. Applies after a restart.";
       scale.get = [this] { return saved_scale_ - 1; };
       scale.set = [this, for_next_start](int v) {
@@ -1911,9 +1914,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       ps::Page p{"Audio", "Volume, speed following and speakers.", {}};
       ps::Row volume;
       volume.label = "Volume";
-      for (int v = 0; v <= 100; v += 10) volume.choices.push_back(std::to_string(v) + "%");
+      for (int v = rex::apu::kVolumePercentMin; v <= rex::apu::kVolumePercentMax; v += 10) volume.choices.push_back(std::to_string(v) + "%");
       volume.help = "The game's master volume on this PC.";
-      volume.get = [] { return std::clamp((rex::cvar::Query<int32_t>("audio_volume") + 5) / 10, 0, 10); };
+      volume.get = [] { return std::clamp((rex::cvar::Query<int32_t>("audio_volume") + 5) / 10, 0, rex::apu::kVolumePercentMax / 10); };
       volume.set = [this, ui](int v) {
         ui([this, v] {
           const std::string error = SetPresentationSetting("audio_volume", std::to_string(v * 10), false);
@@ -4125,7 +4128,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         if (const auto reading = input->GetState(0)) {
           const auto& gp = reading->state;
           const bool back_down = (gp.buttons & rex::hid::kPadBack) != 0;
-          back_pressed = back_down && !chat_prev_back_down_;
+          // While the Esc menu is open, and until the press that closed it is released, Back is the menu's.
+          back_pressed = back_down && !chat_prev_back_down_ && !menu_ && !close_hold_.Holds(0);
           chat_prev_back_down_ = back_down;
           if (snap.is_fighter && chat_fighter_peek_active_) {
             had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
