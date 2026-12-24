@@ -201,6 +201,10 @@ std::string AlertLine(uint32_t delay) {
 
 bool DelayInRange(uint32_t delay) { return delay >= 1 && delay <= 10; }
 
+int PickAutoDelay(bool fight_scene, bool all_rollback, int room_auto_delay, int rb_auto_delay) {
+  return (fight_scene && all_rollback) ? rb_auto_delay : room_auto_delay;
+}
+
 void NoteMatchDelay(uint32_t frames) { g_last_delay.store(frames, std::memory_order_relaxed); }
 
 std::optional<uint32_t> LastMatchDelay() {

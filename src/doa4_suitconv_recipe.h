@@ -20,13 +20,11 @@ namespace doa4::suitconv {
 // The importer's version word, written into the manifest ("converter proto-2c"). A build marker, not converter output: an
 // installed manifest with another word gets the re-import line (suits_import::ReimportNote). proto-1e (Task 6c) marked the
 // Helena type-2 map fix of Task 6b; proto-2a (X040 Task 2) marks the 0.4.0 fixes level (Level::kX040); proto-2b (X040 Task
-// 10c) the 24 extra suits, so a 34-suit import of an older build gets the line too. The oracles' manifests carry their own
-// word (oracle_040's says "converter x040-oracle"), so the gated oracle comparisons treat the converter line as their one
-// exception. The online checksum (suits::ImportChecksum) never reads it. proto-2c (issue #24) adds the reflection and
-// shadow copies to every suit, so proto-2b imports are told to re-import. proto-2d sets the copies' decl flags the retail
-// way (slim::RetailDeclFlags: both fighters' reflections vanished on the Kyoto in Bloom and dinosaur stage water), so
-// proto-2c imports are told to re-import too.
-inline constexpr std::string_view kConverterWord = "proto-2d";
+// 10c) the 24 extra suits, so a 34-suit import of an older build gets the line too; proto-2c adds rule H2 head_fit on
+// Kokoro's fur bikini (vco_cs_i) so her ears sit flush on her head instead of following the torso map. The oracles'
+// manifests carry their own word (oracle_040's says "converter x040-oracle"), so the gated oracle comparisons treat the
+// converter line as their one exception. The online checksum (suits::ImportChecksum) never reads it.
+inline constexpr std::string_view kConverterWord = "proto-2c";
 
 // A cooperative cancel flag, shared by the caller and the converter's worker threads.
 class CancelToken {
@@ -113,9 +111,9 @@ std::span<const EntryRef> DiscEntries();     // 134: 18 bodies, then the 58 suit
 std::span<const EntryRef> GameEntries();     // 21
 
 // The 0.4.0 fixes' extra entries (Level::kX040), in tables of their own so DiscEntries()/GameEntries() keep their layout:
-std::span<const EntryRef> FixGameEntries();  // 3: chrthree 104 kasAA.tpr, 138 ayaAA.tpr, 152 criAA.tpr (DOA4 heads)
-std::span<const EntryRef> FixDiscEntries();  // 3: chr 22 vksAA.tpr, 72 vcrAA.tpr, 53 vleAA.cat (DOAX2 heads, Lei's hair)
-// What the import checks: DiscEntries() then FixDiscEntries() (137), GameEntries() then FixGameEntries() (24).
+std::span<const EntryRef> FixGameEntries();  // 4: chrthree 104 kasAA, 138 ayaAA, 152 criAA, 164 hakAA (DOA4 heads)
+std::span<const EntryRef> FixDiscEntries();  // 4: chr 22 vksAA, 72 vcrAA, 53 vleAA.cat, 46 vcoAA (DOAX2 heads, Lei's hair)
+// What the import checks: DiscEntries() then FixDiscEntries() (138), GameEntries() then FixGameEntries() (25).
 std::span<const EntryRef> CheckedDiscEntries();
 std::span<const EntryRef> CheckedGameEntries();
 
@@ -123,7 +121,7 @@ std::span<const EntryRef> CheckedGameEntries();
 // (doax2_work/oracle_058/flags.tsv). The W, rest-pull and chain values are constants in the pass that uses them.
 enum class T1Layout : uint8_t { kA, kB };                 // the forearm layout the T1 wrist twist expects
 enum class NeckHead : uint8_t { kNone, kKasAA, kAyaAA };  // --neck-cover head (with --neck-top-snap)
-enum class HeadFit : uint8_t { kNone, kVks, kVcr };       // --head-fit: DOAX2 head + DOA4 head (kasAA / criAA)
+enum class HeadFit : uint8_t { kNone, kVks, kVcr, kVco };  // --head-fit: DOAX2 head + DOA4 head (kasAA / criAA / hakAA)
 struct SuitFix {
   const char* design;       // same order as Suits()
   int colour;               // with design: the row's suit
@@ -133,7 +131,7 @@ struct SuitFix {
   NeckHead neck;            // --neck-cover <head> --neck-top-snap
   const char* port_chains;  // --port-chains: nullptr = none, "" = all, else the list ("36", "0,1,38")
   bool chain_head_on_neck;  // --chain-head-on-neck (vks_cs_a)
-  HeadFit head_fit;         // --head-fit (vks_cs_a kVks, vcr_cs_g kVcr)
+  HeadFit head_fit;         // --head-fit (vks_cs_a kVks, vcr_cs_g kVcr, vco_cs_i kVco)
   bool chain_rest_pull;     // --chain-rest-pull 0 0.10 -0.02 (vco_cs_i)
   bool hair_shapes;         // --port-hair-shapes vleAA.cat (Lei's 7)
 };

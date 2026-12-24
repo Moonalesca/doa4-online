@@ -16,6 +16,9 @@ import sys
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import fold_register_locals  # noqa: E402
+
 GENERATED = os.path.join(ROOT, "generated", "default")
 COPIES = os.path.join(ROOT, "src", "doa4_ultrawide_copies.cpp")
 SCRIPT = os.path.join(ROOT, "tools", "make_ultrawide_copies.py")
@@ -44,7 +47,7 @@ def generated_body(name):
     for path in glob.glob(os.path.join(GENERATED, "dead_or_alive_4_recomp.*.cpp")):
         lines = read_lines(path)
         if header in lines:
-            return body(lines, header)
+            return fold_register_locals(body(lines, header))
     raise AssertionError(f"{name}: not in generated/default")
 
 

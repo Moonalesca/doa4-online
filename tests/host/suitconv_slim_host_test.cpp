@@ -27,7 +27,6 @@
 // prints the scan's time and AddCopies' (slim mode) on a synthetic suit of about 25000 triangles. Last line:
 // "PASSED: N checks, 0 failures" or "FAILED: ...".
 
-#include "../../src/doa4_model_copies.h"
 #include "../../src/doa4_suitconv_slim.h"
 #include "slim_synth.h"
 
@@ -3216,6 +3215,266 @@ static void TestSelfReference() {
   CHECK(same);
 }
 
+static void TestStrippedCopyTransfers() {
+  // Issue #24 (cri05): a 0xFA vertex-transfer record in cat h[2] targeting or sourcing a stripped copy object (here
+  // dst=6 and src=7, stripped 6..17) must have its leading u16 flag zeroed, while a 0xFA record between kept main
+  // objects (0 -> 1) stays active. Corrupt/OOB/truncated 0xFA entries must be skipped without crashing or corrupting
+  // valid records.
+  const add::AddCase* c = add::FindAdd("self");
+  CHECK(c != nullptr);
+  if (!c) return;
+  const auto f = add::FilesOf(*c);
+  {
+    Bytes cat = f.cat;
+    // Append a custom h[2] block (aligned to 16 bytes) after the existing contents.
+    // Directory: (0xFA -> rec0 dst=6), (0xFA -> rec1 dst=1), (0xFA -> rec2 src=7), (0xFF -> 0).
+    while (cat.size() % 16 != 0) cat.push_back(0);
+    const uint32_t h2 = static_cast<uint32_t>(cat.size());
+    doa4::suitconv::be::PackIntoU32(cat, 8, h2);
+    // 4 directory entries (32 bytes): rec0 at rel=32 (0 -> 6, stripped dst), rec1 at rel=44 (0 -> 1, kept),
+    // rec2 at rel=56 (7 -> 1, stripped src)
+    doa4::suitconv::be::Writer w;
+    w.U32(0xFA000000u), w.U32(32u);
+    w.U32(0xFA000000u), w.U32(44u);
+    w.U32(0xFA000000u), w.U32(56u);
+    w.U32(0xFF000000u), w.U32(0u);
+    // rec0 (12 bytes): flag=0xFFFF, src=0, dst=6, pad=0, rel_ptr=0
+    w.U16(0xFFFFu), w.U16(0u), w.U16(6u), w.U16(0u), w.U32(0u);
+    // rec1 (12 bytes): flag=0xFFFF, src=0, dst=1, pad=0, rel_ptr=0
+    w.U16(0xFFFFu), w.U16(0u), w.U16(1u), w.U16(0u), w.U32(0u);
+    // rec2 (12 bytes): flag=0xFFFF, src=7, dst=1, pad=0, rel_ptr=0
+    w.U16(0xFFFFu), w.U16(7u), w.U16(1u), w.U16(0u), w.U32(0u);
+    const Bytes tail = w.Take();
+    cat.insert(cat.end(), tail.begin(), tail.end());
+    sl::Result res;
+    std::string why;
+    const bool ok = sl::SlimCopies("self_fa", f.tpr, cat, f.tpr, cat, CopyMode::kSlim, &res, &why);
+    CHECKF(ok, "SlimCopies failed: %s", why.c_str());
+    if (!ok) return;
+    const uint32_t out_h2 = U32Bits(res.cat, 8);
+    CHECKF(out_h2 > 0 && static_cast<size_t>(out_h2) + 68 <= res.cat.size(), "out_h2=%u size=%zu", out_h2,
+           res.cat.size());
+    if (out_h2 == 0 || static_cast<size_t>(out_h2) + 68 > res.cat.size()) return;
+    const uint16_t flag0 = static_cast<uint16_t>((res.cat[out_h2 + 32] << 8) | res.cat[out_h2 + 33]);
+    const uint16_t flag1 = static_cast<uint16_t>((res.cat[out_h2 + 44] << 8) | res.cat[out_h2 + 45]);
+    const uint16_t flag2 = static_cast<uint16_t>((res.cat[out_h2 + 56] << 8) | res.cat[out_h2 + 57]);
+    CHECKF(flag0 == 0x0000u, "stripped dst=6 flag=%#x (expected 0)", flag0);
+    CHECKF(flag1 == 0xFFFFu, "kept dst=1 flag=%#x (expected 0xffff)", flag1);
+    CHECKF(flag2 == 0x0000u, "stripped src=7 flag=%#x (expected 0)", flag2);
+  }
+  {
+    // OOB / truncated 0xFA records and truncated directory (no 0xFF terminator): must not OOB read/write and must still
+    // process valid records safely.
+    Bytes cat = f.cat;
+    while (cat.size() % 16 != 0) cat.push_back(0);
+    const uint32_t h2 = static_cast<uint32_t>(cat.size());
+    doa4::suitconv::be::PackIntoU32(cat, 8, h2);
+    // 4 directory entries (32 bytes), NO 0xFF terminator, followed by 12-byte valid rec0, 6-byte truncated rec1,
+    // and trailing 4-byte partial entry:
+    //   dir[0]: rel=0x100000 (far OOB)
+    //   dir[1]: rel=0xFFFFFFFC (32-bit wrap if added in uint32_t)
+    //   dir[2]: rel=32 (valid rec0: 0 -> 6, stripped)
+    //   dir[3]: rel=44 (truncated: only 6 bytes remain before EOF, < 12)
+    doa4::suitconv::be::Writer w;
+    w.U32(0xFA000000u), w.U32(0x00100000u);
+    w.U32(0xFA000000u), w.U32(0xFFFFFFFCu);
+    w.U32(0xFA000000u), w.U32(32u);
+    w.U32(0xFA000000u), w.U32(44u);
+    // rec0 at rel=32 (12 bytes): flag=0xFFFF, src=0, dst=6
+    w.U16(0xFFFFu), w.U16(0u), w.U16(6u), w.U16(0u), w.U32(0u);
+    // truncated rec1 at rel=44 (only 6 bytes: flag=0xFFFF, src=0, dst=6 -> must NOT be modified because < 12 bytes)
+    w.U16(0xFFFFu), w.U16(0u), w.U16(6u);
+    const Bytes tail = w.Take();
+    cat.insert(cat.end(), tail.begin(), tail.end());
+    sl::Result res;
+    std::string why;
+    const bool ok = sl::SlimCopies("self_fa_oob", f.tpr, cat, f.tpr, cat, CopyMode::kSlim, &res, &why);
+    CHECKF(ok, "SlimCopies(oob) failed: %s", why.c_str());
+    if (ok) {
+      const uint32_t out_h2 = U32Bits(res.cat, 8);
+      CHECKF(out_h2 == h2 && static_cast<size_t>(out_h2) + 50 <= res.cat.size(), "out_h2=%u size=%zu", out_h2,
+             res.cat.size());
+      if (out_h2 == h2 && static_cast<size_t>(out_h2) + 50 <= res.cat.size()) {
+        const uint16_t flag0 = static_cast<uint16_t>((res.cat[out_h2 + 32] << 8) | res.cat[out_h2 + 33]);
+        const uint16_t trunc_flag = static_cast<uint16_t>((res.cat[out_h2 + 44] << 8) | res.cat[out_h2 + 45]);
+        CHECKF(flag0 == 0x0000u, "valid stripped dst=6 after OOB entries flag=%#x (expected 0)", flag0);
+        CHECKF(trunc_flag == 0xFFFFu, "truncated 6-byte rec flag=%#x (expected untouched 0xffff)", trunc_flag);
+      }
+    }
+  }
+}
+
+static void TestOwnStateGroupPreserved() {
+  // Issue #24 (cri05): a state group present in the suit's own type-2 map whose items are valid suit nodes is
+  // preserved even when MainChainOrphans considers one of those nodes an orphan of the reference's main chain
+  // (e.g. disconnected root node 6 with main_max == 7). A reference-only state group referencing the same orphan
+  // node is still dropped.
+  scan::Scene sc = add::AddBase([](scan::Scene& s) {
+    s.ref_nodes.insert(s.ref_nodes.begin() + 6, {{106, -1, 0.0, 0.0, 0.0}, {107, 0, 0.1, 0.0, 0.0}});
+    s.extra_groups = {synth::State(0x11, {{0x9001, 106}}), synth::State(0x12, {{0x9001, 106}})};
+  });
+  sc.suit_nodes.push_back({6, -1, 0.0, 0.0, 0.0});
+  sc.suit_nodes.push_back({7, 0, 0.1, 0.0, 0.0});
+  for (int k = 0; k < 2; ++k) {
+    scan::ObjDef o;
+    o.decls = {scan::DeclDef{{scan::V({0, 0, 0})}, {}}};
+    o.meshes = {synth::MeshSpec{.decl = 0, .istart = 0, .icount = 0, .tex = 1}};
+    sc.objs.push_back(o);
+  }
+  const sl::MapGroup own_state = synth::State(0x11, {{0x9001, 6}});
+  synth::Model suit_m = scan::SuitModel(sc);
+  suit_m.SetGroups({synth::Main(sc.main), own_state});
+  add::AddCase ref_case{"own_state", sc};
+  synth::Model ref_m = add::RefOf(ref_case);
+  sl::Result res;
+  std::string why;
+  const bool ok =
+      sl::SlimCopies("own_state", suit_m.MakeTpr(), suit_m.MakeCat(), ref_m.MakeTpr(), ref_m.MakeCat(),
+                     CopyMode::kSlim, &res, &why);
+  CHECKF(ok, "SlimCopies(own_state) failed: %s", why.c_str());
+  if (!ok) return;
+  const auto out = add::Parse(res);
+  CHECK(out.has_value());
+  if (!out) return;
+  bool has_s11 = false, has_s12 = false;
+  for (const sl::MapGroup& g : out->map) {
+    if (g.kind == sl::MapGroup::Kind::kState && g.value == 0x11 && g.items == own_state.items) has_s11 = true;
+    if (g.kind == sl::MapGroup::Kind::kState && g.value == 0x12) has_s12 = true;
+  }
+  CHECKF(has_s11, "suit's own state 0x11 referencing orphan node 6 was dropped");
+  CHECKF(!has_s12, "ref-only state 0x12 referencing orphan node 6 was kept");
+}
+
+static void TestDerivedNormals() {
+  // Issue #24 (cri05): a reflection-copy decl with position + uv0 but no normal gets per-vertex normals derived from
+  // its triangles; degenerate triangles fall back to (0, 1, 0) instead of refusing; a missing uv0 is still refused.
+  const auto run_case = [](const char* name, std::vector<tp::DeclElem> elems, std::vector<Bytes> verts,
+                           std::vector<uint16_t> idx, sl::Result* out, std::string* why) -> bool {
+    scan::Scene sc = add::AddBase();
+    scan::ObjDef o;
+    scan::DeclDef d;
+    d.elems = std::move(elems);
+    d.verts = std::move(verts);
+    d.idx = std::move(idx);
+    o.decls = {d};
+    o.meshes = {synth::MeshSpec{.decl = 0, .istart = 0, .icount = static_cast<uint32_t>(d.idx.size()), .tex = 1}};
+    sc.objs[0] = o;
+    add::AddCase ac{name, sc};
+    const auto f = add::FilesOf(ac);
+    return sl::SlimCopies(name, f.tpr, f.cat, f.ref_tpr, f.ref_cat, CopyMode::kFull, out, why);
+  };
+  {
+    // Non-degenerate triangle on a no-normal decl: succeeds and writes non-zero derived normals in reflection copy.
+    sl::Result res;
+    std::string why;
+    const bool ok = run_case("no_nrm_ok", synth::StdElems(false, true, false),
+                             {scan::V({0, 0, 0}), scan::V({0.25, 0, 0}), scan::V({0, 0.25, 0})}, {0, 1, 2}, &res, &why);
+    CHECKF(ok, "no_nrm_ok failed: %s", why.c_str());
+    if (ok) {
+      const auto out = add::Parse(res);
+      CHECKF(out && out->geo.size() > 6 && !out->geo[6].decls.empty(), "missing copy node 6");
+      if (out && out->geo.size() > 6 && !out->geo[6].decls.empty()) {
+        const auto& dc = out->geo[6].decls[0];
+        const tp::DeclElem* en = nullptr;
+        for (const auto& e : dc.elems)
+          if (e.e == 3) en = &e;
+        CHECK(en != nullptr);
+        const Bytes vb = add::VbOf(*out, 6);
+        if (en && vb.size() >= static_cast<size_t>(en->b) + 4) {
+          const tp::ElemValue n = tp::DecodeElem(vb, en->b, en->c);
+          const double mag = n.v[0] * n.v[0] + n.v[1] * n.v[1] + n.v[2] * n.v[2];
+          CHECKF(n.n >= 3 && mag > 0.5, "derived normal too small: (%g,%g,%g)", n.v[0], n.v[1], n.v[2]);
+        }
+      }
+    }
+  }
+  {
+    // All-degenerate (collinear) triangle on a no-normal decl: must NOT refuse (falls back to (0, 1, 0)).
+    sl::Result res;
+    std::string why;
+    const bool ok = run_case("no_nrm_degen", synth::StdElems(false, true, false),
+                             {scan::V({0, 0, 0}), scan::V({0.25, 0, 0}), scan::V({0.5, 0, 0})}, {0, 1, 2}, &res, &why);
+    CHECKF(ok, "no_nrm_degen failed: %s", why.c_str());
+  }
+  {
+    // Missing uv0 on kind 2: still refused.
+    sl::Result res;
+    std::string why;
+    const bool ok = run_case("no_uv_refused", synth::StdElems(true, false, false),
+                             {scan::V({0, 0, 0}), scan::V({0.25, 0, 0}), scan::V({0, 0.25, 0})}, {0, 1, 2}, &res, &why);
+    CHECKF(!ok && why == "no_uv_refused: object 0 decl 0 has no normal or uv0", "ok=%d why=%s", ok, why.c_str());
+  }
+}
+
+static void TestStateOnlyObjectsSkipped() {
+  // Issue #24 (cri05): an object belonging only to a state group in the suit's own type-2 map and not in any
+  // main-group hierarchy subtree (node 6, parent -1, state 0x11) is skipped during ScanKind so its geometry is not
+  // baked into the reflection/shadow copies; a state-group object inside a main subtree (node 7, parent 0, state 0x12)
+  // is still scanned.
+  const auto build = [](bool prop_has_tri, sl::Result* out, std::string* why) -> bool {
+    scan::Scene sc = add::AddBase([](scan::Scene& s) {
+      s.ref_nodes.insert(s.ref_nodes.begin() + 6, {{106, -1, 0.0, 0.0, 0.0}, {107, 0, 0.1, 0.0, 0.0}});
+      s.extra_groups = {synth::State(0x11, {{0x9001, 106}}), synth::State(0x12, {{0x9001, 107}})};
+    });
+    sc.suit_nodes.push_back({6, -1, 0.0, 0.0, 0.0});
+    sc.suit_nodes.push_back({7, 0, 0.1, 0.0, 0.0});
+    // Obj 6: hidden state-only prop with unique texture 99 (present when prop_has_tri is true).
+    scan::ObjDef prop;
+    if (prop_has_tri) {
+      prop.decls = {scan::DeclDef{{scan::V({10, 10, 10}), scan::V({11, 10, 10}), scan::V({10, 11, 10})}, {0, 1, 2}}};
+      prop.meshes = {synth::MeshSpec{.decl = 0, .istart = 0, .icount = 3, .tex = 99}};
+    } else {
+      prop.decls = {scan::DeclDef{{scan::V({0, 0, 0})}, {}}};
+      prop.meshes = {synth::MeshSpec{.decl = 0, .istart = 0, .icount = 0, .tex = 99}};
+    }
+    sc.objs.push_back(prop);
+    // Obj 7: child of main root 0, also in state 0x12, with unique texture 88 (must NOT be skipped).
+    scan::ObjDef main_state;
+    main_state.decls = {
+        scan::DeclDef{{scan::V({0.1, 0, 0}), scan::V({0.35, 0, 0}), scan::V({0.1, 0.25, 0})}, {0, 1, 2}}};
+    main_state.meshes = {synth::MeshSpec{.decl = 0, .istart = 0, .icount = 3, .tex = 88}};
+    sc.objs.push_back(main_state);
+    const sl::MapGroup s11 = synth::State(0x11, {{0x9001, 6}});
+    const sl::MapGroup s12 = synth::State(0x12, {{0x9001, 7}});
+    synth::Model suit_m = scan::SuitModel(sc);
+    suit_m.SetGroups({synth::Main(sc.main), s11, s12});
+    add::AddCase ref_case{"state_only", sc};
+    synth::Model ref_m = add::RefOf(ref_case);
+    return sl::SlimCopies("state_only", suit_m.MakeTpr(), suit_m.MakeCat(), ref_m.MakeTpr(), ref_m.MakeCat(),
+                          CopyMode::kFull, out, why);
+  };
+  sl::Result with_prop, without_prop;
+  std::string why1, why2;
+  const bool ok1 = build(true, &with_prop, &why1);
+  const bool ok2 = build(false, &without_prop, &why2);
+  CHECKF(ok1 && ok2, "ok1=%d (%s) ok2=%d (%s)", ok1, why1.c_str(), ok2, why2.c_str());
+  if (!ok1 || !ok2) return;
+  const auto o1 = add::Parse(with_prop), o2 = add::Parse(without_prop);
+  // Copy node 8 (first group 0x02 copy, since suit has 8 nodes 0..7) must have identical vertex/index counts and must
+  // include tex 88 (node 7) but NOT tex 99 (hidden state-only node 6).
+  bool has_tex88 = false, has_tex99 = false;
+  CHECKF(o1 && o2 && o1->geo.size() > 8 && o2->geo.size() > 8, "geo sizes %zu %zu", o1 ? o1->geo.size() : 0,
+         o2 ? o2->geo.size() : 0);
+  if (o1 && o2 && o1->geo.size() > 8 && o2->geo.size() > 8) {
+    CHECKF(o1->geo[8].decls.size() == o2->geo[8].decls.size() && !o1->geo[8].decls.empty(), "copy 8 decls %zu vs %zu",
+           o1->geo[8].decls.size(), o2->geo[8].decls.size());
+    if (!o1->geo[8].decls.empty() && !o2->geo[8].decls.empty()) {
+      CHECKF(o1->geo[8].decls[0].head[5] == o2->geo[8].decls[0].head[5], "copy 8 nverts %u vs %u (state-only leaked)",
+             o1->geo[8].decls[0].head[5], o2->geo[8].decls[0].head[5]);
+    }
+    for (const Bytes& mesh : o1->geo[8].meshes) {
+      const uint32_t nstages = mesh.size() >= 0x1C ? U32Bits(mesh, 0x18) : 0;
+      if (nstages >= 1 && mesh.size() >= static_cast<size_t>(nstages) * 0x40) {
+        const uint32_t tex = U32Bits(mesh, mesh.size() - static_cast<size_t>(nstages) * 0x40 + 8);
+        if (tex == 88u) has_tex88 = true;
+        if (tex == 99u) has_tex99 = true;
+      }
+    }
+    CHECKF(has_tex88, "main-subtree state object (tex 88) was wrongly skipped");
+    CHECKF(!has_tex99, "state-only hidden prop (tex 99) leaked into reflection copy");
+  }
+}
+
 static void TestNrmUvShortRefused() {
   // a packed normal of two values: refused (struct.error), never a crash; Python raises too
   CheckAddBoth("nrm_short");
@@ -3258,147 +3517,6 @@ static void TestSlimCopiesRefusalContract() {
   std::optional<sl::Result> direct;
   if (c) add::Run(*c, CopyMode::kFull, &direct);
   CHECK(ok2 && err2 == "untouched" && direct && built.tpr == direct->tpr && built.cat == direct->cat);
-}
-
-// RetailDeclFlags (Kyoto in Bloom / dinosaur stage water): on every synthetic add case that builds, the copies' decl
-// head words 6 and 8 follow the retail rule (a 0x04 copy has word 6 = 0; a copy's word 8 = 1 exactly when a main-group
-// object of one of its codes has a decl with word 8 = 1), nothing else changes (same size, same cat, every other byte
-// of the tpr the same as the slim core's outside the copies' decl heads), a second pass changes nothing, and garbage is
-// refused with *r untouched.
-static void TestRetailDeclFlags() {
-  int cases = 0, changed = 0;
-  for (const char* name : {"base", "keys60", "dense", "vorder", "frames", "map_i1", "g4_first", "self"}) {
-    const add::AddCase* c = add::FindAdd(name);
-    CHECKF(c != nullptr, "%s: case", name);
-    if (!c) continue;
-    const add::Files f = add::FilesOf(*c);
-    sl::Result core;
-    std::string err;
-    if (!sl::SlimCopies(name, f.tpr, f.cat, f.ref_tpr, f.ref_cat, CopyMode::kSlim, &core, &err)) continue;
-    ++cases;
-    sl::Result r = core;
-    CHECKF(sl::RetailDeclFlags(&r, &err), "%s: flags (%s)", name, err.c_str());
-    CHECKF(r.cat == core.cat && r.tpr.size() == core.tpr.size(), "%s: cat and size kept", name);
-    if (r.tpr != core.tpr) ++changed;
-    // the rule, read back from the result
-    const tp::Xpr x = tp::Xpr::Parse(r.tpr);
-    const auto geo = tp::ParseMdlGeo(x.res[1].blob);
-    uint32_t t2 = 0;
-    for (const auto& [t, v] : tp::CatDir(r.cat))
-      if (t == 2) t2 = v;
-    const auto groups = tp::ParseT2(r.cat, t2).first;
-    const auto main_flag = [&](uint32_t code) {
-      for (const auto& [cd, id] : groups[0].items)
-        if (cd == code)
-          for (const auto& dc : geo.at(id).decls)
-            if (dc.head[8] == 1) return true;
-      return false;
-    };
-    for (size_t gi = 1; gi < groups.size(); ++gi) {
-      const auto& g = groups[gi];
-      if (g.kind != tp::T2Group::Kind::kMarker || (g.value != 2 && g.value != 4)) continue;
-      for (const auto& [code, id] : g.items) {
-        bool want8 = false;
-        for (size_t gj = 1; gj < groups.size(); ++gj)
-          if (groups[gj].kind == tp::T2Group::Kind::kMarker && (groups[gj].value == 2 || groups[gj].value == 4))
-            for (const auto& [c2, id2] : groups[gj].items)
-              if (id2 == id && main_flag(c2)) want8 = true;
-        for (const auto& dc : geo.at(id).decls) {
-          CHECKF(dc.head[8] == (want8 ? 1u : 0u), "%s: copy %u word 8", name, unsigned(id));
-          if (g.value == 4) CHECKF(dc.head[6] == 0, "%s: shadow copy %u word 6", name, unsigned(id));
-        }
-      }
-    }
-    // idempotent
-    sl::Result again = r;
-    CHECKF(sl::RetailDeclFlags(&again, &err) && again.tpr == r.tpr && again.cat == r.cat, "%s: second pass", name);
-  }
-  CHECKF(cases >= 6 && changed >= 1, "%d cases built, %d changed", cases, changed);
-  // refusals leave *r as it was
-  sl::Result junk{{1, 2, 3}, {4, 5}};
-  std::string why;
-  CHECK(!sl::RetailDeclFlags(&junk, &why) && !why.empty() && junk.tpr == (Bytes{1, 2, 3}) && junk.cat == (Bytes{4, 5}));
-  CHECK(!sl::RetailDeclFlags(nullptr, &why));
-}
-
-// Water reflections for imported models (doa4_model_copies, served at start-up): on a built suit Plan changes the same
-// words RetailDeclFlags does; on the DOA2U shape (the shadow group lists textured copies, no 0x02 group) it changes
-// nothing.
-// EditedSource serves the edits for any read window. Refusals change nothing.
-static void TestModelCopies() {
-  namespace mc = doa4::model_copies;
-  using MS = doa4::afs::MemorySource;
-  const auto served = [](const Bytes& tpr, const std::vector<mc::ByteEdit>& edits, uint64_t at, size_t n) {
-    mc::EditedSource es(std::make_shared<MS>(tpr), edits);
-    Bytes out(n);
-    return es.Read(at, out.data(), n) ? out : Bytes{};
-  };
-  const auto map_of = [](const Bytes& cat) {
-    uint32_t t2 = 0;
-    for (const auto& [t, v] : tp::CatDir(cat))
-      if (t == 2) t2 = v;
-    return tp::ParseT2(cat, t2).first;
-  };
-  const auto is = [](const sl::MapGroup& g, uint8_t v) { return g.kind == sl::MapGroup::Kind::kMarker && g.value == v; };
-  int built = 0, doa2u = 0;
-  for (const char* name : {"base", "keys60", "dense", "vorder", "frames", "map_i1", "g4_first", "self"}) {
-    const add::AddCase* c = add::FindAdd(name);
-    if (!c) continue;
-    const add::Files f = add::FilesOf(*c);
-    sl::Result core;
-    std::string err;
-    if (!sl::SlimCopies(name, f.tpr, f.cat, f.ref_tpr, f.ref_cat, CopyMode::kSlim, &core, &err)) continue;
-    ++built;
-    // (a) a built suit
-    mc::Fix fix;
-    CHECKF(mc::Plan(MS(core.tpr), MS(core.cat), &fix, &err), "%s: plan (%s)", name, err.c_str());
-    CHECKF(!fix.kept_textured, "%s: not the DOA2U kind", name);
-    sl::Result flagged = core;
-    CHECKF(sl::RetailDeclFlags(&flagged, &err), "%s: flags", name);
-    CHECKF(served(core.tpr, fix.tpr, 0, core.tpr.size()) == flagged.tpr, "%s: same words as RetailDeclFlags", name);
-    CHECKF((fix.copies_flagged > 0) == (flagged.tpr != core.tpr), "%s: copies_flagged", name);
-    for (uint64_t at : {uint64_t(0), uint64_t(1), uint64_t(core.tpr.size() / 3)}) {
-      const size_t n = size_t(std::min<uint64_t>(core.tpr.size() - at, 4099));
-      CHECKF(served(core.tpr, fix.tpr, at, n) == Bytes(flagged.tpr.begin() + int64_t(at), flagged.tpr.begin() + int64_t(at + n)),
-             "%s: window at %llu", name, static_cast<unsigned long long>(at));
-    }
-    mc::Fix again;
-    CHECKF(mc::Plan(MS(flagged.tpr), MS(core.cat), &again, &err) && again.Empty(), "%s: second pass", name);
-    // (b) the DOA2U shape: one 0x04 group naming the reflection copies, no 0x02 group
-    const auto groups = map_of(core.cat);
-    const auto g2 = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return is(g, 2); });
-    if (g2 == groups.end()) continue;
-    std::vector<sl::MapGroup> shaped;
-    for (const auto& g : groups)
-      if (!is(g, 2) && !is(g, 4)) shaped.push_back(g);
-    sl::MapGroup g4 = *g2;
-    g4.value = 4;
-    shaped.push_back(g4);
-    Bytes cat2;
-    try {
-      cat2 = sl::CatWithMap(core.cat, shaped);
-    } catch (const std::exception& e) {
-      CHECKF(false, "%s: shaped cat (%s)", name, e.what());
-      continue;
-    }
-    ++doa2u;
-    // served exactly as imported (an added 0x02 group froze the game on boot; word 8 broke the shadow)
-    mc::Fix d;
-    d.copies_flagged = 3;
-    CHECKF(mc::Plan(MS(core.tpr), MS(cat2), &d, &err), "%s: doa2u plan (%s)", name, err.c_str());
-    CHECKF(d.Empty() && d.kept_textured && d.copies_flagged == 0, "%s: doa2u model served as imported", name);
-  }
-  CHECKF(built >= 6 && doa2u >= 6, "%d built, %d doa2u-shaped", built, doa2u);
-  // refusals: false, a reason, an empty fix
-  const add::AddCase* c = add::FindAdd("base");
-  const Bytes tpr = c ? add::FilesOf(*c).tpr : Bytes{};
-  const Bytes junk{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
-  for (const auto& [t, k] : {std::pair<Bytes, Bytes>{junk, junk}, {tpr, junk}, {junk, tpr}}) {
-    mc::Fix fx;
-    fx.copies_flagged = 7;
-    std::string why;
-    CHECK(!mc::Plan(MS(t), MS(k), &fx, &why) && !why.empty() && fx.Empty() && fx.copies_flagged == 0);
-  }
 }
 
 // Malformed input through the public entry (final fix wave F5): the synthetic "base" add case's files, each of the
@@ -3820,6 +3938,248 @@ static void SlimOracleBody(const std::string& manifest, bool timed, int* lines_r
   CHECKF(median <= kOracleTimeBarMs, "start-up median %.3f ms is over %.0f ms", median, kOracleTimeBarMs);
 }
 
+// CopyMode::kSlimV2 (Level::kX043): global spatial cell averaging welds vertices across keys while preserving each
+// key's own payload, keeps covered (layer 1) vs outer (layer 0) layers separate, matches ChooseHGlobal count, and
+// produces bit-identical deterministic output through AddCopies / SlimCopies.
+static void TestSlimV2() {
+  // 1. MergeGlobal: two triangles on different keys share a seam cell (layer 0); both must receive the exact same
+  //    globally averaged position while keeping their own first-member payload, and a layer-1 vertex in the same
+  //    spatial cell must stay separate.
+  const std::vector<sl::Tri> tris = {
+      sl::Tri{0, {0, 1, 2}, {{{0.01, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}}}, {10, 11, 12}},
+      sl::Tri{1, {3, 4, 5}, {{{0.03, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, -1.0, 0.0}}}, {20, 21, 22}},
+      sl::Tri{2, {6, 7, 8}, {{{0.02, 0.0, 0.0}, {0.0, 2.0, 0.0}, {2.0, 0.0, 0.0}}}, {30, 31, 32}},
+  };
+  const std::vector<std::array<uint8_t, 3>> layers = {{0, 0, 0}, {0, 0, 0}, {1, 0, 0}};
+  const auto org = sl::Origin(tris);
+  const sl::Merged mg = sl::MergeGlobal(tris, layers, 0.1, org);
+  CHECK(mg.size() == 3);
+  if (mg.size() == 3) {
+    // Key 0 and Key 1 share cell (0, 0, 0, layer=0): mean of 0.01 and 0.03 = 0.02, exact same position, distinct payloads.
+    CHECK(mg[0].pos[0] == mg[1].pos[0]);
+    CHECK(std::fabs(mg[0].pos[0][0] - 0.02) < 1e-12);
+    CHECK(mg[0].payload[0] == 10 && mg[1].payload[0] == 20);
+    // Key 2 corner 0 is in layer 1: separate cell with its own position (0.02) and payload 30, and does not shift
+    // layer 0's average if we perturb layer 1.
+    CHECK(mg[2].payload[0] == 30);
+  }
+  // Perturb layer-1 vertex: must not change layer-0 seam position.
+  std::vector<sl::Tri> tris2 = tris;
+  tris2[2].pos[0][0] = 0.04;
+  const sl::Merged mg2 = sl::MergeGlobal(tris2, layers, 0.1, sl::Origin(tris2));
+  CHECK(mg2.size() == 3 && mg2[0].pos[0] == mg[0].pos[0] && mg2[1].pos[0] == mg[1].pos[0]);
+  CHECK(std::fabs(mg2[2].pos[0][0] - 0.04) < 1e-12);
+
+  // 2. ChooseHGlobal: returned count <= target and matches MergeGlobal at chosen h.
+  const sl::Chosen ch = sl::ChooseHGlobal(tris, layers, 9);
+  CHECK(sl::Count(ch.merged) <= 9);
+  CHECK(sl::Count(ch.merged) == sl::Count(sl::MergeGlobal(tris, layers, ch.h, org)));
+
+  // 3. AddCopies(..., CopyMode::kSlimV2) on AddBase + determinism (two runs bit-identical, valid TPR/CAT).
+  const add::Files f = add::FilesOf(add::AddCase{"v2_base", add::AddBase(), 30});
+  sl::Result r1, r2;
+  std::string err1, err2;
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlimV2, &r1, &err1));
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlimV2, &r2, &err2));
+  CHECK(r1.tpr == r2.tpr && r1.cat == r2.cat);
+  // kSlim output is unaffected (distinct from kSlimV2 or valid independent build).
+  sl::Result r_slim;
+  std::string err_s;
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlim, &r_slim, &err_s));
+  CHECK(!r1.tpr.empty() && !r_slim.tpr.empty());
+
+  // 4. Regression test for ScanKindV2 bone ownership, copy-tree adjacency, and bounded joint cap:
+  //    Main skeleton mirrors DOA4's quirk where shin (0x9007) is parented to hips (0x9002), while the copy group
+  //    (0x02 / 0x04) has the clean anatomical chain hips (0x9002) -> thigh (0x9006) -> shin (0x9007).
+  {
+    scan::Scene sc;
+    sc.suit_nodes = {{0, -1, 0.0, 0.0, 0.0},       // 0x9002 hips
+                     {1, 0, 0.08, -0.02, 0.0},     // 0x9006 thigh
+                     {2, 0, 0.08, -0.42, 0.0}};    // 0x9007 shin (parent=hips in main model!)
+    sc.main = {{0x9002, 0}, {0x9006, 1}, {0x9007, 2}};
+    sc.ref_main = sc.main;
+    sc.ref_nodes = sc.suit_nodes;
+    // Group 0x02 copy nodes (old ids 20..22 -> new ids 3..5): clean chain 20 -> 21 -> 22.
+    sc.ref_nodes.push_back({20, -1, 0.0, 0.0, 0.0});
+    sc.ref_nodes.push_back({21, 20, 0.08, -0.02, 0.0});
+    sc.ref_nodes.push_back({22, 21, 0.0, -0.40, 0.0});
+    // Group 0x04 copy nodes (old ids 30..32 -> new ids 6..8): clean chain 30 -> 31 -> 32.
+    sc.ref_nodes.push_back({30, -1, 0.0, 0.0, 0.0});
+    sc.ref_nodes.push_back({31, 30, 0.08, -0.02, 0.0});
+    sc.ref_nodes.push_back({32, 31, 0.0, -0.40, 0.0});
+    sc.g2 = {{0x9002, 20}, {0x9006, 21}, {0x9007, 22}};
+    sc.g4 = {{0x9002, 30}, {0x9006, 31}, {0x9007, 32}};
+
+    using MS = synth::MeshSpec;
+    // Obj 0 (hips): one dummy pelvis tri well above hip joint.
+    sc.objs.push_back({{},
+                       {{{scan::V({0.0, 0.10, 0.0}), scan::V({0.02, 0.10, 0.0}), scan::V({0.0, 0.12, 0.0})},
+                         {0, 1, 2}}},
+                       {MS{.decl = 0, .istart = 0, .icount = 3, .tex = 1}}});
+    // Obj 1 (thigh, local origin (0.08, -0.02, 0)): palette [1 (thigh), 0 (hips)].
+    //   Tri A (v0..2): mid-thigh at world y=-0.25..-0.28 with 90% thigh / 10% hips -> MUST go ONLY to thigh (new id 4).
+    //   Tri B (v3..5): hip-seam straddler (v3 60% hips, v4/v5 60% thigh) -> MUST go to BOTH hips (3) and thigh (4).
+    //   Tri C (v6..8): long thigh tri, v6 at world y=-0.04 (2cm from hip joint), v7/v8 at y=-0.14 (12cm away),
+    //                  all 100% thigh -> MUST stay ONLY on thigh (4), NOT leak onto hips (3).
+    sc.objs.push_back(
+        {{1, 0},
+         {{{scan::V({0.0, -0.23, 0.0}, {0.90, 0.10, 0, 0}), scan::V({0.02, -0.23, 0.0}, {0.90, 0.10, 0, 0}),
+            scan::V({0.0, -0.26, 0.0}, {0.90, 0.10, 0, 0}),
+            scan::V({0.0, -0.08, 0.0}, {0.40, 0.60, 0, 0}), scan::V({0.02, -0.10, 0.0}, {0.60, 0.40, 0, 0}),
+            scan::V({0.0, -0.10, 0.0}, {0.60, 0.40, 0, 0}),
+            scan::V({0.0, -0.02, 0.0}, {1.0, 0.0, 0, 0}), scan::V({0.02, -0.12, 0.0}, {1.0, 0.0, 0, 0}),
+            scan::V({0.0, -0.12, 0.0}, {1.0, 0.0, 0, 0})},
+           {0, 1, 2, 0xFFFF, 3, 4, 5, 0xFFFF, 6, 7, 8}}},
+         {MS{.decl = 0, .istart = 0, .icount = 11, .tex = 1}}});
+    // Obj 2 (shin, local origin (0.08, -0.42, 0)): unskinned (100% shin).
+    //   Tri D (v0..2): right below knee joint (world y=-0.425..-0.440, centroid 1.3cm from knee, all corners < 3cm)
+    //                  -> MUST bridge onto thigh (4), and MUST NOT bridge onto hips (3)!
+    sc.objs.push_back({{},
+                       {{{scan::V({0.0, -0.005, 0.0}), scan::V({0.015, -0.005, 0.0}), scan::V({0.0, -0.020, 0.0})},
+                         {0, 1, 2}}},
+                       {MS{.decl = 0, .istart = 0, .icount = 3, .tex = 1}}});
+
+    const scan::ScanCase c{"v2_hips_leak", sc};
+    const scan::Loaded ld = scan::Load(c.name, scan::BuildCase(c));
+    sl::BindGuard(ld.suit, ld.ref);
+    const sl::Layout lay = sl::MakeLayout(ld.suit, ld.ref);
+    const sl::ScanV2 v2 = sl::ScanKindV2(ld.suit, ld.ref, lay, 2);
+
+    const int64_t hips_nd = lay.g2.node_of_code.at(0x9002);
+    const int64_t thigh_nd = lay.g2.node_of_code.at(0x9006);
+    const int64_t shin_nd = lay.g2.node_of_code.at(0x9007);
+
+    auto nodes_of_tri = [&](uint32_t oid, uint16_t v0) {
+      std::set<int64_t> out;
+      for (const sl::Tri& tr : v2.scan.tris) {
+        const auto& s0 = v2.scan.vid_src[tr.vid[0]];
+        if (s0[0] == oid && s0[2] == v0) out.insert(v2.scan.keys[tr.key].node);
+      }
+      return out;
+    };
+    const auto tri_a = nodes_of_tri(1, 0);  // mid-thigh 90/10
+    const auto tri_b = nodes_of_tri(1, 3);  // hip seam straddler
+    const auto tri_c = nodes_of_tri(1, 6);  // long thigh tri
+    const auto tri_d = nodes_of_tri(2, 0);  // knee-adjacent shin tri
+
+    CHECKF(tri_a == std::set<int64_t>{thigh_nd}, "mid-thigh 90/10 tri leaked to %zu nodes", tri_a.size());
+    CHECKF(tri_b == (std::set<int64_t>{hips_nd, thigh_nd}), "hip seam straddler got %zu nodes", tri_b.size());
+    CHECKF(tri_c == std::set<int64_t>{thigh_nd}, "long thigh tri leaked to %zu nodes", tri_c.size());
+    CHECKF(tri_d == (std::set<int64_t>{thigh_nd, shin_nd}), "knee shin tri got %zu nodes (hips=%zu, thigh=%zu, shin=%zu)",
+           tri_d.size(), tri_d.count(hips_nd), tri_d.count(thigh_nd), tri_d.count(shin_nd));
+  }
+}
+
+// Regression tests for the three extras-costume ScanKindV2 hardening rules (hel03, hak03, hak08, cri05):
+// (1) EyeballObjects: symmetric unmapped leaf eyeball pair parented to 0x9000 above 0x9101 is skipped, while normal
+//     chest / non-eyeball unmapped leaves stay.
+// (2) Unmapped upper-arm pivot inheritance + 0x9120 forearm fallback + generalized Rule T1 (hak03/hak08 kimono arm):
+//     shoulder/forearm/elbow meshes resolve to 0x9008/0x9004 instead of falling through to 0x9000 (chest).
+// (3) Duplicate-0x9000 lower cloth skirt redirect (hak03/hak08 obj 5): secondary unskinned 0x9000 cloth skirt below
+//     hips moves to 0x9002 (hips) while primary 0x9000 chest stays on 0x9000.
+static void TestSlimV2ExtrasHardening() {
+  scan::Scene sc;
+  // Suit nodes (ids 0..11):
+  //  0: hips 0x9002 (0, 0, 0)
+  //  1: primary chest 0x9000 (0, 0.185, 0) -> parent -1 (depth 0, wins ChannelMap)
+  //  2: neck 0x9101 (0, 0.486, 0) -> parent 1
+  //  3: right eyeball (unmapped leaf, parent 1, (0.029, 0.59, 0.05))
+  //  4: left eyeball  (unmapped leaf, parent 1, (-0.029, 0.59, 0.05))
+  //  5: unmapped chest brooch (asymmetric leaf below neck, parent 1, (0.04, 0.35, 0.10)) -> MUST stay on chest!
+  //  6: unmapped upper-arm pivot (parent 1, (0.124, 0.406, -0.019)) -> child 7 (0x9008) at exact same world pos
+  //  7: kimono sleeve 0x9008 (parent 6, local (0, 0, 0))
+  //  8: sleeve cuff 0x9004 (parent 7, local (0.247, 0, 0) -> world (0.371, 0.406, -0.019))
+  //  9: forearm skin 0x9120 (parent 6, local (0.247, 0, 0), pal=[10 (hand), 6 (pivot)]) -> generalized T1!
+  // 10: hand 0x9005 (parent 9, local (0.247, 0, 0) -> world (0.618, 0.406, -0.019))
+  // 11: duplicate-0x9000 kimono cloth skirt (parent 1, depth 1, local (0, 0, 0), verts Y = -0.60..+0.15) -> hips!
+  sc.suit_nodes = {
+      {0, -1, 0.0, 0.0, 0.0},
+      {1, -1, 0.0, 0.185, 0.0},
+      {2, 1, 0.0, 0.301, 0.0},
+      {3, 1, 0.029, 0.405, 0.05},
+      {4, 1, -0.029, 0.405, 0.05},
+      {5, 1, 0.04, 0.165, 0.10},
+      {6, 1, 0.124, 0.221, -0.019},
+      {7, 6, 0.0, 0.0, 0.0},
+      {8, 7, 0.247, 0.0, 0.0},
+      {9, 6, 0.247, 0.0, 0.0},
+      {10, 9, 0.247, 0.0, 0.0},
+      {11, 1, 0.0, 0.0, 0.0},
+  };
+  sc.main = {{0x9002, 0}, {0x9000, 1}, {0x9101, 2}, {0x9008, 7}, {0x9004, 8}, {0x9120, 9}, {0x9005, 10}, {0x9000, 11}};
+  sc.ref_main = sc.main;
+  sc.ref_nodes = sc.suit_nodes;
+  // Group 0x02 copy nodes (old ids 20..24): hips(20) -> chest(21) -> uarm(22) -> farm(23) -> hand(24)
+  sc.ref_nodes.push_back({20, -1, 0.0, 0.0, 0.0});
+  sc.ref_nodes.push_back({21, 20, 0.0, 0.185, 0.0});
+  sc.ref_nodes.push_back({22, 21, 0.124, 0.221, -0.019});
+  sc.ref_nodes.push_back({23, 22, 0.247, 0.0, 0.0});
+  sc.ref_nodes.push_back({24, 23, 0.247, 0.0, 0.0});
+  // Group 0x04 copy nodes (old ids 30..34)
+  sc.ref_nodes.push_back({30, -1, 0.0, 0.0, 0.0});
+  sc.ref_nodes.push_back({31, 30, 0.0, 0.185, 0.0});
+  sc.ref_nodes.push_back({32, 31, 0.124, 0.221, -0.019});
+  sc.ref_nodes.push_back({33, 32, 0.247, 0.0, 0.0});
+  sc.ref_nodes.push_back({34, 33, 0.247, 0.0, 0.0});
+  sc.g2 = {{0x9002, 20}, {0x9000, 21}, {0x9008, 22}, {0x9004, 23}, {0x9005, 24}};
+  sc.g4 = {{0x9002, 30}, {0x9000, 31}, {0x9008, 32}, {0x9004, 33}, {0x9005, 34}};
+
+  using MS = synth::MeshSpec;
+  const auto tri_obj = [](std::array<double, 3> a, std::array<double, 3> b, std::array<double, 3> c, uint32_t tex,
+                          std::vector<uint16_t> pal = {}, std::array<double, 4> w = {1, 0, 0, 0}) {
+    return scan::ObjDef{std::move(pal), {{{scan::V(a, w), scan::V(b, w), scan::V(c, w)}, {0, 1, 2}}},
+                        {MS{.decl = 0, .istart = 0, .icount = 3, .tex = tex}}};
+  };
+  sc.objs.push_back(tri_obj({0.0, -0.05, 0.0}, {0.03, -0.05, 0.0}, {0.0, -0.02, 0.0}, 1));           // 0: hips
+  sc.objs.push_back(tri_obj({0.0, 0.12, 0.0}, {0.03, 0.12, 0.0}, {0.0, 0.15, 0.0}, 1));              // 1: primary chest
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.02, 0.0, 0.0}, {0.0, 0.02, 0.0}, 1));                // 2: neck
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.01, 0.0, 0.0}, {0.0, 0.01, 0.0}, 2));                // 3: right eyeball
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.01, 0.0, 0.0}, {0.0, 0.01, 0.0}, 2));                // 4: left eyeball
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.02, 0.0, 0.0}, {0.0, 0.02, 0.0}, 3));                // 5: chest brooch
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 4));              // 6: arm pivot mesh
+  sc.objs.push_back(tri_obj({0.08, -0.10, 0.0}, {0.10, -0.10, 0.0}, {0.08, -0.08, 0.0}, 5));         // 7: sleeve 0x9008
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 6));              // 8: cuff 0x9004
+  // 9: forearm 0x9120 with pal=[10 (hand), 6 (unmapped pivot)] and weights {0.1, 0.9}: under generalized Rule T1,
+  //    slots become [9 (self=0x9120), 10 (hand), 6 (pivot)], so weight[0]=0.1 is slot 0 (self=0x9120), weight[1]=0.9 is
+  //    slot 1 (hand)... wait: pass weights {0.9, 0.1} so dominant bone is slot 0 (self=0x9120 -> 0x9004)!
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 7, {10, 6}, {0.9, 0.1, 0, 0}));
+  sc.objs.push_back(tri_obj({0.08, 0.0, 0.0}, {0.10, 0.0, 0.0}, {0.08, 0.02, 0.0}, 8));              // 10: hand 0x9005
+  // 11: duplicate-0x9000 cloth skirt (local origin y=0.185, verts local y=-0.785..-0.035 -> world y=-0.60..+0.15)
+  sc.objs.push_back(tri_obj({-0.10, -0.785, 0.0}, {0.10, -0.785, 0.0}, {0.0, -0.035, 0.0}, 9));
+
+  const scan::ScanCase c{"v2_extras_hardening", sc};
+  const scan::Loaded ld = scan::Load(c.name, scan::BuildCase(c));
+  sl::BindGuard(ld.suit, ld.ref);
+  const sl::Layout lay = sl::MakeLayout(ld.suit, ld.ref);
+
+  for (int kind : {2, 4}) {
+    const sl::ScanV2 v2 = sl::ScanKindV2(ld.suit, ld.ref, lay, kind);
+    const auto& noc = lay.Of(kind).node_of_code;
+    const int64_t hips_nd = noc.at(0x9002);
+    const int64_t chest_nd = noc.at(0x9000);
+    const int64_t uarm_nd = noc.at(0x9008);
+    const int64_t farm_nd = noc.at(0x9004);
+    auto nodes_of_obj = [&](uint32_t oid) {
+      std::set<int64_t> out;
+      for (const sl::Tri& tr : v2.scan.tris) {
+        if (v2.scan.vid_src[tr.vid[0]][0] == oid) out.insert(v2.scan.keys[tr.key].node);
+      }
+      return out;
+    };
+    // (1) Eyeballs 3 & 4 omitted; brooch 5 and primary chest 1 remain on chest.
+    CHECKF(nodes_of_obj(3).empty() && nodes_of_obj(4).empty(), "kind %d: eyeballs not skipped", kind);
+    CHECKF(nodes_of_obj(5) == std::set<int64_t>{chest_nd}, "kind %d: brooch wrong node", kind);
+    CHECKF(nodes_of_obj(1) == std::set<int64_t>{chest_nd}, "kind %d: primary chest wrong node", kind);
+    // (2) Unmapped arm pivot 6 -> upper arm (0x9008); forearm 9 (0x9120 with pal=[hand, pivot]) -> forearm (0x9004).
+    CHECKF(nodes_of_obj(6) == std::set<int64_t>{uarm_nd}, "kind %d: unmapped pivot leaked (%zu nodes)", kind,
+           nodes_of_obj(6).size());
+    CHECKF(nodes_of_obj(9) == std::set<int64_t>{farm_nd}, "kind %d: 0x9120 forearm leaked (%zu nodes)", kind,
+           nodes_of_obj(9).size());
+    // (3) Duplicate-0x9000 cloth skirt 11 -> hips (0x9002), NOT chest (0x9000).
+    CHECKF(nodes_of_obj(11) == std::set<int64_t>{hips_nd}, "kind %d: dup-0x9000 skirt wrong node", kind);
+  }
+}
+
 // Not through RunGroup: unset, the group prints only its SKIPPED line and counts nothing.
 static void RunSlimOracle() {
   const std::optional<std::string> manifest = OracleVar("DOA4_SLIM_ORACLE");
@@ -3849,8 +4209,6 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--dump") == 0) return Dump(argv[2]);
   if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return Bench();
   RunGroup(TestSynthRoundTrip, "synth_round_trip");
-  RunGroup(TestRetailDeclFlags, "retail_decl_flags");
-  RunGroup(TestModelCopies, "model_copies");
   RunGroup(TestStripRemovesCopies, "strip_removes_copies");
   RunGroup(TestStripNotTrailing, "strip_not_trailing_in_list_order");
   RunGroup(TestStripRefusals, "strip_refusals");
@@ -3911,12 +4269,18 @@ int main(int argc, char** argv) {
   RunGroup(TestIdsOutOfStepRefused, "ids_out_of_step_refused");
   RunGroup(TestTwiceEqual, "twice_equal");
   RunGroup(TestSelfReference, "self_reference");
+  RunGroup(TestStrippedCopyTransfers, "stripped_copy_transfers");
+  RunGroup(TestOwnStateGroupPreserved, "own_state_group_preserved");
+  RunGroup(TestDerivedNormals, "derived_normals");
+  RunGroup(TestStateOnlyObjectsSkipped, "state_only_objects_skipped");
   RunGroup(TestNrmUvShortRefused, "nrm_uv_short_refused");
   RunGroup(TestVertexLimitEdges, "vertex_limit_edges");
   RunGroup(TestSlimCopiesRefusalContract, "slim_copies_refusal_contract");
   RunGroup(TestAddRefusals, "add_refusals");
   RunGroup(TestAddRows, "add_rows");
   RunGroup(TestMalformedSweep, "malformed_sweep");
+  RunGroup(TestSlimV2, "slim_v2");
+  RunGroup(TestSlimV2ExtrasHardening, "slim_v2_extras_hardening");
   RunSlimOracle();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);

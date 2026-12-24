@@ -1,4 +1,4 @@
-// DOA ONLINE custom costumes: pure binary v1 Costume Catalog codec and remote-pick resolution engine
+// DOA ONLINE custom costumes: pure binary v2 Costume Catalog codec and remote-pick resolution engine
 // (docs/superpowers/specs/2026-12-04-rpo-custom-costumes-design.md §5.2–5.3).
 //
 // Portable: standard library only, no OS/SDK headers. Every client encodes its installed non-retail costumes
@@ -19,7 +19,7 @@
 
 namespace doa4::rpo::catalog {
 
-inline constexpr uint8_t kCatalogVersion = 1;
+inline constexpr uint8_t kCatalogVersion = 2;
 inline constexpr size_t kMaxCatalogBytes = 32768;
 inline constexpr uint8_t kCharCount = 25;
 inline constexpr size_t kMaxRetailCostumes = 32;
@@ -44,6 +44,7 @@ struct CatalogEntry {
   uint8_t rows = 1;
   std::array<uint8_t, 20> identity{};
   uint8_t retail_model = 0;
+  uint8_t default_row = 0;
 
   bool operator==(const CatalogEntry&) const = default;
 };
@@ -54,12 +55,13 @@ struct Catalog {
   bool operator==(const Catalog&) const = default;
 };
 
-// Encodes `cat` into binary v1 format (charId groups sorted ascending; intra-character entry order preserved).
+// Encodes `cat` into binary v2 format (charId groups sorted ascending; intra-character entry order preserved;
+// `default_row` packed into bits 4..7 of the entry kind byte with bits 2..3 reserved 0).
 // Returns an empty vector if any entry violates format invariants or if the encoded size exceeds kMaxCatalogBytes.
 std::vector<uint8_t> Encode(const Catalog& cat);
 
-// Decodes and strictly validates a binary v1 catalog payload. Returns std::nullopt on any malformed, truncated,
-// out-of-range, unsorted, overlapping, oversized (> kMaxCatalogBytes), or trailing-byte input.
+// Decodes and strictly validates a binary v2 catalog payload. Returns std::nullopt on any malformed, truncated,
+// stale v1, out-of-range, non-zero reserved-bit, unsorted, overlapping, oversized (> kMaxCatalogBytes), or trailing-byte input.
 std::optional<Catalog> Decode(std::span<const uint8_t> bytes);
 
 struct LocalStartupFacts {
@@ -81,6 +83,7 @@ struct LocalCustomTarget {
   uint8_t first_model = 0;
   uint8_t underwear = 1;
   uint8_t rows = 1;
+  uint8_t default_row = 0;
 
   bool operator==(const LocalCustomTarget&) const = default;
 };

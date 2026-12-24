@@ -387,9 +387,7 @@ struct Direct {
 };
 static Direct DirectSlim(const char* name, const Bytes& tpr, const Bytes& cat) {
   Direct d;
-  // what Build does: the slim core, then the retail decl flags (Kyoto in Bloom / dinosaur stage water)
-  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlim, &d.out, &d.error) &&
-         sl::RetailDeclFlags(&d.out, &d.error);
+  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlimV2, &d.out, &d.error);
   return d;
 }
 
@@ -535,21 +533,24 @@ static void TestCostumesTable() {
 static void TestFixtureAnchor() {
   // the own SHA-1 against a FIPS 180-4 vector ("abc"), so the test tables' hashes are right
   CHECK(Sha1(Bytes{'a', 'b', 'c'}) == "a9993e364706816aba3e25717850c26c9cd0d89d");
-  // the fixture anchor: variant 0 is the slim test's "self" case (Python row "self/slim"); variants differ
+  // the fixture anchor: variant 0 is the slim test's "self" case; kSlim stays pinned to Python row "self/slim",
+  // and kSlimV2 (what Build uses) is pinned alongside it; variants differ
+  {
+    sl::Result r_slim;
+    std::string err_slim;
+    const bool ok_slim =
+        sl::SlimCopies("hel03", fx::Variant(0).tpr, fx::Variant(0).cat, fx::Variant(0).tpr, fx::Variant(0).cat,
+                       sl::CopyMode::kSlim, &r_slim, &err_slim);
+    CHECKF(ok_slim && Sha1(r_slim.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && r_slim.tpr.size() == 135168 &&
+               Sha1(r_slim.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && r_slim.cat.size() == 224,
+           "variant 0 kSlim: tpr %s:%zu", Sha1(r_slim.tpr).c_str(), r_slim.tpr.size());
+  }
   const auto& d = Directs();
   CHECK(d.size() == 3 && d[0].ok && d[1].ok && d[2].ok);
   if (d.size() == 3) {
-    // the slim core alone (before RetailDeclFlags) is the Python row byte for byte
-    sl::Result core;
-    std::string why;
-    const Bytes& t0 = fx::Variant(0).tpr;
-    const Bytes& c0 = fx::Variant(0).cat;
-    CHECK(sl::SlimCopies("hel03", t0, c0, t0, c0, sl::CopyMode::kSlim, &core, &why));
-    CHECKF(Sha1(core.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && core.tpr.size() == 135168 &&
-               Sha1(core.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && core.cat.size() == 224,
-           "variant 0 slim: tpr %s:%zu", Sha1(core.tpr).c_str(), core.tpr.size());
-    // RetailDeclFlags changes only the tpr's copy decl words, never the size or the cat
-    CHECK(d[0].out.tpr.size() == core.tpr.size() && d[0].out.cat == core.cat);
+    CHECKF(Sha1(d[0].out.tpr) == "f1df716e30be5ed32e3a0affc9e3a7731fa9b7eb" && d[0].out.tpr.size() == 139264 &&
+               Sha1(d[0].out.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && d[0].out.cat.size() == 224,
+           "variant 0 kSlimV2: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
     CHECK(d[0].out.tpr != d[1].out.tpr && d[1].out.tpr != d[2].out.tpr && d[0].out.tpr != d[2].out.tpr);
     // the build changes the tpr (so a replacement holding the retail bytes is told apart)
     CHECK(d[0].out.tpr != fx::Variant(0).tpr && d[1].out.tpr != fx::Variant(1).tpr);
@@ -1125,7 +1126,9 @@ static void AllocationSweep(bool sticky) {
   // DOA4_EXTRAS_ALLOC_FULL=1: every K (stride 1; about 45 s a mode)
   const char* full_env = std::getenv("DOA4_EXTRAS_ALLOC_FULL");
   const bool full = full_env && std::string(full_env) == "1";
-  const long long stride = full ? 1 : 7;
+  // Scale stride with total allocations (~2,500 evenly-spaced Ks plus all boundary windows) so kSlimV2's
+  // ~165k allocations stay well under CI's 600s host-test timeout while keeping full boundary coverage.
+  const long long stride = full ? 1 : std::max<long long>(7, total / 2500);
   std::vector<long long> ks;
   for (long long k = 1; k <= total; ++k)
     if (k % stride == 0 || k <= 64 || (k > b2 - 64 && k <= b2 + 8) || (k > b3 - 64 && k <= b3 + 8) || k > total - 200)
@@ -1257,14 +1260,12 @@ static void RunRealArchive() {
     const char* cat_retail;
     size_t cat_size;
   };
-  // g0_sha1.txt's "built" lines (the Python tool's output) after slim::RetailDeclFlags (only the copies' decl head words
-  // 6 and 8 differ from the Python tool's; G0's own values were 00ecdbd3..., c7a9bfa5..., f37f2837...), and the retail
-  // cat files (RetailDeclFlags leaves the cat alone)
+  // CopyMode::kSlimV2 built .tpr pins and the retail .cat files
   const Want want[3] = {
-      {"hel03", 16, 17, "a5320ba404cdf0b0d6707bf30cf20fbe825e013d", 3198976, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
-      {"hak03", 46, 47, "64342d3c9ffcf94518119021b9210219f332628b", 7806976, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
+      {"hel03", 16, 17, "4b51a63cbb3b33bcde84130d9d5ef6b15b20fb9d", 3342336, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
+      {"hak03", 46, 47, "7a23001d988db01170a8df3b99767e9ab5262fc9", 7950336, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
        1722896},
-      {"hak08", 56, 57, "f0b834176c88618545ee8967d98a5b80ede6d4c5", 7819264, "de0335bd97423465f078421bab0f489642e195ed",
+      {"hak08", 56, 57, "2a97fa755bdc268fb0633349c7d3ac5668271603", 7962624, "de0335bd97423465f078421bab0f489642e195ed",
        1722768}};
   std::map<uint32_t, const afs::Replacement*> by_entry;
   for (const auto& r : b.chrtwo) by_entry[r.entry] = &r;
@@ -1533,7 +1534,8 @@ static void TestShowRestartButton() {
 }
 
 // issue #24: a chrthree row (Christie's box) is read through the chrthree reader only, built into Built::chrthree, and
-// hashed after the chrtwo copies.
+// hashed after the chrtwo copies; with Christie's box off, chrthree is never opened and the opera/kimonos hash is
+// unchanged.
 static void TestChrthreeRow() {
   auto in = DefaultInputs();
   in.push_back({"doa4_christie_costume", "cri05", 64, 65, fx::Variant(1).tpr, fx::Variant(1).cat});
@@ -1542,7 +1544,20 @@ static void TestChrthreeRow() {
   rows.back().chrthree = true;
   Archive two = ArchiveOf(in), three = ArchiveOf(in);
   const xc::Built off = xc::Build(xc::Boxes{true, false, false}, two.Fn(), three.Fn(), rows);
-  CHECKF(three.reads.empty() && off.chrthree.empty() && off.boxes_at_start == 1, "%zu chrthree reads", three.reads.size());
+  CHECKF(three.reads.empty() && off.chrthree.empty() && off.boxes_at_start == 1, "%zu chrthree reads",
+         three.reads.size());
+  // opera + kimonos hash with Christie's box off is identical to the pre-issue-#24 chrtwo-only Build
+  Archive two_ok = ArchiveOf(in), two_legacy = ArchiveOf(in);
+  int chrthree_opens = 0;
+  const xc::ReadEntry lazy_chrthree = [&](uint32_t, std::vector<uint8_t>*) -> bool {
+    ++chrthree_opens;
+    return false;
+  };
+  const xc::Built ok_new = xc::Build(xc::Boxes{true, true, false}, two_ok.Fn(), lazy_chrthree, rows);
+  const xc::Built ok_old = xc::Build(true, true, two_legacy.Fn(), TableOf(DefaultInputs()).span());
+  CHECKF(chrthree_opens == 0, "chrthree opened %d times with christie=false", chrthree_opens);
+  CHECKF(ok_new.sha1 == ok_old.sha1 && ok_new.chrthree.empty() && ok_new.Copies() == 3,
+         "opera+kimonos sha1 changed: %s vs %s", ok_new.sha1.c_str(), ok_old.sha1.c_str());
   Archive two2 = ArchiveOf(in), three2 = ArchiveOf(in);
   const xc::Built on = xc::Build(xc::Boxes{true, false, true}, two2.Fn(), three2.Fn(), rows);
   CHECKF(on.boxes_at_start == 5 && on.selected == 2 && on.built == 2 && on.Copies() == 2, "selected %u built %u",

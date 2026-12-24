@@ -222,10 +222,16 @@ struct Split {
   uint32_t tpr = 0, cat = 0;
 };
 using Splits = std::array<Split, kCharCount>;
+inline constexpr uint32_t kJannLeeCharacter = 2;
+inline constexpr uint32_t kRyuCharacter = 4;
 inline constexpr uint32_t kLeonCharacter = 8;
 // Leon's split, written at start-up when the library lists a Leon outfit with a `part` row (R2 Q3 [P]: retail Leon's largest
 // body tpr 0xFA2800 and cat 0xE8D10 fit; his retail records have no part and keep the whole budget).
 inline constexpr Split kLeonSplit{0x1000000, 0x200000};
+// Fallback prop-sidecar split for characters whose retail kSplitTable entry is {0, 0} (Ryu): 18 MiB body / 2 MiB part
+// (fits DOA2U/DOA3 bodies < 3 MiB while leaving 2 MiB for the ~1 MiB virtual nunchuck part-1 .tpr). Characters with an
+// existing non-zero retail split (Jann Lee, whose retail janAA.tpr is 0x323800 bytes) keep their retail split untouched.
+inline constexpr Split kPropPartSplit{0x1200000, 0x200000};
 // The 25 pairs as the table holds them now.
 Splits ReadSplits(const GuestBytes& guest);
 
@@ -388,5 +394,20 @@ inline constexpr uint32_t kLoadSlotPrevious = 32;
 // state 0 computes it) is not 0; the body ids are equal; the new record has a part (not both 0xFFFF); the part ids differ; the slot's
 // body is bound. Otherwise nothing is written. Not gated on a session or on installed outfits: the condition is the cause itself.
 bool ForceFullReload(const GuestBytes& guest, uint32_t slot);
+
+// Guard for sub_823FE150(slot): returns false if running the loader tick would index past the 25-entry
+// character table (charId >= kCharCount && charId != 0xFE) or dereference a NULL/OOB psVar20 in state 0
+// (including charId == 0xFE in state 0). Idle slots (status == 0xFF) always return true.
+inline bool LoaderSlotSafe(const GuestBytes& guest, uint32_t slot) {
+  if (slot >= kLoadSlotCount) return false;
+  const uint32_t row = kLoadSlots + slot * kLoadSlotBytes;
+  const uint8_t status = guest.Read(row + 0);
+  if (status == 0xFFu) return true;
+  const uint8_t char_id = guest.Read(row + 3);
+  if (char_id == 0xFEu) return status != 0u;
+  if (char_id >= kCharCount) return false;
+  if (status == 0u && guest.ReadBe32(kModelTable + 8u * char_id + 4u) == 0u) return false;
+  return true;
+}
 
 }  // namespace doa4::costumes

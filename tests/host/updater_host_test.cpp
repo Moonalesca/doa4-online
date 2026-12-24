@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../../src/doa4_updater.h"
+#include "miniz.h"
 
 namespace fs = std::filesystem;
 namespace up = doa4::updater;
@@ -118,7 +119,8 @@ static const char* const kShaPattern = "aaa1137a572394ab285096ae86aa5e48fac554ad
 static const char* const kShaM448 = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
 static const char* const kShaEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-// The installed (old) and the staged (new) contents of kFiles[0..2]; the new ones have oracle hashes.
+// The installed (old) and the staged (new) contents of the 3-file fixture; the new ones have oracle hashes.
+static constexpr const char* kTestFiles[3] = {"dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll"};
 static const std::string kOld[3] = {"old exe bytes", "old runtime bytes", "old tracy bytes"};
 static std::string NewContent(int i) { return i == 0 ? Pattern() : i == 1 ? std::string("abc") : std::string(kM448); }
 static const char* const kNewSha[3] = {kShaPattern, kShaAbc, kShaM448};
@@ -135,10 +137,10 @@ static Case MakeCase(const std::string& tag, bool with_tracy = true) {
   fs::create_directories(c.staging, ec);
   for (int i = 0; i < 3; ++i) {
     if (i == 2 && !with_tracy) continue;
-    Write(c.dir / up::kFiles[i], kOld[i]);
+    Write(c.dir / kTestFiles[i], kOld[i]);
   }
   Write(c.dir / "dead_or_alive_4.toml", "[netplay]\nnetplay_delay = 2\n");
-  for (int i = 0; i < 3; ++i) Write(c.staging / up::kFiles[i], NewContent(i));
+  for (int i = 0; i < 3; ++i) Write(c.staging / kTestFiles[i], NewContent(i));
   return c;
 }
 // sha256sum text mode lines for the three new files; `bad` (0..2) gets a wrong hash, `skip` (0..2) no line.
@@ -148,7 +150,7 @@ static std::string SumsText(int bad = -1, int skip = -1) {
     if (i == skip) continue;
     std::string h = kNewSha[i];
     if (i == bad) h.back() = h.back() == '0' ? '1' : '0';
-    t += h + "  " + up::kFiles[i] + "\n";
+    t += h + "  " + kTestFiles[i] + "\n";
   }
   return t;
 }
@@ -199,8 +201,8 @@ static void TestSwapOk() {
   CHECK_EQ(why, "");
   for (int i = 0; i < 3; ++i) {
     std::string now, old;
-    CHECK(Read(c.dir / up::kFiles[i], &now) && now == NewContent(i));
-    CHECK(Read(c.dir / (std::string(up::kFiles[i]) + ".old"), &old) && old == kOld[i]);
+    CHECK(Read(c.dir / kTestFiles[i], &now) && now == NewContent(i));
+    CHECK(Read(c.dir / (std::string(kTestFiles[i]) + ".old"), &old) && old == kOld[i]);
   }
   // staging emptied: the three files left it, nothing else was in it
   CHECK(Snapshot(c.staging).empty());
@@ -211,7 +213,7 @@ static void TestSwapOk() {
   for (const auto& kv : snap) names += kv.first + " ";
   CHECK_EQ(names,
            "TracyClient.dll TracyClient.dll.old dead_or_alive_4.exe dead_or_alive_4.exe.old dead_or_alive_4.toml "
-           "rexruntime.dll rexruntime.dll.old update_new ");
+           "rexapp.dll rexapp.dll.old update_new ");
   CHECK(snap.count("dead_or_alive_4.toml") && snap.find("dead_or_alive_4.toml")->second == "[netplay]\nnetplay_delay = 2\n");
 }
 
@@ -237,37 +239,65 @@ static void TestRefusals() {
   // a wrong checksum for each file (the last one too: a check made inside the rename loop would have renamed two)
   for (int bad = 0; bad < 3; ++bad) {
     const Case c = MakeCase("wrong" + std::to_string(bad));
-    ExpectRefused(("wrong sum " + std::to_string(bad)).c_str(), c, SumsText(bad), up::kFiles[bad]);
+    ExpectRefused(("wrong sum " + std::to_string(bad)).c_str(), c, SumsText(bad), kTestFiles[bad]);
   }
   // a staged file that differs from the sum (a broken download): one byte of the last file flipped
   {
     const Case c = MakeCase("corrupt");
     std::string b = kM448;
     b[10] ^= 1;
-    Write(c.staging / up::kFiles[2], b);
-    ExpectRefused("corrupt staged file", c, SumsText(), up::kFiles[2]);
+    Write(c.staging / kTestFiles[2], b);
+    ExpectRefused("corrupt staged file", c, SumsText(), kTestFiles[2]);
   }
-  // a SHA256SUMS.txt with no line for one file
-  for (int skip = 0; skip < 3; ++skip) {
+  // a SHA256SUMS.txt missing a required file (dead_or_alive_4.exe or rexapp.dll)
+  for (int skip = 0; skip < 2; ++skip) {
     const Case c = MakeCase("noline" + std::to_string(skip));
-    ExpectRefused(("no line " + std::to_string(skip)).c_str(), c, SumsText(-1, skip), up::kFiles[skip]);
+    ExpectRefused(("no line " + std::to_string(skip)).c_str(), c, SumsText(-1, skip), kTestFiles[skip]);
   }
-  // a file named twice (even with the same, right hash)
+  // a file named twice (even with the same, right hash), and case-insensitive duplicate
   {
     const Case c = MakeCase("twice");
-    ExpectRefused("named twice", c, SumsText() + kShaAbc + "  rexruntime.dll\n", up::kFiles[1]);
+    ExpectRefused("named twice", c, SumsText() + kShaAbc + "  rexapp.dll\n", kTestFiles[1]);
+  }
+  {
+    const Case c = MakeCase("twice_case");
+    ExpectRefused("named twice case", c, SumsText() + kShaAbc + "  REXAPP.DLL\n", "REXAPP.DLL");
+  }
+  // disallowed filenames in SHA256SUMS.txt (path traversal, subfolder, game data, config)
+  for (const char* bad_name : {"../evil.dll", "sub/a.dll", "default.xex", "dead_or_alive_4.toml", ".hidden.dll"}) {
+    const Case c = MakeCase("badname");
+    ExpectRefused("disallowed name", c, SumsText() + kShaAbc + "  " + bad_name + "\n", bad_name);
   }
   // a staged file missing (the download did not happen)
   {
     const Case c = MakeCase("nostaged");
     std::error_code ec;
-    fs::remove(c.staging / up::kFiles[2], ec);
-    ExpectRefused("staged file missing", c, SumsText(), up::kFiles[2]);
+    fs::remove(c.staging / kTestFiles[2], ec);
+    ExpectRefused("staged file missing", c, SumsText(), kTestFiles[2]);
   }
   // an empty SHA256SUMS.txt
   {
     const Case c = MakeCase("emptysums");
-    ExpectRefused("empty sums", c, "", up::kFiles[0]);
+    ExpectRefused("empty sums", c, "", kTestFiles[0]);
+  }
+  // dynamic manifest: a 4th DLL listed in SHA256SUMS.txt is verified and swapped alongside the first 3
+  {
+    const Case c = MakeCase("fourfiles");
+    Write(c.dir / "rexkernel.dll", "old kernel");
+    Write(c.staging / "rexkernel.dll", "abc");
+    const std::string sums4 = SumsText() + kShaAbc + "  rexkernel.dll\n";
+    CHECK_EQ(up::VerifyAndSwap(c.dir, c.staging, sums4), "");
+    std::string now, old;
+    CHECK(Read(c.dir / "rexkernel.dll", &now) && now == "abc");
+    CHECK(Read(c.dir / "rexkernel.dll.old", &old) && old == "old kernel");
+    // rollback on step 7 (placing the 4th DLL) restores all 4
+    const Case c2 = MakeCase("fourfiles_rb");
+    Write(c2.dir / "rexkernel.dll", "old kernel");
+    Write(c2.staging / "rexkernel.dll", "abc");
+    const auto dir0 = Snapshot(c2.dir);
+    const std::string why = up::VerifyAndSwap(c2.dir, c2.staging, sums4, 7);
+    CHECK(!why.empty() && Has(why, "rexkernel.dll"));
+    CHECK(Snapshot(c2.dir) == dir0);
   }
 }
 
@@ -279,8 +309,8 @@ static void TestRollbackEveryStep() {
     CHECK(dir0.size() == 8);  // the fixture: 3 files, the toml, the staging folder and its 3 files
     const std::string why = up::VerifyAndSwap(c.dir, c.staging, SumsText(), n);
     ++g_checks;
-    if (why.empty() || !Has(why, up::kFiles[n / 2])) {
-      std::printf("FAIL fail_at %d: '%s' does not name %s\n", n, why.c_str(), up::kFiles[n / 2]);
+    if (why.empty() || !Has(why, kTestFiles[n / 2])) {
+      std::printf("FAIL fail_at %d: '%s' does not name %s\n", n, why.c_str(), kTestFiles[n / 2]);
       ++g_failures;
     }
     const auto dir1 = Snapshot(c.dir);
@@ -301,15 +331,15 @@ static void TestRollbackEveryStep() {
 
 // Real failures (no fail_at): the rollback undoes renames that really happened.
 static void TestRealFailures() {
-  // a leftover rexruntime.dll.old: step 2 cannot rename onto it; steps 0 and 1 are undone
+  // a leftover rexapp.dll.old: step 2 cannot rename onto it; steps 0 and 1 are undone
   {
     const Case c = MakeCase("leftover");
-    Write(c.dir / "rexruntime.dll.old", "a leftover from an older update");
+    Write(c.dir / "rexapp.dll.old", "a leftover from an older update");
     const auto dir0 = Snapshot(c.dir);
     const std::string why = up::VerifyAndSwap(c.dir, c.staging, SumsText());
-    CHECK(!why.empty() && Has(why, "rexruntime.dll"));
+    CHECK(!why.empty() && Has(why, "rexapp.dll"));
     // review M-5: the player is told what to do (CheckAndUpdate deletes the .old files nobody uses first)
-    CHECK(Has(why, "an old copy of rexruntime.dll is still in use: close other copies of the game and try again"));
+    CHECK(Has(why, "an old copy of rexapp.dll is still in use: close other copies of the game and try again"));
     const auto dir1 = Snapshot(c.dir);
     CHECK(dir1 == dir0);
     if (dir1 != dir0) std::printf("  before: %s\n  after:  %s\n", Describe(dir0).c_str(), Describe(dir1).c_str());
@@ -318,7 +348,7 @@ static void TestRealFailures() {
   {
     const Case c = MakeCase("locked");
     const auto dir0 = Snapshot(c.dir);
-    const fs::path locked = c.staging / up::kFiles[2];
+    const fs::path locked = c.staging / kTestFiles[2];
     HANDLE h = CreateFileW(locked.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                            nullptr);
     CHECK(h != INVALID_HANDLE_VALUE);
@@ -337,9 +367,9 @@ static void TestMissingOriginal() {
     const Case c = MakeCase("noorig", false);
     CHECK_EQ(up::VerifyAndSwap(c.dir, c.staging, SumsText()), "");
     std::string now;
-    CHECK(Read(c.dir / up::kFiles[2], &now) && now == kM448);
+    CHECK(Read(c.dir / kTestFiles[2], &now) && now == kM448);
     CHECK(!Exists(c.dir / "TracyClient.dll.old"));
-    CHECK(Exists(c.dir / "rexruntime.dll.old") && Exists(c.dir / "dead_or_alive_4.exe.old"));
+    CHECK(Exists(c.dir / "rexapp.dll.old") && Exists(c.dir / "dead_or_alive_4.exe.old"));
   }
   for (int n = 4; n < 6; ++n) {
     const Case c = MakeCase("noorig_fail" + std::to_string(n), false);
@@ -352,23 +382,23 @@ static void TestMissingOriginal() {
 static void TestDeleteOldFiles() {
   const fs::path d = NewDir("delold");
   for (int i = 0; i < 3; ++i) {
-    Write(d / up::kFiles[i], kOld[i]);
-    Write(d / (std::string(up::kFiles[i]) + ".old"), "old " + std::to_string(i));
+    Write(d / kTestFiles[i], kOld[i]);
+    Write(d / (std::string(kTestFiles[i]) + ".old"), "old " + std::to_string(i));
   }
-  // never touched: other .old names, near-miss names, the config, the files themselves, an .old in a subfolder, and the
+  // never touched: other .old names whose base is absent, near-miss names, the config, the files themselves, an .old in a subfolder, and the
   // .dev copies of a self-built game (review I-2)
-  for (int i = 0; i < 3; ++i) Write(d / (std::string(up::kFiles[i]) + ".dev"), "dev " + std::to_string(i));
+  for (int i = 0; i < 3; ++i) Write(d / (std::string(kTestFiles[i]) + ".dev"), "dev " + std::to_string(i));
   Write(d / "other.dll.old", "x");
   Write(d / "dead_or_alive_4.exe.old2", "y");
-  Write(d / "rexruntime.old", "z");
+  Write(d / "rexapp.old", "z");
   Write(d / "dead_or_alive_4.toml", "t");
   std::error_code ec;
   fs::create_directories(d / "logs", ec);
   Write(d / "logs" / "dead_or_alive_4.exe.old", "in a subfolder");
   auto expect = Snapshot(d);
-  for (int i = 0; i < 3; ++i) expect.erase(std::string(up::kFiles[i]) + ".old");
+  for (int i = 0; i < 3; ++i) expect.erase(std::string(kTestFiles[i]) + ".old");
   CHECK(expect.size() == 12);
-  CHECK(expect.count("rexruntime.dll.dev") == 1);
+  CHECK(expect.count("rexapp.dll.dev") == 1);
   up::DeleteOldFiles(d);
   const auto after = Snapshot(d);
   CHECK(after == expect);
@@ -376,12 +406,12 @@ static void TestDeleteOldFiles() {
   // an .old whose file is missing is kept (it may be the only copy); the others still go
   const fs::path m = NewDir("delold_missing");
   Write(m / "TracyClient.dll.old", "the only copy");
-  Write(m / "rexruntime.dll", "r");
-  Write(m / "rexruntime.dll.old", "r old");
+  Write(m / "rexapp.dll", "r");
+  Write(m / "rexapp.dll.old", "r old");
   up::DeleteOldFiles(m);
   CHECK(Exists(m / "TracyClient.dll.old"));
-  CHECK(!Exists(m / "rexruntime.dll.old"));
-  CHECK(Exists(m / "rexruntime.dll"));
+  CHECK(!Exists(m / "rexapp.dll.old"));
+  CHECK(Exists(m / "rexapp.dll"));
   // a folder that does not exist: nothing happens, nothing throws
   up::DeleteOldFiles(g_root / "no_such_folder");
   CHECK(!Exists(g_root / "no_such_folder"));
@@ -398,26 +428,26 @@ static std::string Release(const std::string& tag, const std::vector<std::string
   return "{\"tag_name\":\"" + tag + "\",\"draft\":" + (draft ? "true" : "false") + ",\"prerelease\":true,\"assets\":[" + a +
          "]}";
 }
-static const std::vector<std::string> kAll = {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll",
+static const std::vector<std::string> kAll = {"dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll",
                                               "SHA256SUMS.txt", "DOA4-x-win64.zip"};
 
 static void TestChoose() {
-  // 1.0.7 lacks SHA256SUMS.txt, 1.0.8 lacks TracyClient.dll, 2.0.0 is a draft, other-v9 is another channel:
-  // the pick is 1.0.6 (the list is in no order)
+  // 1.0.7 lacks SHA256SUMS.txt, 1.0.8 is a legacy v0.8 release (rexruntime.dll, no rexapp.dll), 2.0.0 is a draft,
+  // other-v9 is another channel: the pick is 1.0.6 (the list is in no order)
   const std::string json =
       "[" + Release("netplay-v1.0.5", kAll) + "," +
-      Release("netplay-v1.0.7", {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"}) + "," +
-      Release("netplay-v1.0.8", {"dead_or_alive_4.exe", "rexruntime.dll", "SHA256SUMS.txt"}) + "," +
+      Release("netplay-v1.0.7", {"dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll"}) + "," +
+      Release("netplay-v1.0.8", {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll", "SHA256SUMS.txt"}) + "," +
       Release("netplay-v2.0.0", kAll, true) + "," + Release("other-v9.9.9", kAll) + "," +
       Release("netplay-v1.0.6", kAll) + "]";
   {
     const up::Choice c = up::Choose(json, "netplay", "netplay-v1.0.5");
     CHECK(c.update && !c.replaces_dev);
     CHECK_EQ(c.tag, "netplay-v1.0.6");
-    CHECK(c.urls.size() == 4);
+    CHECK(c.urls.size() == 5);
     CHECK(c.urls.count("SHA256SUMS.txt") && c.urls.find("SHA256SUMS.txt")->second ==
                                                  "https://github.com/o/r/releases/download/netplay-v1.0.6/SHA256SUMS.txt");
-    for (int i = 0; i < 3; ++i) CHECK(c.urls.count(up::kFiles[i]));
+    for (int i = 0; i < 3; ++i) CHECK(c.urls.count(kTestFiles[i]));
   }
   {
     const up::Choice c = up::Choose(json, "netplay", "netplay-v1.0.6");  // the same
@@ -467,7 +497,7 @@ static void TestChannels() {
     const up::Choice c = up::Choose(json, "netplay", cur);
     CHECK(c.update && !c.replaces_dev);
     CHECK_EQ(c.tag, "netplay-v1.0.10");
-    CHECK(c.urls.size() == 4);
+    CHECK(c.urls.size() == 5);
   }
   {  // ... and, once on the bridge's build, nothing newer is on their channel (alpha-v0.3.0 is invisible to them)
     const up::Choice c = up::Choose(json, "netplay", "netplay-v1.0.10");
@@ -538,9 +568,9 @@ static void TestDevBackup() {
     CHECK_EQ(up::VerifyAndSwap(c.dir, c.staging, SumsText(), -1, ".dev"), "");
     for (int i = 0; i < 3; ++i) {
       std::string now, kept;
-      CHECK(Read(c.dir / up::kFiles[i], &now) && now == NewContent(i));
-      CHECK(Read(c.dir / (std::string(up::kFiles[i]) + ".dev"), &kept) && kept == kOld[i]);
-      CHECK(!Exists(c.dir / (std::string(up::kFiles[i]) + ".old")));
+      CHECK(Read(c.dir / kTestFiles[i], &now) && now == NewContent(i));
+      CHECK(Read(c.dir / (std::string(kTestFiles[i]) + ".dev"), &kept) && kept == kOld[i]);
+      CHECK(!Exists(c.dir / (std::string(kTestFiles[i]) + ".old")));
     }
   }
   {
@@ -563,9 +593,9 @@ static void TestDevBackup() {
 static void TestCleanUpAtStart() {
   const fs::path d = NewDir("cleanup");
   for (int i = 0; i < 3; ++i) {
-    Write(d / up::kFiles[i], kOld[i]);
-    Write(d / (std::string(up::kFiles[i]) + ".old"), "old");
-    Write(d / (std::string(up::kFiles[i]) + ".dev"), "dev");
+    Write(d / kTestFiles[i], kOld[i]);
+    Write(d / (std::string(kTestFiles[i]) + ".old"), "old");
+    Write(d / (std::string(kTestFiles[i]) + ".dev"), "dev");
   }
   std::error_code ec;
   fs::create_directories(d / "update_new" / "sub", ec);
@@ -575,9 +605,9 @@ static void TestCleanUpAtStart() {
   up::CleanUpAtStart(d);
   CHECK(!Exists(d / "update_new"));
   for (int i = 0; i < 3; ++i) {
-    CHECK(!Exists(d / (std::string(up::kFiles[i]) + ".old")));
-    CHECK(Exists(d / (std::string(up::kFiles[i]) + ".dev")));
-    CHECK(Exists(d / up::kFiles[i]));
+    CHECK(!Exists(d / (std::string(kTestFiles[i]) + ".old")));
+    CHECK(Exists(d / (std::string(kTestFiles[i]) + ".dev")));
+    CHECK(Exists(d / kTestFiles[i]));
   }
   CHECK(Exists(d / "dead_or_alive_4.toml"));
   // an empty or relative folder: nothing happens (never the current directory's update_new)
@@ -705,7 +735,7 @@ static const std::string kTag = "netplay-v1.0.6";
 static std::string Url(const std::string& name) { return "https://github.com/o/r/releases/download/" + kTag + "/" + name; }
 static void Serve(FakeHttp& h, const std::string& sums) {
   h.bodies[kApi] = "[" + Release(kTag, kAll) + "]";
-  for (int i = 0; i < 3; ++i) h.bodies[Url(up::kFiles[i])] = NewContent(i);
+  for (int i = 0; i < 3; ++i) h.bodies[Url(kTestFiles[i])] = NewContent(i);
   h.bodies[Url("SHA256SUMS.txt")] = sums;
 }
 static up::Env MakeEnv(FakeHttp& h, const fs::path& dir, const std::string& current) {
@@ -719,7 +749,7 @@ static up::Env MakeEnv(FakeHttp& h, const fs::path& dir, const std::string& curr
 }
 static fs::path GameDir(const std::string& tag) {  // the three old files and a toml
   const fs::path d = NewDir(tag);
-  for (int i = 0; i < 3; ++i) Write(d / up::kFiles[i], kOld[i]);
+  for (int i = 0; i < 3; ++i) Write(d / kTestFiles[i], kOld[i]);
   Write(d / "dead_or_alive_4.toml", "t");
   return d;
 }
@@ -794,11 +824,11 @@ static void TestCheckAndUpdate() {
   {  // a download that fails
     FakeHttp h;
     Serve(h, SumsText());
-    h.fail[Url("rexruntime.dll")] = "HTTP 503";
+    h.fail[Url("rexapp.dll")] = "HTTP 503";
     const fs::path d = GameDir("cau_dlfail");
     const auto d0 = Snapshot(d);
     const up::Result r = up::CheckAndUpdate(up::Request{}, MakeEnv(h, d, "netplay-v1.0.5"));
-    CHECK(!r.ok && Has(r.message, "rexruntime.dll") && Has(r.message, "HTTP 503"));
+    CHECK(!r.ok && Has(r.message, "rexapp.dll") && Has(r.message, "HTTP 503"));
     ExpectUnchanged("download fails", d, d0);
   }
   {  // a SHA256SUMS.txt over 1 MB
@@ -843,9 +873,9 @@ static void TestCheckAndUpdate() {
     CHECK_EQ(r2.message, up::UpdatedText(kTag, true));
     for (int i = 0; i < 3; ++i) {
       std::string now, kept;
-      CHECK(Read(d / up::kFiles[i], &now) && now == NewContent(i));
-      CHECK(Read(d / (std::string(up::kFiles[i]) + ".dev"), &kept) && kept == kOld[i]);
-      CHECK(!Exists(d / (std::string(up::kFiles[i]) + ".old")));
+      CHECK(Read(d / kTestFiles[i], &now) && now == NewContent(i));
+      CHECK(Read(d / (std::string(kTestFiles[i]) + ".dev"), &kept) && kept == kOld[i]);
+      CHECK(!Exists(d / (std::string(kTestFiles[i]) + ".old")));
     }
     CHECK(!Exists(d / "update_new"));
     CHECK(up::RestartPending() && !up::OfferPending());
@@ -862,7 +892,7 @@ static void TestCheckAndUpdate() {
     FakeHttp h;
     Serve(h, SumsText());
     const fs::path d = GameDir("cau_release");
-    Write(d / "rexruntime.dll.old", "stale, not in use");
+    Write(d / "rexapp.dll.old", "stale, not in use");
     std::error_code ec;
     fs::create_directories(d / "update_new", ec);
     Write(d / "update_new" / "junk", "j");
@@ -871,9 +901,9 @@ static void TestCheckAndUpdate() {
     CHECK_EQ(r.message, up::UpdatedText(kTag, false));
     for (int i = 0; i < 3; ++i) {
       std::string now, old;
-      CHECK(Read(d / up::kFiles[i], &now) && now == NewContent(i));
-      CHECK(Read(d / (std::string(up::kFiles[i]) + ".old"), &old) && old == kOld[i]);
-      CHECK(!Exists(d / (std::string(up::kFiles[i]) + ".dev")));
+      CHECK(Read(d / kTestFiles[i], &now) && now == NewContent(i));
+      CHECK(Read(d / (std::string(kTestFiles[i]) + ".old"), &old) && old == kOld[i]);
+      CHECK(!Exists(d / (std::string(kTestFiles[i]) + ".dev")));
     }
     CHECK(!Exists(d / "update_new"));
     CHECK(up::RestartPending());
@@ -934,7 +964,7 @@ static void TestSumsRefresh() {
     for (const auto& l : lines) warned = warned || Has(l, "WARN") && Has(l, "SHA256SUMS.txt");
     CHECK(warned);
     std::string now;
-    CHECK(Read(d / up::kFiles[0], &now) && now == NewContent(0));
+    CHECK(Read(d / kTestFiles[0], &now) && now == NewContent(0));
   }
   up::ResetForTest();
 }
@@ -952,9 +982,8 @@ static void TestShutdown() {
     const up::Result r = up::CheckAndUpdate(up::Request{}, MakeEnv(h, d, "netplay-v1.0.5"));
     CHECK(!r.ok);
     ExpectUnchanged("shutdown during a download", d, d0);
-    // the download stopped there: nothing after the exe was asked for (the swap step's own cancel check would leave the
-    // folder unchanged even if the downloads had gone on)
-    CHECK(h.asked.size() == 2);
+    // the download stopped there: API, SHA256SUMS.txt, and the exe (nothing after the exe was asked for)
+    CHECK(h.asked.size() == 3);
     CHECK(!up::Start(up::Request{}, [](const up::Request&) { return up::Result{}; }));
     CHECK(!up::Busy());
     // Task 15: after Shutdown the check-only entry asks nothing, and its thread does not start (done never called)
@@ -1225,6 +1254,180 @@ static void TestCancelSkipsDone() {
   CHECK(!up::Cancelling());
 }
 
+static std::string MakeZipBytes(const std::vector<std::pair<std::string, std::string>>& entries) {
+  mz_zip_archive zip{};
+  if (!mz_zip_writer_init_heap(&zip, 0, 0)) return {};
+  for (const auto& [name, data] : entries) {
+    if (!mz_zip_writer_add_mem(&zip, name.c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION)) {
+      mz_zip_writer_end(&zip);
+      return {};
+    }
+  }
+  void* buf = nullptr;
+  size_t len = 0;
+  std::string out;
+  if (mz_zip_writer_finalize_heap_archive(&zip, &buf, &len) && buf) {
+    out.assign(static_cast<const char*>(buf), len);
+    mz_free(buf);
+  }
+  mz_zip_writer_end(&zip);
+  return out;
+}
+
+static void TestWindowsZipChooseAndUpdate() {
+  // GameEnv wires ExtractWindowsZip when built with DOA4_UPDATER_WITH_ZIP.
+  CHECK(bool(up::GameEnv().extract_zip));
+
+  // 1. Choose() prefers newer Windows archive release over older loose-asset release, skips newer Linux-only release,
+  //    and refuses SHA256SUMS-windows.txt without matching DOA4-<tag>-Windows-x64.zip.
+  {
+    const std::string json = "[" +
+        Release("alpha-v0.4.26", {"DOA4-alpha-v0.4.26-Linux-x64.tar.gz", "SHA256SUMS-linux.txt"}) + "," +
+        Release("alpha-v0.4.25", {"DOA4-alpha-v0.4.25-Windows-x64.zip", "SHA256SUMS-windows.txt",
+                                  "DOA4-alpha-v0.4.25-Linux-x64.tar.gz", "SHA256SUMS-linux.txt"}) + "," +
+        Release("alpha-v0.4.24", kAll) + "]";
+    const up::Choice c = up::Choose(json, "alpha", "alpha-v0.4.24", up::Platform::kWindows);
+    CHECK(c.update && !c.replaces_dev);
+    CHECK_EQ(c.tag, "alpha-v0.4.25");
+    CHECK(c.urls.count("DOA4-alpha-v0.4.25-Windows-x64.zip") == 1);
+    CHECK(c.urls.count(up::kWindowsSumsName) == 1);
+    CHECK(c.urls.count("rexapp.dll") == 0);
+  }
+  {
+    const std::string missing_zip = "[" + Release("alpha-v0.4.25", {"SHA256SUMS-windows.txt"}) + "]";
+    const up::Choice c = up::Choose(missing_zip, "alpha", "alpha-v0.4.24", up::Platform::kWindows);
+    CHECK(!c.update && c.tag.empty());
+    CHECK(Has(c.message, "Windows release archive"));
+  }
+
+  // 2. Real ExtractWindowsZip: extracts only SHA256SUMS.txt and top-level .exe/.dll, skips docs/subfolders,
+  //    refuses missing SHA256SUMS.txt, corrupt zip, and case-insensitive duplicates.
+  {
+    const fs::path d = NewDir("winzip_extract");
+    const fs::path zip_p = d / "rel.zip";
+    const fs::path dest = d / "out";
+    std::error_code ec;
+    fs::create_directories(dest, ec);
+    const std::string bytes = MakeZipBytes({
+        {"dead_or_alive_4.exe", NewContent(0)},
+        {"rexapp.dll", NewContent(1)},
+        {"TracyClient.dll", NewContent(2)},
+        {"SHA256SUMS.txt", SumsText()},
+        {"README-netplay.txt", "readme"},
+        {"THIRD_PARTY_NOTICES.md", "notices"},
+        {"recomplauncher.json", "{}"},
+        {"sub/evil.dll", "nope"},
+        {"../escape.dll", "nope"},
+    });
+    CHECK(!bytes.empty());
+    Write(zip_p, bytes);
+    std::string err;
+    CHECK(up::ExtractWindowsZip(zip_p, dest, &err));
+    CHECK(err.empty());
+    std::string got;
+    CHECK(Read(dest / "dead_or_alive_4.exe", &got) && got == NewContent(0));
+    CHECK(Read(dest / "rexapp.dll", &got) && got == NewContent(1));
+    CHECK(Read(dest / "TracyClient.dll", &got) && got == NewContent(2));
+    CHECK(Read(dest / "SHA256SUMS.txt", &got) && got == SumsText());
+    CHECK(!Exists(dest / "README-netplay.txt"));
+    CHECK(!Exists(dest / "THIRD_PARTY_NOTICES.md"));
+    CHECK(!Exists(dest / "recomplauncher.json"));
+    CHECK(!Exists(dest / "sub"));
+    CHECK(!Exists(d / "escape.dll"));
+  }
+  {
+    const fs::path d = NewDir("winzip_bad");
+    auto fresh_dest = [&](const char* name) {
+      const fs::path p = d / name;
+      std::error_code ec;
+      fs::create_directories(p, ec);
+      return p;
+    };
+    Write(d / "notzip.zip", "definitely not a zip");
+    std::string err;
+    CHECK(!up::ExtractWindowsZip(d / "notzip.zip", fresh_dest("o1"), &err) && !err.empty());
+    Write(d / "nosums.zip", MakeZipBytes({{"dead_or_alive_4.exe", "abc"}, {"rexapp.dll", "abc"}}));
+    err.clear();
+    CHECK(!up::ExtractWindowsZip(d / "nosums.zip", fresh_dest("o2"), &err) && Has(err, "SHA256SUMS.txt"));
+    Write(d / "dup.zip", MakeZipBytes({{"SHA256SUMS.txt", SumsText()}, {"rexapp.dll", "a"}, {"REXAPP.DLL", "b"}}));
+    err.clear();
+    CHECK(!up::ExtractWindowsZip(d / "dup.zip", fresh_dest("o3"), &err) && Has(err, "twice"));
+  }
+
+  // 3. End-to-end CheckAndUpdate with real ExtractWindowsZip:
+  //    a) Corrupted zip fails outer SHA256SUMS-windows.txt check BEFORE extract_zip runs.
+  //    b) Valid zip downloads only 3 URLs (API, SHA256SUMS-windows.txt, zip), unpacks, verifies inner SHA256SUMS.txt,
+  //       swaps files atomically, refreshes folder SHA256SUMS.txt, leaves .old backups, and does not place docs in dir.
+  const std::string tag = "alpha-v0.4.25";
+  const std::string zip_name = "DOA4-" + tag + "-Windows-x64.zip";
+  const std::string zip_bytes = MakeZipBytes({
+      {"dead_or_alive_4.exe", NewContent(0)},
+      {"rexapp.dll", NewContent(1)},
+      {"TracyClient.dll", NewContent(2)},
+      {"SHA256SUMS.txt", SumsText()},
+      {"README-netplay.txt", "readme"},
+      {"THIRD_PARTY_NOTICES.md", "notices"},
+      {"recomplauncher.json", "{}"},
+  });
+  const fs::path tmp_zip = NewDir("winzip_hash") / zip_name;
+  Write(tmp_zip, zip_bytes);
+  std::string hash_err;
+  const std::string zip_sha = up::Sha256File(tmp_zip, &hash_err);
+  CHECK(zip_sha.size() == 64 && hash_err.empty());
+  const std::string outer_sums = zip_sha + "  " + zip_name + "\n";
+  const std::string json = "[" + Release(tag, {zip_name, up::kWindowsSumsName}) + "]";
+  const std::string base = "https://github.com/o/r/releases/download/" + tag + "/";
+
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = "CORRUPT-ZIP-BYTES";
+    const fs::path d = GameDir("winzip_corrupt");
+    const auto d0 = Snapshot(d);
+    bool extracted = false;
+    up::Env e = MakeEnv(h, d, "alpha-v0.4.24");
+    e.channel = "alpha";
+    e.extract_zip = [&](const fs::path&, const fs::path&, std::string*) {
+      extracted = true;
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, e);
+    CHECK(!r.ok && !extracted && Has(r.message, "SHA256SUMS-windows.txt"));
+    ExpectUnchanged("corrupt windows zip", d, d0);
+  }
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = zip_bytes;
+    const fs::path d = GameDir("winzip_ok");
+    Write(d / "SHA256SUMS.txt", "old sums\n");
+    up::Env e = MakeEnv(h, d, "alpha-v0.4.24");
+    e.channel = "alpha";
+    e.extract_zip = up::ExtractWindowsZip;
+    const up::Result r = up::CheckAndUpdate(up::Request{}, e);
+    CHECK(r.ok);
+    CHECK_EQ(r.tag, tag);
+    CHECK_EQ(r.message, up::UpdatedText(tag, false));
+    CHECK(h.asked.size() == 3);  // API + SHA256SUMS-windows.txt + zip (no loose DLLs)
+    for (int i = 0; i < 3; ++i) {
+      std::string now, old;
+      CHECK(Read(d / kTestFiles[i], &now) && now == NewContent(i));
+      CHECK(Read(d / (std::string(kTestFiles[i]) + ".old"), &old) && old == kOld[i]);
+    }
+    std::string refreshed;
+    CHECK(Read(d / "SHA256SUMS.txt", &refreshed) && refreshed == SumsText());
+    CHECK(!Exists(d / "README-netplay.txt"));
+    CHECK(!Exists(d / "recomplauncher.json"));
+    CHECK(!Exists(d / up::kStagingName));
+    CHECK(up::RestartPending());
+  }
+  up::ResetForTest();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   wchar_t tmp[MAX_PATH];
@@ -1254,6 +1457,7 @@ int main() {
   TestStartDone();
   TestCancelSkipsDone();
   TestSumsRefresh();
+  TestWindowsZipChooseAndUpdate();
   TestShutdown();  // last: the cancel flag stays set
   fs::remove_all(g_root, ec);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

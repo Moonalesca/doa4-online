@@ -11,10 +11,10 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-
 #include "doa4_display.h"
 #include "doa4_hotkeys.h"
+#include "doa4_online_chat.h"
+#include "doa4_sdk.h"
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
 #include "retail/rpo_delay.h"
@@ -36,6 +36,10 @@ std::string StatsLabel() {
 }
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
+constexpr const char* kRollbackEnableLabel = "Enable rollback netcode";
+constexpr const char* kRollbackWindowLabel = "Max rollback";
+constexpr const char* kChatDisplayLabel = "Chat display";
+constexpr const char* kChatPositionLabel = "Chat position";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Gamertag";
 // Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
@@ -145,7 +149,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
 
   if (view.show_join || view.show_host) {
-    ImGui::SeparatorText("Play with a friend");
+    ImGui::SeparatorText("Private Match 1v1 Netplay");
     ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
     ImGui::InputText("##join_code", join_, sizeof join_, ImGuiInputTextFlags_CallbackCharFilter, DropCodeSpace);
     ImGui::SameLine();
@@ -264,6 +268,43 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     }
   }
 
+  if (view.show_rollback) {
+    const bool rpo_mode = rpo::live::NameFieldShown(rpo::live::Started());
+    ImGui::SeparatorText(rpo_mode ? "Rollback netcode (Private matches)" : "Rollback netcode");
+    ImGui::BeginDisabled(!view.rollback_enabled);
+    bool rb_on = rex::cvar::Query<bool>("netplay_rollback");
+    if (ImGui::Checkbox(kRollbackEnableLabel, &rb_on)) {
+      save_then_set("netplay_rollback", rb_on ? "true" : "false", false);
+    }
+    int rb_win = std::clamp(rex::cvar::Query<int32_t>("netplay_rollback_window"), 1,
+                            int(np::handoff::kMaxRollbackWindow));
+    ImGui::BeginDisabled(!rb_on);
+    ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
+    if (ImGui::SliderInt(kRollbackWindowLabel, &rb_win, 1, int(np::handoff::kMaxRollbackWindow),
+                         rb_win == 1 ? "%d frame" : "%d frames", ImGuiSliderFlags_AlwaysClamp)) {
+      save_then_set("netplay_rollback_window", std::to_string(rb_win), false);
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    if (in.in_session) {
+      if (in.rollback_window > 0) {
+        ImGui::TextWrapped("Menus stay lockstep; this session rolls back up to %u %s.", unsigned(in.rollback_window),
+                           in.rollback_window == 1 ? "frame" : "frames");
+      } else {
+        ImGui::TextWrapped("Rollback is off for this session (lockstep).");
+      }
+    } else if (!rb_on) {
+      ImGui::TextWrapped(rpo_mode ? "Private matches only: rollback is off; fights run in lockstep. DOA ONLINE lobbies always use rollback."
+                                  : "Rollback is off; fights run in lockstep.");
+    } else {
+      ImGui::TextWrapped(rpo_mode ? "Private matches only: menus stay lockstep; fights roll back up to %d %s. DOA ONLINE lobbies always use rollback."
+                                  : "Menus stay lockstep; fights roll back up to %d %s.",
+                         rb_win, rb_win == 1 ? "frame" : "frames");
+    }
+    ImGui::PopStyleColor();
+  }
+
   bool show = rex::cvar::Query<bool>("netplay_match_box");
   if (ImGui::Checkbox((StatsLabel() + "###net_stats").c_str(), &show)) {
     // In a session nothing is written to the config (it is restored at the session's end): the setting only changes in
@@ -274,8 +315,94 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     if (ok && host.shown_changed) host.shown_changed();
   }
 
+  ImGui::SeparatorText("Online chat");
+  const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+  const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
+  const int chat_mode = always_hide ? 2 : (always_show ? 1 : 0);
+  auto set_chat_mode = [&](bool show_val, bool hide_val) {
+    const char* sv = show_val ? "true" : "false";
+    const char* hv = hide_val ? "true" : "false";
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_always_show", sv);
+      rex::cvar::SetFlagByName("doa4_chat_always_hide", hv);
+    } else {
+      save_then_set("doa4_chat_always_show", sv, false);
+      save_then_set("doa4_chat_always_hide", hv, false);
+    }
+  };
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kChatDisplayLabel);
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Auto##chat_mode", chat_mode == 0) && chat_mode != 0) {
+    set_chat_mode(false, false);
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Always show##chat_mode", chat_mode == 1) && chat_mode != 1) {
+    set_chat_mode(true, false);
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Always hide##chat_mode", chat_mode == 2) && chat_mode != 2) {
+    set_chat_mode(false, true);
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
+      "Auto shows brief opponent pop-ups during matches and fades while spectating. Press Back to toggle chat.");
+  ImGui::PopStyleColor();
+  const online_chat::ChatPosition pos =
+      online_chat::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kChatPositionLabel);
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Left##chat_pos", pos == online_chat::ChatPosition::kLeft) &&
+      pos != online_chat::ChatPosition::kLeft) {
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_position", "left");
+    } else {
+      save_then_set("doa4_chat_position", "left", true);
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Right##chat_pos", pos == online_chat::ChatPosition::kRight) &&
+      pos != online_chat::ChatPosition::kRight) {
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_position", "right");
+    } else {
+      save_then_set("doa4_chat_position", "right", true);
+    }
+  }
+
   ImGui::SeparatorText("About");
   ImGui::TextWrapped("%s", view.version_line.c_str());
+  DrawUpdateControls(host, in, view, save_then_set, open_release_notes, restart, restart_warning,
+                     /*show_release_notes=*/true, /*show_notice_checkbox=*/true, /*show_inline_version=*/false);
+  if (open_logs && ImGui::Button("Open session logs")) open_logs();
+}
+
+void OnlineTab::DrawUpdateNoticeCheckbox(
+    const online_view::In& in, const online_view::View& view,
+    const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set) {
+  // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
+  // only in memory, as the match box above.
+  // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
+  if (!view.show_notice_toggle) return;
+  ImGui::PushID("update_notice");
+  bool notice = rex::cvar::Query<bool>("doa4_update_notice");
+  if (ImGui::Checkbox(kNoticeLabel, &notice)) {
+    const char* value = notice ? "true" : "false";
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_update_notice", value);
+    } else {
+      save_then_set("doa4_update_notice", value, false);
+    }
+  }
+  ImGui::PopID();
+}
+
+void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
+                                   const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
+                                   const std::function<void()>& open_release_notes,
+                                   const std::function<void()>& restart, const char* restart_warning,
+                                   bool show_release_notes, bool show_notice_checkbox, bool show_inline_version) {
   // Check for Updates (plan 1b Task 4; DOA2U DrawUpdateButton, doa2u_ui.cpp 433-454): disabled while online and while a
   // check runs (the view decides); the app starts the check on its own thread and its message shows below.
   // RecompLauncher (issue #27): the launcher's line, unwrapped, in the button's place (the view decides).
@@ -287,16 +414,29 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(view.update_line.c_str());
   }
+  if (show_inline_version && !in.release.empty()) {
+    std::string_view ver(in.release);
+    if (ver.rfind("alpha-v", 0) == 0) {
+      ver.remove_prefix(7);
+    } else if (!ver.empty() && (ver.front() == 'v' || ver.front() == 'V')) {
+      ver.remove_prefix(1);
+    }
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Installed: %.*s", static_cast<int>(ver.size()), ver.data());
+  }
   if (view.show_restart && restart) {
     ImGui::SameLine();
     if (ImGui::Button("Restart game")) restart();
   }
-  // Read release notes (menu-width and release-notes design): disabled during an online session, as Check for Updates
-  // is (the view decides), and drawn disabled without a callback, so the row WidestRow measures is always the one drawn.
-  ImGui::SameLine();
-  ImGui::BeginDisabled(!view.release_notes_enabled || !open_release_notes);
-  if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
-  ImGui::EndDisabled();
+  if (show_release_notes) {
+    // Read release notes (menu-width and release-notes design): disabled during an online session, as Check for Updates
+    // is (the view decides), and drawn disabled without a callback, so the row WidestRow measures is always the one drawn.
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!view.release_notes_enabled || !open_release_notes);
+    if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
+    ImGui::EndDisabled();
+  }
   if (!view.update_note.empty()) {
     ImGui::SameLine();
     ImGui::TextDisabled("%s", view.update_note.c_str());
@@ -306,23 +446,9 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
   }
   if (view.show_restart && restart_warning) ImGui::TextColored(kErrorColor, "%s", restart_warning);
-  // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
-  // only in memory, as the match box above.
-  // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
-  if (view.show_notice_toggle) {
-    ImGui::PushID("update_notice");
-    bool notice = rex::cvar::Query<bool>("doa4_update_notice");
-    if (ImGui::Checkbox(kNoticeLabel, &notice)) {
-      const char* value = notice ? "true" : "false";
-      if (in.in_session) {
-        rex::cvar::SetFlagByName("doa4_update_notice", value);
-      } else {
-        save_then_set("doa4_update_notice", value, false);
-      }
-    }
-    ImGui::PopID();
+  if (show_notice_checkbox) {
+    DrawUpdateNoticeCheckbox(in, view, save_then_set);
   }
-  if (open_logs && ImGui::Button("Open session logs")) open_logs();
 }
 
 float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& view, const char* restart_warning) {
@@ -368,8 +494,15 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
     // F1 (plan Task 3): the LastMatchText line at its widest form (Auto can produce 10); the wrapped notes are not added
     w.push_back(text(rpo::delay::LastMatchText(10)));
   }
+  w.push_back(row({text(kChatDisplayLabel), toggle("Auto"), toggle("Always show"), toggle("Always hide")}));
+  w.push_back(row({text(kChatPositionLabel), toggle("Left"), toggle("Right")}));
   // server limits Task 12: the "Restart now" button while Draw draws it (kRoomNowText is the wrapped rpo_line)
   if (rpo::live::RestartOffer()) w.push_back(button(rpo::live::kRestartNowLabel));
+  if (view.show_rollback) {
+    w.push_back(toggle(kRollbackEnableLabel));
+    w.push_back(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x +
+                text(kRollbackWindowLabel));
+  }
   return *std::max_element(w.begin(), w.end());
 }
 

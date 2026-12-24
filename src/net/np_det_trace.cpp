@@ -19,16 +19,15 @@
 #include <string_view>
 #include <utility>
 
-#include <rex/hook.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/util/object_table.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "np_det_internal.h"
 #include "np_session.h"
@@ -48,17 +47,16 @@ std::map<std::pair<int, uint32_t>, uint32_t> g_other;  // other threads, call ki
 uint32_t g_other_reads[kRdKinds] = {};
 
 void LogThreads(uint32_t frame) {
-  auto* ks = rex::system::kernel_state();
-  auto* table = ks ? ks->object_table() : nullptr;
-  if (!table) return;
+  auto* title = rex::kernel::GetProcessRuntime();
+  if (!title) return;
   std::string line = "threads at frame " + std::to_string(frame) + ":";
-  for (auto& t : table->GetObjectsByType<rex::system::XThread>()) {
+  for (const auto& t : title->GetThreadRegistry().All()) {
     if (!t) continue;
-    auto* ts = t->thread_state();
-    const uint32_t lr = ts && ts->context() ? uint32_t(ts->context()->lr) : 0;
-    line += fmt::format(" [{} start {:08X} lr {:08X}{}{}]", t->thread_id(),
-                        t->creation_params() ? uint32_t(t->creation_params()->start_address) : 0, lr,
-                        t->is_guest_thread() ? "" : " host", t->main_thread() ? " main" : "");
+    auto* ts = t->GetThreadState();
+    const uint32_t lr = ts && ts->GetContext() ? uint32_t(ts->GetContext()->lr) : 0;
+    line += fmt::format(" [{} start {:08X} lr {:08X}{}{}]", t->GetThreadID(),
+                        t->GetCreationParams() ? uint32_t(t->GetCreationParams()->start_address) : 0, lr,
+                        t->IsGuestThread() ? "" : " host", t->IsMainThread() ? " main" : "");
   }
   LogLine(line);
 }
@@ -68,7 +66,7 @@ void LogThreads(uint32_t frame) {
 void TraceStart(const std::filesystem::path& dir) {
   const char* t = TestSwitch("DOA4_NP_TRACE");
   if (t && std::string_view(t).find("clock") != std::string_view::npos) {
-    g_trace = rex::filesystem::OpenFile(dir / "clock_trace.txt", "w");
+    g_trace = doa4::sdk::OpenFile(dir / "clock_trace.txt", "w");
   }
 }
 
@@ -76,11 +74,11 @@ bool Tracing() { return g_trace != nullptr; }
 
 void TraceRead(int kind, uint32_t lr) {
   if (!g_trace) return;
-  // A plain host thread (no XThread; GetCurrentThread asserts there) counts as "other".
-  rex::system::XThread* t =
-      rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
+  // A plain host thread (no KernelThread; GetCallingThread asserts there) counts as "other".
+  rex::kernel::KernelThread* t =
+      rex::kernel::KernelThread::IsInThread() ? rex::kernel::KernelThread::GetCallingThread() : nullptr;
   std::lock_guard lk(g_mu);
-  if (t && t->main_thread()) {
+  if (t && t->IsMainThread()) {
     g_main[{kind, lr}]++;
   } else {
     g_other_reads[kind]++;

@@ -393,6 +393,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       e.first_model = uint8_t(item.model);
       e.underwear = u;
       e.rows = r;
+      e.default_row = item.default_row < r ? item.default_row : uint8_t(0);
       e.identity = item.identity;
       out.entries.push_back(e);
     }
@@ -424,6 +425,15 @@ FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const cata
     return {c, (draw() & 0x7FFFFFFFu) % count};
   }
   return {5, 0};
+}
+
+FixedPick SelectStandInOrRandomPick(uint32_t lr, const RetailSelect& s, const RetailMax& max,
+                                    const catalog::Catalog* cat, const std::function<uint32_t()>& host_draw,
+                                    const std::function<uint32_t()>& guest_draw) {
+  if (lr == kMode3RandomReturn) {
+    return RoomRandomPick(s, max, cat, host_draw);
+  }
+  return FixedRandomPick(s, max, guest_draw);
 }
 
 std::optional<uint8_t> RemoteCommitVariant(const catalog::Catalog* peer_cat, const RetailMax& retail_max,

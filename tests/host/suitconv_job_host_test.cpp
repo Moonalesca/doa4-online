@@ -587,13 +587,13 @@ static void TestDefaultsAreProduction() {
   {
     // X040 Task 2: the import checks the recipe entries plus the 0.4.0 fixes' six, and converts at kX040.
     const Hooks d;
-    CKF(d.disc.size() == 137 && d.game.size() == 24, "default tables %zu / %zu", d.disc.size(), d.game.size());
+    CKF(d.disc.size() == 138 && d.game.size() == 25, "default tables %zu / %zu", d.disc.size(), d.game.size());
     CK(d.disc.data() == CheckedDiscEntries().data() && d.game.data() == CheckedGameEntries().data());
     auto same = [](const EntryRef& a, const EntryRef& b) {
       return a.arc == b.arc && a.index == b.index && a.size == b.size && std::string(a.sha1) == b.sha1;
     };
-    bool fix_tail = d.disc.size() == 137 && d.game.size() == 24 && FixDiscEntries().size() == 3 && FixGameEntries().size() == 3;
-    for (size_t i = 0; fix_tail && i < 3; ++i)
+    bool fix_tail = d.disc.size() == 138 && d.game.size() == 25 && FixDiscEntries().size() == 4 && FixGameEntries().size() == 4;
+    for (size_t i = 0; fix_tail && i < 4; ++i)
       fix_tail = same(d.disc[134 + i], FixDiscEntries()[i]) && same(d.game[21 + i], FixGameEntries()[i]);
     CK(fix_tail);
     bool head = d.disc.size() >= 134 && d.game.size() >= 21;
@@ -2638,7 +2638,6 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
     run.log.emplace_back(line);
   };
   Hooks h;
-  h.add_copies = false;  // the 0.4.0 oracle's files have no reflection or shadow copies (issue #24 adds them after)
   const bool wrap = opt.timed || opt.fma3 >= 0;
   if (wrap) {
     h.convert = [&](const SuitRecipe& s, const GirlRecipe& g, const SuitInputs& in, const CancelToken& tok,
@@ -2671,9 +2670,7 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
     });
   }
   run.start = Clock::now();
-  // Always through StartForTest: h carries add_copies = false even when no convert wrapper is set (otherwise the
-  // production defaults would add the copies and the oracle comparisons would fail). Its other members are defaults.
-  auto job = ImportJob::StartForTest(req, std::move(h));
+  auto job = wrap ? ImportJob::StartForTest(req, std::move(h)) : ImportJob::Start(req);
   run.finished = WaitDone(*job, 20 * 60 * 1000);
   run.end = Clock::now();
   if (!run.finished) job->Cancel();

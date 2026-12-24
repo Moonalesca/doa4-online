@@ -1,6 +1,10 @@
 // The retail proof's fight hash (rp_hash.h). No SDK: tests/host/rp_hash_host_test.cpp builds this file with rp_switch.cpp
 // and rp_answers.cpp; the hash is xxHash's XXH3 (header only), the hash np_session.cpp HashRows uses.
 #include "rp_hash.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/types.h>
+#endif
+#include "rollback/rb_announce.h"
 
 #include <atomic>
 #include <cstring>
@@ -175,28 +179,94 @@ void Writer::OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Me
     Regions r;
     ReadRegions(memory, &r, mask_model);
     const uint32_t frame = U32(memory, kNetmatchFrame);
-    const bool first = h_in_match_ == 0;
-    std::string keys = GateKeys(memory);
-    if (first) keys += " mode=" + Dec(U8(memory, kModeByte)) + " seed=" + Hex8(seed);
-    const uint16_t life_now = uint16_t(r.side0[kLifeOffset] << 8 | r.side0[kLifeOffset + 1]);
-    if (WriteH(frame, r, keys, &logs)) {
-      if (first) logs.push_back("[doa4][RP] delay " + Dec(U32(memory, kNetmatchDelay)));
-      if (report_next_) {
-        report_next_ = false;
-        logs.push_back("[doa4][RP] poke: next hashed frame " + Dec(frame) + " reads " + Dec(life_now));
-      }
-      if (config_.poke_frame && !poked_ && match_ == 1 && frame == *config_.poke_frame) {
-        // After the line's hashes: XOR bit 0 of side record 0's life (u16, big-endian), once.
-        const uint16_t now = U16(memory, kSide0 + kLifeOffset);
-        const uint16_t poked = uint16_t(now ^ 1u);
-        const uint8_t be[2] = {uint8_t(poked >> 8), uint8_t(poked)};
-        memory.Write(kSide0 + kLifeOffset, be, 2);
-        poked_ = true;
-        report_next_ = true;
-        logs.push_back("[doa4][RP] poke: match 1 frame " + Dec(frame) + " side0 life " + Dec(now) + " -> " +
-                       Dec(poked));
+    if (rollback_buffering_) {
+      PendingH p;
+      p.r = r;
+      p.gate_keys = GateKeys(memory);
+      p.mode = U8(memory, kModeByte);
+      p.seed = seed;
+      p.delay = U32(memory, kNetmatchDelay);
+      pending_h_[frame] = std::move(p);
+    } else {
+      const bool first = h_in_match_ == 0;
+      std::string keys = GateKeys(memory);
+      if (first) keys += " mode=" + Dec(U8(memory, kModeByte)) + " seed=" + Hex8(seed);
+      const uint16_t life_now = uint16_t(r.side0[kLifeOffset] << 8 | r.side0[kLifeOffset + 1]);
+      if (WriteH(frame, r, keys, &logs)) {
+        if (first) logs.push_back("[doa4][RP] delay " + Dec(U32(memory, kNetmatchDelay)));
+        if (report_next_) {
+          report_next_ = false;
+          logs.push_back("[doa4][RP] poke: next hashed frame " + Dec(frame) + " reads " + Dec(life_now));
+        }
+        if (config_.poke_frame && !poked_ && match_ == 1 && frame == *config_.poke_frame) {
+          // After the line's hashes: XOR bit 0 of side record 0's life (u16, big-endian), once.
+          const uint16_t now = U16(memory, kSide0 + kLifeOffset);
+          const uint16_t poked = uint16_t(now ^ 1u);
+          const uint8_t be[2] = {uint8_t(poked >> 8), uint8_t(poked)};
+          memory.Write(kSide0 + kLifeOffset, be, 2);
+          poked_ = true;
+          report_next_ = true;
+          logs.push_back("[doa4][RP] poke: match 1 frame " + Dec(frame) + " side0 life " + Dec(now) + " -> " +
+                         Dec(poked));
+        }
       }
     }
+  }
+  for (const std::string& l : logs) sink_->GameLog(l);
+}
+
+void Writer::FlushLocked(uint32_t max_frame, bool flush_all, std::vector<std::string>* logs) {
+  auto it = pending_h_.begin();
+  while (it != pending_h_.end() && (flush_all || it->first <= max_frame)) {
+    const uint32_t frame = it->first;
+    const PendingH& p = it->second;
+    const bool first = h_in_match_ == 0;
+    std::string keys = p.gate_keys;
+    if (first) keys += " mode=" + Dec(p.mode) + " seed=" + Hex8(p.seed);
+    if (WriteH(frame, p.r, keys, logs)) {
+      if (first) logs->push_back("[doa4][RP] delay " + Dec(p.delay));
+    }
+    it = pending_h_.erase(it);
+  }
+  if (pending_end_ && (flush_all || pending_end_->trigger_frame <= max_frame)) {
+    if (h_since_end_ > 0) {
+      ++round_;
+      h_since_end_ = 0;
+      Put("end " + Dec(match_) + " " + Dec(round_) + " winner=" + Dec(pending_end_->winner) + " life=" +
+          Dec(pending_end_->life0) + "," + Dec(pending_end_->life1) + " timer=" + Dec(pending_end_->timer) +
+          " rounds=" + Dec(pending_end_->rounds) + "\n");
+    }
+    pending_end_.reset();
+  }
+}
+
+void Writer::SetRollbackBuffering(bool enabled) {
+  std::vector<std::string> logs;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled && rollback_buffering_) {
+      FlushLocked(0, /*flush_all=*/true, &logs);
+    }
+    rollback_buffering_ = enabled;
+  }
+  for (const std::string& l : logs) sink_->GameLog(l);
+}
+
+void Writer::DiscardAfter(uint32_t cut_tick) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = pending_h_.upper_bound(cut_tick);
+  pending_h_.erase(it, pending_h_.end());
+  if (pending_end_ && pending_end_->trigger_frame > cut_tick) {
+    pending_end_.reset();
+    seen_round_ = true;
+  }
+}
+
+void Writer::FlushConfirmed(uint32_t confirmed_tick) {
+  std::vector<std::string> logs;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    FlushLocked(confirmed_tick, /*flush_all=*/false, &logs);
   }
   for (const std::string& l : logs) sink_->GameLog(l);
 }
@@ -255,7 +325,16 @@ void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
       seen_round_ = true;
     } else if (state == 3 && seen_round_) {
       seen_round_ = false;
-      if (h_since_end_ > 0) {
+      if (rollback_buffering_) {
+        PendingEnd pe;
+        pe.trigger_frame = U32(memory, kNetmatchFrame);
+        pe.winner = U8(memory, kRoundWinnerByte);
+        pe.life0 = U16(memory, kSide0 + kLifeOffset);
+        pe.life1 = U16(memory, kSide1 + kLifeOffset);
+        pe.timer = U16(memory, kRoundTimer);
+        pe.rounds = U8(memory, kRoundCountByte);
+        pending_end_ = pe;
+      } else if (h_since_end_ > 0) {
         ++round_;
         h_since_end_ = 0;
         Put("end " + Dec(match_) + " " + Dec(round_) + " winner=" + Dec(U8(memory, kRoundWinnerByte)) + " life=" +
@@ -268,6 +347,9 @@ void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
       seen_netmatch_ = true;
     } else if (seen_netmatch_) {
       seen_netmatch_ = false;
+      if (rollback_buffering_) {
+        FlushLocked(0, /*flush_all=*/true, &logs);
+      }
       if (h_in_match_ > 0) {
         const uint8_t won0 = U8(memory, kSide0 + kWonOffset), won1 = U8(memory, kSide1 + kWonOffset);
         const uint8_t towin = U8(memory, kRoundsToWin);
@@ -295,6 +377,7 @@ void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
 
 void BaseMemory::Read(uint32_t address, uint8_t* out, uint32_t length) { std::memcpy(out, base_ + address, length); }
 void BaseMemory::Write(uint32_t address, const uint8_t* bytes, uint32_t length) {
+  DOA4_RB_ANNOUNCE(base_ + address, length);
   std::memcpy(base_ + address, bytes, length);
 }
 
@@ -331,6 +414,16 @@ void FileSink::FileLine(std::string_view line) {
     tried_ = true;
     std::string why;
     if (np_dir_.empty() && !online_file_.empty()) {
+      // Preserve the previous non-empty online fight-hash log across relaunches so a quick restart after a desync
+      // does not wipe the divergence frame. An empty file (0 bytes, e.g. a launch with no fight) leaves .prev intact.
+      std::error_code ec;
+      const auto prev_size = std::filesystem::file_size(online_file_, ec);
+      if (!ec && prev_size > 0) {
+        const std::filesystem::path prev = online_file_.parent_path() / "rp_fight_hash.prev.txt";
+        std::filesystem::remove(prev, ec);
+        ec.clear();
+        std::filesystem::rename(online_file_, prev, ec);
+      }
       // Task 12 (kOnline without DOA4_NP_DIR): <user data>/online/rp_fight_hash.txt, shared for reading as below
 #ifdef _WIN32
       file_ = _wfsopen(online_file_.c_str(), L"wb", _SH_DENYWR);
@@ -489,6 +582,21 @@ void OnSessionFrame(uint32_t session_frame, uint8_t* base) {
   if (!w) return;
   BaseMemory memory(base);
   w->OnSessionFrame(session_frame, memory);
+}
+
+void SetRollbackBuffering(bool enabled) {
+  Writer* w = g_writer.load(std::memory_order_acquire);
+  if (w) w->SetRollbackBuffering(enabled);
+}
+
+void DiscardAfter(uint32_t cut_tick) {
+  Writer* w = g_writer.load(std::memory_order_acquire);
+  if (w) w->DiscardAfter(cut_tick);
+}
+
+void FlushConfirmed(uint32_t confirmed_tick) {
+  Writer* w = g_writer.load(std::memory_order_acquire);
+  if (w) w->FlushConfirmed(confirmed_tick);
 }
 
 void StopForTest() {

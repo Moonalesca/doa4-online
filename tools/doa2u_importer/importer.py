@@ -67,6 +67,7 @@ progress (the --progress flag passes emit): a callable given one `@` line at a t
   @refused <code> <text>           code = ImportRefused.code (REFUSAL_CODES); always followed by @result failed
 Fields are separated by one space; the text runs to the end of the line. Every other stdout line is plain text.
 """
+import concurrent.futures
 import datetime
 import errno
 import hashlib
@@ -83,6 +84,8 @@ import time
 from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
                sources, split, templates)
 
+_DEFAULT_CONVERT = convert.convert
+
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
 POSIX_NAME = "dead_or_alive_4"              # CMakeLists.txt:133-135 (native Linux); Wine's comm cuts the .exe too
 CHECK_TIMEOUT = 30
@@ -91,6 +94,12 @@ DEFAULT_EXPECTED = os.path.join(DATA_DIR, "expected_outputs.json")
 CANNOT_TELL = "cannot tell whether DOA4 is running"
 CLOSE_FIRST = "close DOA4 first"
 HELD = "DOA4 or another program has a file in it open"
+_PROCESS_CFG_POLICY = 7  # ProcessControlFlowGuardPolicy (winnt.h)
+CFG_REFUSAL = (
+    "Windows Control Flow Guard (CFG) is enabled for this Python process, which conflicts with the importer's "
+    "emulator (0xC0000409); turn CFG off for this python.exe in Windows Security "
+    "(Exploit protection -> Program settings)"
+)
 XBE_ERRORS = (ValueError, struct.error, IndexError)
 RENAME_CHECK = re.compile(r"doa2u\.rename-check-(\d{8}-\d{6})(?:-(\d+))?\Z")
 GUARDS = {"nt": "the DOA4 process check (tasklist) and the rename round trip of costumes/doa2u (any open handle "
@@ -156,6 +165,31 @@ def default_game_running(system=None) -> bool:
     if p.returncode != 0:
         raise ImportRefused(CANNOT_TELL, "exit %d" % p.returncode)
     return any(needle in line for line in (p.stdout or "").lower().splitlines())
+
+
+def default_cfg_enabled(system=None) -> bool:
+    """True when Windows Control Flow Guard (CFG) is active on the current process (issue #57).
+    Unicorn's non-unwinding setjmp/longjmp fast-fails with 0xC0000409 when CFG is forced on."""
+    if (os.name if system is None else system) != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessMitigationPolicy.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
+        ]
+        k32.GetProcessMitigationPolicy.restype = wintypes.BOOL
+        flags = wintypes.DWORD(0)
+        if not k32.GetProcessMitigationPolicy(
+            k32.GetCurrentProcess(), _PROCESS_CFG_POLICY, ctypes.byref(flags), ctypes.sizeof(flags)
+        ):
+            return False
+        return bool(flags.value & 1)
+    except (AttributeError, OSError):
+        return False
 
 
 # --------------------------------------------------------------------------------------------- file system seams
@@ -313,6 +347,10 @@ class _Run:
         if self.game_running():
             raise ImportRefused(CLOSE_FIRST, "%s is running" % GAME_IMAGE)
 
+    def cfg_check(self):
+        if default_cfg_enabled():
+            raise ImportRefused(sys.executable, CFG_REFUSAL)
+
     # 3
     def leftovers(self):
         for path, want in ((self.N, "folder"), (self.C, "folder"), (self.M, "file")):
@@ -463,28 +501,54 @@ class _Run:
                     done[0] += 1
                     self.at("progress", done[0], total)
             extra["progress"] = one_done
+        pin_pool = None
         if self.from_game:
             extra.update(max_parallel=self.slots(), slot_cap=convert.MAX_SLOTS)
             context = self.reuse_context()
             if context is not None:
+                pin_pool = context.pop("_pin_pool", None)
                 extra["reuse"] = context
-        for route, chosen in (("editor", editor), ("pivot", pivot)):
-            self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
-            self.reports[route] = self.convert_fn(
-                chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
-                doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        try:
+            if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
+                for route, chosen in (("editor", editor), ("pivot", pivot)):
+                    self.say("converting %d recipes (%s route) into %s"
+                             % (len(chosen), route, os.path.join(self.cache, route)))
+                self.reports = convert.convert_routes(
+                    {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
+                    game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
+                    left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
+            else:
+                for route, chosen in (("editor", editor), ("pivot", pivot)):
+                    self.say("converting %d recipes (%s route) into %s"
+                             % (len(chosen), route, os.path.join(self.cache, route)))
+                    self.reports[route] = self.convert_fn(
+                        chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
+                        doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
+                        route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        finally:
+            if pin_pool is not None:
+                pin_pool.shutdown(wait=True)
 
     def reuse_context(self):
         """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert
-        calls (so each pinned file is hashed once per run), and the store at <ud>/costumes_work/doa2u-reuse. An input
-        that cannot be read turns reuse off for this run, with one plain line (cost: a slower import, never a wrong
-        one); None then."""
+        calls (so each pinned file is hashed once per run), and the store at <ud>/costumes_work/doa2u-reuse. On a cold
+        run with an empty reuse store, input_pins hashes asynchronously while conversion workers run."""
         root = os.path.join(self.work, REUSE_DIR)
+        store = reuse.Store(root)
+        stat_cache = os.path.join(self.work, "doa2u-pin-cache.json")
         try:
             version = int(load_data("version.json")["conversion_version"])
             engine = {"_internal": reuse.engine_fingerprint(self.engine)}   # after the templates are derived
-            pins = reuse.input_pins(self.xbe, self.game, sources.resolve_doa2u_folder(self.doa2u))
+            afs_folder = sources.resolve_doa2u_folder(self.doa2u)
+            if (self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert
+                    and store.is_empty()):
+                pin_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                fut = pin_pool.submit(reuse.input_pins, self.xbe, self.game, afs_folder, stat_cache_path=stat_cache)
+                self.reuse_state = root
+                self.say("conversion reuse: %s" % root)
+                return dict(store=store, conversion_version=version, engine_hashes=engine,
+                            input_pins=None, input_pins_future=fut, store_empty=True, _pin_pool=pin_pool)
+            pins = reuse.input_pins(self.xbe, self.game, afs_folder, stat_cache_path=stat_cache)
         except (OSError, ValueError, KeyError, TypeError, ImportRefused) as e:
             why = "%s: %s" % (e.filename, e.strerror) if isinstance(e, OSError) and e.filename else str(e)
             self.reuse_state = "off: " + _one_line(why)
@@ -492,7 +556,7 @@ class _Run:
             return None
         self.reuse_state = root
         self.say("conversion reuse: %s" % root)
-        return dict(store=reuse.Store(root), conversion_version=version, engine_hashes=engine, input_pins=pins)
+        return dict(store=store, conversion_version=version, engine_hashes=engine, input_pins=pins)
 
     def slots(self):
         """convert.slot_count over the machine's readings; a reading that is None or raises gives 1 slot (cost: a
@@ -648,6 +712,8 @@ class _Run:
             raise ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e)) from e
 
     def locked_steps(self):
+        self.step = "checking Windows Control Flow Guard (CFG)"
+        self.cfg_check()
         self.step = "handling the leftover states"
         self.leftovers()
         if self.from_game:

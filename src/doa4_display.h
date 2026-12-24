@@ -114,6 +114,38 @@ struct NoticeLayout {
 // physical pixels * 96 / DPI, so a 720-pixel window at 150 % is 480 high).
 NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y);
 
+// The game's 16:9 picture inside the display (letterboxed/pillarboxed when `letterbox` is true, or the whole display).
+struct PictureRect {
+  float x = 0.0f;
+  float y = 0.0f;
+  float w = 0.0f;
+  float h = 0.0f;
+  bool operator==(const PictureRect&) const = default;
+};
+
+inline constexpr float kVirtualWidth = 1280.0f;
+inline constexpr float kVirtualHeight = 720.0f;
+
+struct DisplayPos {
+  float x = 0.0f;
+  float y = 0.0f;
+  bool operator==(const DisplayPos&) const = default;
+};
+
+struct FightConnIconLayout {
+  float center_x = 0.0f;
+  float center_y = 0.0f;
+  float size = 0.0f;
+  bool operator==(const FightConnIconLayout&) const = default;
+};
+
+PictureRect PictureRectFor(float display_w, float display_h, bool letterbox);
+// hud_narrow_x_scale matches doa4_ultrawide's 2D HUD narrowing (1.0 = 16:9, 0.75 = 21:9, 0.5 = 32:9), centered at x=640.
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox,
+                               float hud_narrow_x_scale = 1.0f);
+FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
+                                           float display_h, bool letterbox, float hud_narrow_x_scale = 1.0f);
+
 // The match box (match-box plan Task 2; NetOverlay): the ping and input delay of an online match, centred above the
 // game's "VERSUS", at the top of the game's picture. Sizes are fractions of the picture's height, so the box keeps its
 // place and size on the picture at every window size.
@@ -126,6 +158,23 @@ inline constexpr float kMatchBoxText = 16.f / 720;  // the text's height, of the
 // height * kMatchBoxText / font_px, at least 1.
 MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox);
 
+// Friends/presence/invite toast notification (NetOverlay): anchored at the bottom-center of the 16:9 game picture
+// (Xbox 360 toast style, clearing the post-match ready-up bar at 88%), with slightly larger scaled text so it stays
+// readable at 720p through 4K.
+struct FriendToastLayout {
+  float center_x = 0;    // horizontal centre (ImGui display units, pivot.x = 0.5)
+  float bottom_y = 0;    // bottom edge (ImGui display units, pivot.y = 1.0)
+  float font_scale = 0;  // ImGui::SetWindowFontScale
+  float wrap_w = 0;      // text wrap width (ImGui display units)
+  float pad_x = 0;       // horizontal window padding
+  float pad_y = 0;       // vertical window padding
+  float rounding = 0;    // window corner rounding
+};
+inline constexpr float kFriendToastBottomMargin = 24.0f / 720.0f;  // inset from the picture's bottom edge
+inline constexpr float kFriendToastText = 18.0f / 720.0f;          // slightly larger than base overlay text
+inline constexpr float kFriendToastMinScale = 1.25f;
+FriendToastLayout FriendToastLayoutFor(float display_w, float display_h, float font_px, bool letterbox);
+
 // The Esc menu's width (Task 12 fix round 2: it opened at 560 and cut off its longest lines). The menu measures every row
 // it draws without wrapping, in every tab (a text with ImGui::CalcTextSize, a radio button or checkbox with ToggleWidth, a
 // row of widgets on one line with RowWidth); the window opens that wide and cannot be made narrower (a size constraint).
@@ -134,7 +183,7 @@ inline constexpr float kMenuMinWidth = 560.0f;  // the width it opened at before
 // own 10 px in a window (doa4_menu.h AddMenuFont). Every fixed width the menu draws (combo boxes, buttons, the tables' first
 // column, the code fields) follows the font in use: MenuPx(px, font_px) is px at the 10 px font, scaled to font_px.
 inline constexpr float kMenuBaseFontPx = 10.0f;
-inline constexpr float kMenuLargeFontPx = 13.0f;  // the fullscreen font (ProggyClean's own size; doa4_menu AddMenuFont)
+inline constexpr float kMenuLargeFontPx = 18.0f;  // the fullscreen font (TrueType / scaled default; doa4_menu AddMenuFont)
 inline constexpr float kMenuFontScale = kMenuLargeFontPx / kMenuBaseFontPx;
 constexpr float MenuPx(float px, float font_px) { return px * font_px / kMenuBaseFontPx; }
 // A radio button or checkbox as ImGui sizes it: the square (the frame height), then the inner spacing and the label.
@@ -156,6 +205,9 @@ float MenuWindowWidth(float widest_row, float padding_x, float scrollbar, float 
 // fractional minimum on every frame and would read as growth every frame. The anti-goal ("a window that jumps or shrinks
 // under the cursor"): a window the player put past the edge with no growth, or made wider than the minimum, stays put.
 std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min_w, float new_min_w, float display_w);
+// The menu's new top edge after its auto-resized height grew (for example, expanding a collapsed section) and its bottom
+// edge would pass display_h, or nullopt to leave the window where it is. Clamped to >= 0.
+std::optional<float> MenuWindowYAfterGrow(float y, float last_h, float new_h, float display_h);
 
 // The fullscreen step (spec 2026-11-28 hotkeys/fullscreen/pad menu, Part 2 goals 2-4 and 6): the Game tab's display radios
 // and the fullscreen hotkey both choose the next screen mode here, and what doa4_fullscreen_last saves.

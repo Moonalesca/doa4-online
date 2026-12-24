@@ -1,6 +1,7 @@
 {
   "format": 1,
   "name": "Dead or Alive 4 Online",
+  "handles_discord_presence": true,
   "inputs": [
     {
       "id": "game",

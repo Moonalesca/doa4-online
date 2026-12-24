@@ -11,7 +11,7 @@
 #include <initializer_list>
 #include <utility>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 namespace doa4::doa2u_swap_lock {
 namespace {

@@ -310,6 +310,57 @@ int main() {
     CHECK(kMemberTable == 0x833F81D0u && kMemberCountAt == 0x833F9A90u && kMemberStride == 396 && kMaxMembers == 16 &&
           kIdAt == 18 && kNameBytes == 16);
   }
+  {  // LiveQosTracker: tracks live XNQOS blocks and refreshes wRttMinInMsecs/wRttMedInMsecs as measured RTT arrives
+    LiveQosTracker tracker;
+    const uint32_t block = 0x4A002000u;
+    tracker.Track(block, {{kQosHeaderSize, 1001u, 150u}, {kQosHeaderSize + kQosInfoSize, 1002u, 140u}});
+    CHECK(tracker.Count() == 1);
+
+    // No measured pings yet -> no updates.
+    auto upd = tracker.CollectUpdates([](uint32_t) -> std::optional<uint32_t> { return std::nullopt; });
+    CHECK(upd.empty());
+
+    // Relay RTT arrives for 1001 (90 ms); 1002 still unmeasured.
+    upd = tracker.CollectUpdates([](uint32_t n) -> std::optional<uint32_t> {
+      return n == 1001u ? std::optional<uint32_t>(90u) : std::nullopt;
+    });
+    CHECK(upd.size() == 1);
+    if (upd.size() == 1) {
+      CHECK(upd[0].guest_addr == block + kQosHeaderSize + 12u && upd[0].rtt_ms == 90u);
+    }
+
+    // Same 90 ms on next frame -> deduplicated (no write).
+    upd = tracker.CollectUpdates([](uint32_t n) -> std::optional<uint32_t> {
+      return n == 1001u ? std::optional<uint32_t>(90u) : std::nullopt;
+    });
+    CHECK(upd.empty());
+
+    // Direct P2P switch drops 1001 to 28 ms and 1002 arrives at 70000 (clamped to 65535).
+    upd = tracker.CollectUpdates([](uint32_t n) -> std::optional<uint32_t> {
+      if (n == 1001u) return 28u;
+      if (n == 1002u) return 70000u;
+      return std::nullopt;
+    });
+    CHECK(upd.size() == 2);
+    if (upd.size() == 2) {
+      CHECK(upd[0].guest_addr == block + kQosHeaderSize + 12u && upd[0].rtt_ms == 28u);
+      CHECK(upd[1].guest_addr == block + kQosHeaderSize + kQosInfoSize + 12u && upd[1].rtt_ms == 65535u);
+    }
+
+    // Releasing the block untracks it and returns true once; a duplicate release (e.g. after rollback re-eviction)
+    // returns false so NetDll_XNetQosRelease skips double-freeing the SDK system heap.
+    CHECK(tracker.Release(block));
+    CHECK(!tracker.Release(block));
+    CHECK(!tracker.Release(0u));
+    CHECK(!tracker.Release(0x4A009000u));
+    CHECK(tracker.Count() == 0);
+    upd = tracker.CollectUpdates([](uint32_t) -> std::optional<uint32_t> { return 12u; });
+    CHECK(upd.empty());
+    // Re-tracking a recycled address allows releasing it cleanly again.
+    tracker.Track(block, {{kQosHeaderSize, 1001u, 150u}});
+    CHECK(tracker.Release(block));
+    CHECK(!tracker.Release(block));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

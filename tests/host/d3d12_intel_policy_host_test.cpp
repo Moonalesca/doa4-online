@@ -8,7 +8,7 @@
 //   text is automatic, which is rov only on Intel with the clears not drawn (0.3.6's Intel choice); rov never without
 //   rasterizer-ordered views.
 
-#include <rex/graphics/d3d12/intel_policy.h>
+#include <gpu/xenos/d3d12/intel_policy.h>
 
 #include <cstdio>
 
@@ -24,9 +24,9 @@ static int g_failures = 0;
     }                                                             \
   } while (0)
 
-using rex::graphics::d3d12::intel_policy::ChoosePath;
-using rex::graphics::d3d12::intel_policy::DrawDepthClears;
-using P = rex::graphics::d3d12::intel_policy::Path;
+using rex::gpu::d3d12::intel_policy::ChoosePath;
+using rex::gpu::d3d12::intel_policy::DrawDepthClears;
+using P = rex::gpu::d3d12::intel_policy::Path;
 
 static void TestDrawDepthClears() {
   // DrawDepthClears(force, intel_default, is_intel)

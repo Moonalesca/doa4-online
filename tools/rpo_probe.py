@@ -32,7 +32,7 @@ def main(argv=None):
     ap.add_argument("--host", required=True, help="server address: an IPv4 literal or a name resolved to IPv4")
     ap.add_argument("--port", required=True, type=int, help="server TCP port (7400 on a deployed server)")
     ap.add_argument("--key", required=True, help="the server's Ed25519 public key, 64 hex digits")
-    ap.add_argument("--build", default="m1-dev3", help="build id sent in HELLO (default m1-dev3, rpo_config.h's kBuildId)")
+    ap.add_argument("--build", default="m1-dev5", help="build id sent in HELLO (default m1-dev5, rpo_config.h's kBuildId)")
     ap.add_argument("--timeout", type=float, default=5.0, help="seconds for the sign-in (default 5)")
     ap.add_argument("--go", help="the go binary (default: D4RO_GO when set, else go on PATH)")
     a = ap.parse_args(argv)

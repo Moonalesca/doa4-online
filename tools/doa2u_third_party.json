@@ -452,6 +452,30 @@
    "source": "Microsoft Visual C++ Redistributable 14.x"
   },
   {
+   "path": "engine/_internal/python/bin/python3",
+   "size": 21233368,
+   "sha256": "9a073c8d6862d78257f05069dbc1b426903e394403c0666d28a8ed2a33839976",
+   "source": "CPython 3.12.16 (python-build-standalone Linux x86_64)"
+  },
+  {
+   "path": "engine/_internal/python/lib/python3.12/site-packages/numpy/core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
+   "size": 7463673,
+   "sha256": "2deea97103b0554a93ab78588f14c2c5dfb1a5b7288148eee7fd914a95d4bb9d",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/lib/python3.12/site-packages/pillow.libs/libjpeg-e44fd0cd.so.62.4.0",
+   "size": 946881,
+   "sha256": "803322b19833283014fa558bd68ef95f86d6145b8749f65434056e13a88444d6",
+   "source": "Pillow 10.2.0 (bundled native libs)"
+  },
+  {
+   "path": "engine/_internal/python/lib/python3.12/site-packages/pillow.libs/liblcms2-e69eef39.so.2.0.16",
+   "size": 514977,
+   "sha256": "5104c248c14998b31be32b27540edd17ad695d84249c5f198f8f23d703b709ae",
+   "source": "Pillow 10.2.0 (bundled native libs)"
+  },
+  {
    "path": "engine/DOA4CharacterEditor.exe!Microsoft.CSharp.dll",
    "size": 1005352,
    "sha256": "a4a601f8ac7ad57ebfb883ccf8a12aa5bd30955c20479f6316d901fec04c12d1",

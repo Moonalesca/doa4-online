@@ -18,7 +18,7 @@
 
 #include <winsock2.h>
 
-#include <rex/system/xam/live_endpoint.h>
+#include <rex/xam/live_endpoint.h>
 
 #include <cstdio>
 #include <cstring>
@@ -157,10 +157,10 @@ int main() {
     CHECK(ShownSender({0x7F000001u, 0x861C}) == (Endpoint{0x7F000001u, 0x861C}));  // 7302 reversed: not mapped
   }
   {  // the SDK's conversion to and from the OS's sockaddr_in, on bytes
-    namespace live = rex::kernel::xam::live;
+    namespace live = rex::xam::live;
     sockaddr_in s;
     std::memset(&s, 0xAB, sizeof(s));
-    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x7F000001u, 7302}, s);
+    live::ToSockaddr(rex::xam::LiveEndpoint{0x7F000001u, 7302}, s);
     const unsigned char addr[4] = {0x7F, 0x00, 0x00, 0x01};
     const unsigned char port[2] = {0x1C, 0x86};
     CHECK(std::memcmp(&s.sin_addr, addr, 4) == 0);
@@ -171,7 +171,7 @@ int main() {
     // what the OS's own helpers would make of it, read back as host values
     CHECK(s.sin_addr.S_un.S_un_b.s_b1 == 127 && s.sin_addr.S_un.S_un_b.s_b4 == 1);
     // a guest address whose four octets all differ, and a port whose bytes differ
-    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x0A630002u, 1000}, s);
+    live::ToSockaddr(rex::xam::LiveEndpoint{0x0A630002u, 1000}, s);
     const unsigned char addr2[4] = {0x0A, 0x63, 0x00, 0x02};
     const unsigned char port2[2] = {0x03, 0xE8};
     CHECK(std::memcmp(&s.sin_addr, addr2, 4) == 0);
@@ -181,11 +181,11 @@ int main() {
     std::memset(&r, 0, sizeof(r));
     std::memcpy(&r.sin_addr, addr, 4);
     std::memcpy(&r.sin_port, port, 2);
-    const rex::kernel::xam::LiveEndpoint e = live::FromSockaddr(r);
+    const rex::xam::LiveEndpoint e = live::FromSockaddr(r);
     CHECK(e.address == 0x7F000001u && e.port == 7302);
     // the round trip through the OS form, then the mapping, gives the guest form
-    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x7F000001u, 7301}, s);
-    const rex::kernel::xam::LiveEndpoint back = live::FromSockaddr(s);
+    live::ToSockaddr(rex::xam::LiveEndpoint{0x7F000001u, 7301}, s);
+    const rex::xam::LiveEndpoint back = live::FromSockaddr(s);
     CHECK(ShownSender({back.address, back.port}) == (Endpoint{0x0A630001u, 1000}));
   }
   {  // the sign-in rule: every combination of the three skips and "delivered", for user 0 and users 1 to 3
@@ -317,7 +317,7 @@ int main() {
   }
   {  // round 3 (review M1): the SDK binds an unbound socket before an answered send, asking the address hook for the
      // local endpoint with 0.0.0.0:0 (live_endpoint.h)
-    namespace live = rex::kernel::xam::live;
+    namespace live = rex::xam::live;
     CHECK(live::BindBeforeSend(true, false));
     CHECK(!live::BindBeforeSend(true, true));
     CHECK(!live::BindBeforeSend(false, false));

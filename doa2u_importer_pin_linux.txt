@@ -1,0 +1,7 @@
+name=DOA2U-importer-linux-200d1d08d488.zip
+sha256=3c15e4f0be64e5f8bffe0ff7db1dc2229df521959798864dd493e7792aa00505
+zip_bytes=55190250
+unpacked_bytes=186986467
+files=1901
+content_id=200d1d08d4889826eed2c9c9acb862f594bf415d24ddab141b476285932ffa15
+library_version=5

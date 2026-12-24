@@ -93,7 +93,7 @@ bool SameFix(const SuitFix& a, const SuitFix& b) {
 
 constexpr T1Layout A = T1Layout::kA, B = T1Layout::kB;
 constexpr NeckHead nN = NeckHead::kNone, nK = NeckHead::kKasAA, nA = NeckHead::kAyaAA;
-constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
+constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr, hO = HeadFit::kVco;
 
 // Written out from doax2_work/oracle_058/flags.tsv (the flags that made the oracle; rows 0-33 are oracle_040's) and, for
 // the layout, ledger X040-E4 (the 10 old suits where the layout-A-only T1 script raised KeyError 0x9004; of the 24 extra
@@ -111,7 +111,7 @@ const SuitFix kWant[] = {
     {"vht_sp_h", 0, A, true, false, nN, nullptr, false, hN, false, false},
     {"vht_on_e", 0, A, true, false, nN, nullptr, false, hN, false, false},
     {"vks_wi_b", 0, A, true, false, nN, nullptr, false, hN, false, false},
-    {"vco_cs_i", 0, A, true, true, nN, "36", false, hN, true, false},
+    {"vco_cs_i", 0, A, true, true, nN, "36", false, hO, true, false},
     {"vco_sk_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
     {"vhe_on_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
     {"vco_ch_f", 0, A, true, true, nN, nullptr, false, hN, false, false},
@@ -184,7 +184,7 @@ void TestFixTableShape() {
   std::printf("fix_table_shape: %zu rows; layout B %d, wrist %d, holder %d, neck %d, chains %d, head_fit %d, hair %d, "
               "chain_head_on_neck %d, chain_rest_pull %d\n",
               fixes.size(), b, wrist, holder, neck, chains, head, hair, on_neck, rest);
-  CK(b == 16 && wrist == 14 && holder == 8 && neck == 10 && chains == 8 && head == 2 && hair == 7 && on_neck == 1 && rest == 1);
+  CK(b == 16 && wrist == 14 && holder == 8 && neck == 10 && chains == 8 && head == 3 && hair == 7 && on_neck == 1 && rest == 1);
 }
 
 void TestFixForLookup() {

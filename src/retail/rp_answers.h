@@ -110,7 +110,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 26> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 28> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -130,6 +130,8 @@ inline constexpr std::array<BuiltIn, 26> kBuiltIns = {{
     {"session_property", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0007},
     {"session_create", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0010},
     {"session_search", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0016},
+    {"session_search_by_id", true, "xmsg", {"", "", ""}, 0xFB, 0x000B001B},
+    {"invite_accepted_info", true, "xmsg", {"", "", ""}, 0xFC, 0x00058023},
     {"qos_listen", true, "net", {"NetDll_XNetQosListen", "", ""}},
     {"qos_lookup", true, "net", {"NetDll_XNetQosLookup", "", ""}},
     {"xnaddr_inaddr", true, "net", {"NetDll_XNetXnAddrToInAddr", "", ""}},

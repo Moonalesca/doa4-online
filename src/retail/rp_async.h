@@ -158,9 +158,11 @@ class Queue {
   // Every pending request due at `frame`, in the order they were added, now running; a running one is not taken again.
   // An unheld request (held 0) is due by its call frame and delay (Due) and ignores `now_ms` and `ready`. Task 11: a
   // held request is due when `ready(held)` is true or `now_ms` has reached its held_until_ms (by unsigned difference,
-  // see NowMs), never by its frame; with no `ready` given, only at held_until_ms. The frame step passes NowMs(); there is
-  // no form without the clock (ruling R65).
-  std::vector<Request> TakeDue(uint32_t frame, uint32_t now_ms, const std::function<bool(uint32_t ticket)>& ready = {});
+  // see NowMs), never by its frame; with no `ready` given, only at held_until_ms. When `held_until` is provided, a
+  // non-zero return refreshes `held_until_ms` before checking the limit (and before pushing to the returned vector so
+  // Finish still matches). The frame step passes NowMs(); there is no form without the clock (ruling R65).
+  std::vector<Request> TakeDue(uint32_t frame, uint32_t now_ms, const std::function<bool(uint32_t ticket)>& ready = {},
+                               const std::function<uint32_t(uint32_t ticket)>& held_until = {});
   // The frame step is done with `r` (taken by TakeDue): what to do with its overlapped. It leaves the queue.
   Finished Finish(const Request& r);
   // In place of Finish, for a running `r` whose answer asks again at `frame` (see Retried). Task 11: a held request is

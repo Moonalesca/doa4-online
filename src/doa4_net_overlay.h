@@ -15,21 +15,19 @@
 #include <string>
 #include <vector>
 
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/imgui_drawer.h>
-
 #include "doa4_overlay_paint.h"
+#include "doa4_sdk.h"
 #include "retail/rpo_live.h"  // TimedText (Task 12)
 
 namespace doa4 {
 
-class NetOverlay : public rex::ui::ImGuiDialog {
+class NetOverlay : public doa4::ui::ImGuiDialog {
  public:
   using Content = overlay_paint::Content;
   // `poll` runs on the UI thread every frame the overlay draws.
-  NetOverlay(rex::ui::ImGuiDrawer* drawer, std::function<Content()> poll);
+  NetOverlay(rex::ui::IUISystem* ui, std::function<Content()> poll);
 
-  bool WantsContinuousPaint() const override { return false; }
+  bool NeedsContinuousPaint() const override { return false; }
   // Whether `now` (the content the poll returns now) still needs a paint to be shown (UI thread).
   bool NeedsPaint(const Content& now) const { return gate_.NeedsPaint(now); }
 

@@ -106,6 +106,37 @@ static void TestChooseStartPath() {
   CHECK(c.reason.find("--game_data_root") == std::string::npos);
   c = ChooseStartPath("", "", has);
   CHECK(c.path.empty() && c.reason.empty());
+
+  // Portable default (<exe_dir>/game): auto-selected only when both command_line
+  // and saved are empty and has_xex(portable_default) is true.
+  const fs::path portable = "F:/portable/game";
+  const std::set<fs::path> valid_with_portable = {good, other, portable};
+  auto has_p = [&](const fs::path& p) { return valid_with_portable.count(p) != 0; };
+
+  c = ChooseStartPath("", "", has_p, portable);
+  CHECK(c.path == portable && !c.from_command_line && c.reason.empty());
+
+  // Missing portable default stays silent (empty path and reason -> first-run setup).
+  c = ChooseStartPath("", "", has_p, gone);
+  CHECK(c.path.empty() && !c.from_command_line && c.reason.empty());
+
+  // Saved path beats portable_default; invalid saved path still reports its
+  // refusal reason rather than silently falling back to portable_default.
+  c = ChooseStartPath("", other, has_p, portable);
+  CHECK(c.path == other && !c.from_command_line && c.reason.empty());
+  c = ChooseStartPath("", gone, has_p, portable);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("E:/unplugged/DOA4") != std::string::npos);
+  CHECK(c.reason.find("--game_data_root") == std::string::npos);
+
+  // CLI --game_data_root beats both saved and portable_default; invalid CLI
+  // path still reports its refusal reason rather than falling back.
+  c = ChooseStartPath(good, other, has_p, portable);
+  CHECK(c.path == good && c.from_command_line && c.reason.empty());
+  c = ChooseStartPath(gone, other, has_p, portable);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("E:/unplugged/DOA4") != std::string::npos);
+  CHECK(c.reason.find("--game_data_root") != std::string::npos);
 }
 
 static void TestHasXex(const fs::path& dir) {
@@ -434,6 +465,48 @@ static void TestChooseUserData() {
   }
 }
 
+// Issue #48 / #39: startup verification must reject every non-kOk verdict (not only kWrongVersion,
+// so a folder with a leftover .part file or an unreadable default.xex never bypasses the SHA-1 check).
+static void TestVerifyStartChoice(const fs::path& dir) {
+  const std::string expected = Sha1Hex(kXex.data(), kXex.size());
+  WriteAll(dir / "vs_ok" / "default.xex", kXex);
+  WriteAll(dir / "vs_wrong" / "default.xex", kXex + "!");
+  WriteAll(dir / "vs_part" / "default.xex", kXex + "!");
+  WriteAll(dir / "vs_part" / "anm.afs.part", "half");
+
+  const auto check = [&](const fs::path& p) { return CheckFolder(p, expected); };
+
+  // Valid folder: preserved untouched.
+  StartChoice c{dir / "vs_ok", true, ""};
+  CHECK(VerifyStartChoice(&c, check) == Verdict::kOk);
+  CHECK(c.path == dir / "vs_ok" && c.from_command_line && c.reason.empty());
+
+  // Wrong version: cleared with a clear reason naming the folder and expected SHA-1.
+  c = {dir / "vs_wrong", true, ""};
+  CHECK(VerifyStartChoice(&c, check) == Verdict::kWrongVersion);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("vs_wrong") != std::string::npos);
+  CHECK(c.reason.find(std::string(kSupportedXexSha1)) != std::string::npos);
+
+  // Incomplete extraction (.part file alongside wrong default.xex): must NOT bypass validation!
+  c = {dir / "vs_part", true, ""};
+  CHECK(VerifyStartChoice(&c, check) == Verdict::kIncomplete);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("vs_part") != std::string::npos);
+  CHECK(c.reason.find(".part") != std::string::npos);
+
+  // Unreadable default.xex: must NOT bypass validation!
+  c = {dir / "vs_unreadable", true, ""};
+  CHECK(VerifyStartChoice(&c, [](const fs::path&) { return Verdict::kUnreadable; }) == Verdict::kUnreadable);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("vs_unreadable") != std::string::npos);
+
+  // Already-empty choice keeps its existing reason untouched.
+  c = {"", false, "keep me"};
+  CHECK(VerifyStartChoice(&c, check) == Verdict::kNoXex);
+  CHECK(c.path.empty() && c.reason == "keep me");
+}
+
 int main() {
   const fs::path dir = fs::temp_directory_path() / "doa4_gamefiles_test_data";
   fs::remove_all(dir);
@@ -441,6 +514,7 @@ int main() {
   try {
     TestSha1();
     TestChooseStartPath();
+    TestVerifyStartChoice(dir);
     TestGameTab();
     TestChooseUserData();
     TestChooseStartPathUsesAnyName();

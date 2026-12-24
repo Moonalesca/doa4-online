@@ -105,18 +105,57 @@ NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float 
   return l;
 }
 
-MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
-  // the game's picture: 16:9 fitted and centred (letterbox or pillarbox), or the whole display
-  float pic_w = display_w, pic_h = display_h;
+PictureRect PictureRectFor(float display_w, float display_h, bool letterbox) {
+  float pic_w = display_w;
+  float pic_h = display_h;
   if (letterbox) {
     pic_w = std::min(display_w, display_h * 16.0f / 9.0f);
     pic_h = pic_w * 9.0f / 16.0f;
   }
-  const float x0 = (display_w - pic_w) / 2, y0 = (display_h - pic_h) / 2;
+  return PictureRect{(display_w - pic_w) * 0.5f, (display_h - pic_h) * 0.5f, pic_w, pic_h};
+}
+
+static float ClampHudNarrowXScale(float scale) {
+  if (!std::isfinite(scale) || scale <= 0.0f) return 1.0f;
+  return std::min(scale, 1.0f);
+}
+
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox,
+                               float hud_narrow_x_scale) {
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
+  const float sx = ClampHudNarrowXScale(hud_narrow_x_scale);
+  const float eff_x = virt_x * sx + (kVirtualWidth * 0.5f) * (1.0f - sx);
+  return DisplayPos{pic.x + (eff_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
+}
+
+FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
+                                           float display_h, bool letterbox, float hud_narrow_x_scale) {
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
+  const DisplayPos pos = VirtualToDisplayPos(virt_x, virt_y, display_w, display_h, letterbox, hud_narrow_x_scale);
+  const float size = std::max(8.0f, virt_size * (pic.h / kVirtualHeight));
+  return FightConnIconLayout{pos.x, pos.y, size};
+}
+
+MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
+  // the game's picture: 16:9 fitted and centred (letterbox or pillarbox), or the whole display
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
   MatchBoxLayout l;
-  l.center_x = x0 + pic_w / 2;
-  l.center_y = y0 + pic_h * kMatchBoxCenter;
-  l.font_scale = font_px > 0 ? std::max(1.0f, pic_h * kMatchBoxText / font_px) : 1.0f;
+  l.center_x = pic.x + pic.w / 2;
+  l.center_y = pic.y + pic.h * kMatchBoxCenter;
+  l.font_scale = font_px > 0 ? std::max(1.0f, pic.h * kMatchBoxText / font_px) : 1.0f;
+  return l;
+}
+
+FriendToastLayout FriendToastLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
+  FriendToastLayout l;
+  l.center_x = pic.x + pic.w * 0.5f;
+  l.bottom_y = pic.y + pic.h * (1.0f - kFriendToastBottomMargin);
+  l.font_scale = font_px > 0 ? std::max(kFriendToastMinScale, pic.h * kFriendToastText / font_px) : kFriendToastMinScale;
+  l.wrap_w = std::max(260.0f, pic.w * 0.45f);
+  l.pad_x = std::max(12.0f, pic.h * (16.0f / 720.0f));
+  l.pad_y = std::max(8.0f, pic.h * (11.0f / 720.0f));
+  l.rounding = std::max(6.0f, pic.h * (7.0f / 720.0f));
   return l;
 }
 
@@ -137,6 +176,12 @@ std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min
   if (!(new_min_w > std::max(last_min_w, last_w))) return std::nullopt;
   if (!(x + new_min_w > display_w)) return std::nullopt;  // still inside the game window: leave it
   return std::max(0.0f, display_w - new_min_w);           // right edge on the game window's, left edge never below 0
+}
+
+std::optional<float> MenuWindowYAfterGrow(float y, float last_h, float new_h, float display_h) {
+  if (!(new_h > last_h + 0.5f)) return std::nullopt;  // did not grow (or sub-pixel jitter)
+  if (!(y + new_h > display_h)) return std::nullopt;  // still fits inside display_h
+  return std::max(0.0f, display_h - new_h);           // bottom edge on display_h, top edge never below 0
 }
 
 ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool exclusive_wish, bool live_exclusive,

@@ -117,6 +117,14 @@ int main() {
   auto box = capsule(-0.2f, 0.2f, 0.14f, 0.10f, 1);
   box.values = {-0.2f, 0.2f, -0.2f, 0.2f, 0.14f, 0.10f};
   refused("X5 rounded box with a backwards z range", box, "invalid source rounded box");
+  // Final capsule with no collision (changed == false) must not round-trip end through capsule.world.
+  {
+    auto miss = capsule(1.f, 0.08f, 0.10f, 0.14f);
+    miss.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10.f, 0, 0, 1};
+    const Result r = run(miss, 5.f, 0.12f);  // far outside radius 0.08 -> changed == false
+    check(!r.threw && near(r.x, 5.0) && near(r.y, 0.12) && r.z == 0.f,
+          "M1 non-colliding final capsule leaves end untouched, got " + show(r));
+  }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }

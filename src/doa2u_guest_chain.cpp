@@ -1,5 +1,5 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa2u_guest_chain.h"
 #include <bit>
 #include <cmath>
@@ -42,7 +42,8 @@ bool HeadChainOutputSupported(uint16_t pattern_tag,uint16_t object,uint32_t main
   // DOA4's sub_823391D0 applies the alternate after the step; the hook never reads it (fix 2b, D4).
   return pattern_tag==0xfffe && object<256 && main_normal==0;
 }
-NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
+NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset,
+                                        const HeadChainTuning* tuning) {
   NativeHeadChain out{};out.descriptor=descriptor;out.reset=reset;
   out.owner=REX_LOAD_U32(descriptor+0x68);out.resource_index=REX_LOAD_U32(descriptor+0x6c);
   out.bone=REX_LOAD_U8(descriptor+1);
@@ -67,6 +68,10 @@ NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t d
   c={value(base,descriptor+4),value(base,descriptor+8),value(base,descriptor+12),value(base,descriptor+16),
      value(base,descriptor+52)*out.timestep,value(base,descriptor+56)*out.timestep,
      1.f,value(base,descriptor+64)*out.timestep,true};
+  if(tuning && tuning->override_dynamics) {
+    c.displacement=tuning->displacement;
+    c.retention=tuning->retention;
+  }
   // Keep the target's effective timestep scaling. Canonical dt=1 is original
   // source behavior; nonunit dt is an explicit DOA4 environment adaptation.
   if(!reset)c.gravity*=out.timestep;
@@ -78,6 +83,13 @@ NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t d
     for(unsigned i=0;i<3;++i)out.rest[i]=rest[0]*m[i]+(rest[1]*m[4+i]+rest[2]*m[8+i]);
     // Native 8256B518 has already supplied and scaled wind before this hook.
     out.wind=vector(base,out.owner+0x386f0);out.floor=value(base,ctx.r1.u32+5680);
+  }
+  if(tuning && (tuning->override_local_rest_x || tuning->override_local_rest_z)) {
+    auto rest=vector(base,descriptor+36);
+    if(tuning->override_local_rest_x) rest[0]=tuning->local_rest_x;
+    if(tuning->override_local_rest_z) rest[2]=tuning->local_rest_z;
+    const auto& m=out.world;
+    for(unsigned i=0;i<3;++i)out.rest[i]=rest[0]*m[i]+(rest[1]*m[4+i]+rest[2]*m[8+i]);
   }
   out.nodes_address=REX_LOAD_U32(descriptor+0x48);require(out.nodes_address,"source head-chain nodes missing");
   out.before.resize(count);

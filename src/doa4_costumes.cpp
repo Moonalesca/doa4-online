@@ -589,12 +589,21 @@ std::map<std::string, std::string> CheckSplits(const Splits& splits, const std::
 }
 
 std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& g, const std::vector<SplitRecord>& records) {
-  bool leon = false;
-  for (const SplitRecord& r : records) leon = leon || (r.character == kLeonCharacter && r.outfit_part);
-  if (leon) {
-    PutBe32(g, kSplitTable + 8 * kLeonCharacter, kLeonSplit.tpr);
-    PutBe32(g, kSplitTable + 8 * kLeonCharacter + 4, kLeonSplit.cat);
+  bool leon = false, ryu = false, jann_lee = false;
+  for (const SplitRecord& r : records) {
+    if (!r.outfit_part) continue;
+    if (r.character == kLeonCharacter) leon = true;
+    if (r.character == kRyuCharacter) ryu = true;
+    if (r.character == kJannLeeCharacter) jann_lee = true;
   }
+  const auto write_split_if_empty = [&](uint32_t character, const Split& split) {
+    if (g.ReadBe32(kSplitTable + 8 * character) != 0 || g.ReadBe32(kSplitTable + 8 * character + 4) != 0) return;
+    PutBe32(g, kSplitTable + 8 * character, split.tpr);
+    PutBe32(g, kSplitTable + 8 * character + 4, split.cat);
+  };
+  if (leon) write_split_if_empty(kLeonCharacter, kLeonSplit);
+  if (ryu) write_split_if_empty(kRyuCharacter, kPropPartSplit);
+  if (jann_lee) write_split_if_empty(kJannLeeCharacter, kPropPartSplit);
   return CheckSplits(ReadSplits(g), records);
 }
 

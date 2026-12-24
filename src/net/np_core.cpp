@@ -569,18 +569,16 @@ bool IsStashSignature(const uint8_t* p) { return std::memcmp(p, kStashSignature,
 bool HasStashWords(const uint8_t* bytes, size_t length, const uint8_t* before) {
   if (length < 4) return false;
   if (before && IsStashSignature(before)) return true;
-  uint32_t sig, count = 0;
+  uint32_t sig;
   std::memcpy(&sig, kStashSignature, 4);
-  // Every word but the last (whose follower lies beyond `bytes`). No early exit and an index loop: a count the
-  // compiler vectorises - 0.32 us for a 64 KB block against 4.9 us for a byte-offset OR loop (the sweep runs it on 4
-  // blocks a frame; measured with -march=x86-64-v3 on a real dump, Task 11c).
   const size_t words = length / 4 - 1;
+  uint32_t found = 0;
   for (size_t i = 0; i < words; ++i) {
     uint32_t w;
     std::memcpy(&w, bytes + 4 * i, 4);
-    count += w == sig;
+    found |= static_cast<uint32_t>(w == sig);
   }
-  return count != 0;
+  return found != 0;
 }
 
 uint32_t ZeroStashWords(uint8_t* bytes, size_t length, const uint8_t* before) {
@@ -682,6 +680,24 @@ uint32_t SeedSeries::Next(uint64_t session_seed, uint32_t state) {
 void SeedSeries::Reset() {
   std::lock_guard lk(mu_);
   seeded_.clear();
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> SeedSeries::Snapshot() const {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  {
+    std::lock_guard lk(mu_);
+    out.reserve(seeded_.size());
+    for (const auto& kv : seeded_) out.emplace_back(kv.first, kv.second);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+void SeedSeries::Restore(const std::vector<std::pair<uint32_t, uint32_t>>& snap) {
+  std::lock_guard lk(mu_);
+  seeded_.clear();
+  seeded_.reserve(snap.size());
+  for (const auto& kv : snap) seeded_[kv.first] = kv.second;
 }
 
 uint32_t KeepAliveLr(KeepAliveFn fn) {

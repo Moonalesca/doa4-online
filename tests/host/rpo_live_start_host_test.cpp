@@ -265,6 +265,12 @@ static void Pure(const fs::path& root) {
     CHECK(!live::LiftedFor(Mode::kOff, false, none));
     // release plan Task 3 (DV3, LobbyAllowedAfterRefusedStart): no start blocks the lobby-code lobby any more
     CHECK(!live::BlocksLobby(on) && !live::BlocksLobby(off) && !live::BlocksLobby(refused) && !live::BlocksLobby(none));
+    // BindRemappedFor: DOA4_RP=on always remaps; DOA4_RP=online remaps once the start answers; off/log never do.
+    CHECK(!live::BindRemappedFor(false, false, none) && !live::BindRemappedFor(false, false, on));
+    CHECK(!live::BindRemappedFor(false, true, on));
+    CHECK(live::BindRemappedFor(true, false, none) && live::BindRemappedFor(true, false, refused));
+    CHECK(live::BindRemappedFor(true, true, on) && live::BindRemappedFor(true, true, off));
+    CHECK(!live::BindRemappedFor(true, true, refused) && !live::BindRemappedFor(true, true, none));
   }
   {  // the hooks: user 0 only; 2 online, 1 offline; nothing from a start that does not answer
     const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
@@ -497,6 +503,7 @@ static void Starts(const fs::path& root) {
     CHECK(WaitUntil([&] { return fake.udp_count(doa4::rpo::wire::kKindPing) >= 1; }, 500));
     // F4: the sign-in count the carrier's ticket belongs to (read before the ticket) is the client's at start
     CHECK(live::CarrierRunning());
+    CHECK(live::CarrierPublicPort() == 0);  // 127.0.0.1 loopback server: never asks the router to map a test port
     CHECK(live::ProcessClient() && live::CarrierSigninsAtStart() == live::ProcessClient()->signins() &&
           live::CarrierSigninsAtStart() == 1u);
     CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
@@ -688,7 +695,7 @@ static void NoTables(const fs::path& root) {
   const std::string text = "DOA ONLINE is offline: costume tables could not be read.";
   CHECK(r == (StartReport{Start::kOffline, text}));
   CHECK(live::Started() == std::optional<Start>(Start::kOffline) && !live::Online() && live::Report() == r);
-  CHECK(live::ProcessClient() == nullptr && !live::CarrierRunning());
+  CHECK(live::ProcessClient() == nullptr && !live::CarrierRunning() && live::CarrierPublicPort() == 0);
   CHECK(live::Number() == 0 && live::Xuid() == live::kNeverSignedInXuid && live::Name().empty());
   CHECK(live::TabLine() == text);
   CHECK(Has(log.Take(), "start: offline: " + text));
@@ -938,6 +945,63 @@ static void RoomNow(const fs::path& root) {
   live::SetReconnectForTest(std::nullopt);  // ResetForTest does not reset it
 }
 
+void Promos(const fs::path& root) {
+  using doa4::rpo::fake::FakeServer;
+  std::printf("Promos\n");
+  CHECK(live::ZackCashPct() == 100);
+  CHECK(!live::NextPendingPromoPopup().has_value());
+  CHECK(live::DecideShopPromo(0x002u).action == doa4::rpo::promos::ShopAction::kNone);
+
+  FakeServer::Options o;
+  for (int i = 0; i < 32; ++i) o.server_seed[i] = uint8_t(0xC0 + i);
+  o.number = 0x010209;
+  o.promos.zack_cash_pct = 150;
+  doa4::rpo::wire::PromoItem item;
+  item.id = "holiday-2026";
+  item.flags = doa4::rpo::wire::kPromoFlagPopupPending | doa4::rpo::wire::kPromoFlagLobbyPending;
+  item.zack_cash = 50000;
+  item.lobby_id = 3;
+  item.popup_text = "Happy Holidays!";
+  item.nikki_grant_text = "Free lobby!";
+  o.promos.items.push_back(item);
+
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  Lines log;
+  const fs::path ud = root / "ud_promos";
+  const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+  CHECK(r.start == Start::kOnline);
+  CHECK(WaitUntil([&] { return live::ZackCashPct() == 150; }, 2000));
+  const auto popup = live::NextPendingPromoPopup();
+  CHECK(popup.has_value() && popup->id == "holiday-2026" && popup->zack_cash == 50000);
+
+  live::CompletePromoPopup("holiday-2026");
+  CHECK(!live::NextPendingPromoPopup().has_value());
+  CHECK(WaitUntil([&] { return fake.count_type(doa4::rpo::wire::kTypePromoClaim) == 1; }, 2000));
+  {
+    const auto claims = fake.promo_claims();
+    CHECK(claims.size() == 1 && claims[0].id == "holiday-2026" &&
+          claims[0].stage == doa4::rpo::wire::kPromoStagePopup);
+  }
+
+  const auto dec = live::DecideShopPromo(0x002u);  // starter lobby 1 owned, lobby 3 unowned
+  CHECK(dec.action == doa4::rpo::promos::ShopAction::kGrantLobby && dec.promo_id == "holiday-2026" &&
+        dec.lobby_id == 3);
+
+  live::CompletePromoLobby("holiday-2026");
+  CHECK(live::DecideShopPromo(0x002u).action == doa4::rpo::promos::ShopAction::kNone);
+  CHECK(WaitUntil([&] { return fake.count_type(doa4::rpo::wire::kTypePromoClaim) == 2; }, 2000));
+  {
+    const auto claims = fake.promo_claims();
+    CHECK(claims.size() == 2 && claims[1].id == "holiday-2026" &&
+          claims[1].stage == doa4::rpo::wire::kPromoStageLobby);
+  }
+
+  live::ResetForTest();
+  CHECK(live::ZackCashPct() == 100);
+  CHECK(!live::NextPendingPromoPopup().has_value());
+}
+
 int main() {
   InitialValues();  // first, before any reset (#0850)
   SetMadeUpRetailMax();  // Task 21 (R256): before any start
@@ -949,6 +1013,7 @@ int main() {
   Pure(root);
   Starts(root);
   RoomNow(root);  // server limits Task 12
+  Promos(root);
   NoTables(root);
   live::ResetForTest();
   fs::remove_all(root, ec);

@@ -5,13 +5,13 @@
 #include <cstdint>
 #include <optional>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/ppc/hook.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 
 #include "doa4_pc_settings.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_82520DA8);

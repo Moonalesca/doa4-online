@@ -33,17 +33,18 @@
 #include <atomic>
 #include <cstdint>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "np_core.h"
 #include "np_det_internal.h"
 #include "np_session.h"
+#include "../retail/rp_live.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_82445178);
@@ -55,6 +56,11 @@ namespace {
 constexpr uint32_t kSocketFailedError = 0x1F;
 // INVALID_SOCKET: what sub_82449EA8 tests before its recvfrom loop
 constexpr uint32_t kNoSocket = doa4::np::kNoGuestSocket;
+#if defined(_WIN32)
+constexpr bool kIsWin32 = true;
+#else
+constexpr bool kIsWin32 = false;
+#endif
 }  // namespace
 
 // sub_82445178 as after a failed socket(): the manager's socket field -1, the thread's last error and r3 0x1F.
@@ -63,7 +69,7 @@ static uint32_t TakeFailedSocketPath(PPCContext& ctx, uint8_t* base) {
   const uint32_t field = ctx.r3.u32;
   const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);
   rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);
-  if (rex::system::XThread::IsInThread()) rex::system::XThread::SetLastError(kSocketFailedError);
+  if (rex::kernel::KernelThread::IsInThread()) rex::kernel::KernelThread::GetCallingThread()->SetLastError(kSocketFailedError);
   ctx.r3.u64 = kSocketFailedError;
   return before;
 }
@@ -72,11 +78,10 @@ static uint32_t TakeFailedSocketPath(PPCContext& ctx, uint8_t* base) {
 REX_HOOK_RAW(sub_82445178) {
   using namespace doa4::np::det;
   const uint32_t field = ctx.r3.u32;
-  if (doa4::np::Active() && On(kPort1000)) {
-    const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);
-    rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);
-    if (rex::system::XThread::IsInThread()) rex::system::XThread::SetLastError(kSocketFailedError);
-    ctx.r3.u64 = kSocketFailedError;
+  const doa4::np::Port1000Action action =
+      doa4::np::Port1000Decide(doa4::np::Active(), On(kPort1000), kIsWin32, doa4::rp::live::BindRemapped());
+  if (action == doa4::np::Port1000Action::kSkipSession) {
+    const uint32_t before = TakeFailedSocketPath(ctx, base);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) == 0) {
       doa4::np::LogLine(fmt::format(
@@ -86,17 +91,17 @@ REX_HOOK_RAW(sub_82445178) {
     }
     return;
   }
-#if !defined(_WIN32)
-  // Outside Windows a port below 1024 is root's (net.ipv4.ip_unprivileged_port_start): the bind fails, the game then
-  // skips making the socket non-blocking and its first recvfrom in sub_82449EA8 blocks the main loop for good. The
-  // socket could not reach port 1000 anyway, so the game takes its own failed-socket() path, as in a session.
-  TakeFailedSocketPath(ctx, base);
-  static std::atomic<int> logged_posix{0};
-  if (logged_posix.fetch_add(1) == 0) {
-    REXLOG_INFO("[doa4][NET] port 1000: the game's own socket is not opened (a port below 1024 needs root here)");
+  if (action == doa4::np::Port1000Action::kSkipPosixRoot) {
+    // Outside Windows a port below 1024 is root's (net.ipv4.ip_unprivileged_port_start): when NetDll_bind is not
+    // remapped off port 1000 by DOA4_RP, the bind fails, the game skips making the socket non-blocking and its first
+    // recvfrom in sub_82449EA8 blocks the main loop for good. Take the failed-socket() path instead.
+    TakeFailedSocketPath(ctx, base);
+    static std::atomic<int> logged_posix{0};
+    if (logged_posix.fetch_add(1) == 0) {
+      REXLOG_INFO("[doa4][NET] port 1000: the game's own socket is not opened (a port below 1024 needs root here)");
+    }
+    return;
   }
-  return;
-#endif
   __imp__sub_82445178(ctx, base);
   if (doa4::np::Active()) return;  // a session with the fix off: the game's function alone, as before
   const uint32_t result = ctx.r3.u32;

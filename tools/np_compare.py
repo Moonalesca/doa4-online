@@ -106,7 +106,7 @@ MIXED_BOUNDED = ("pr_cri_passes", "pr_spin_steps")
 MIXED_SPLIT_MAX = 2
 
 
-def judge_counters(a, b, digest_a, digest_b, start, allow_unchecked, mixed=False):
+def judge_counters(a, b, digest_a, digest_b, start, allow_unchecked, mixed=False, rollback=False):
     """Judges the runs' counters.d4k (np_core.h): a fallback counter (fb_*) above zero anywhere in a
     run, a progress counter (pr_*) that differs between the runs at a frame both have (from `start`),
     runs that counted different things, a counters file that does not have a row for every digest
@@ -141,13 +141,15 @@ def judge_counters(a, b, digest_a, digest_b, start, allow_unchecked, mixed=False
                         first.setdefault(name, f)
                         split[name] = max(split.get(name, 0), abs(frames_a[f][i] - frames_b[f][i]))
             forgiven = {name: f for name, f in first.items()
-                        if mixed and (name in MIXED_PROGRESS or (name in MIXED_BOUNDED and split[name] <= MIXED_SPLIT_MAX))}
+                        if (mixed and (name in MIXED_PROGRESS or (name in MIXED_BOUNDED and split[name] <= MIXED_SPLIT_MAX)))
+                        or (rollback and name in MIXED_BOUNDED)}
             first = {name: f for name, f in first.items() if name not in forgiven}
             for name, f in sorted(first.items(), key=lambda kv: kv[1]):
                 past = f", splits by {split[name]}, a mixed session's bound is {MIXED_SPLIT_MAX}" if mixed and name in MIXED_BOUNDED else ""
                 problems.append(f"  {name} first differs at frame {f}{past}")
             for name, f in sorted(forgiven.items(), key=lambda kv: kv[1]):
-                print(f"  {name} first differs at frame {f}, splits by {split[name]} (a mixed session: reported only)")
+                why = "a rollback session: reported only" if rollback and not mixed else "a mixed session: reported only"
+                print(f"  {name} first differs at frame {f}, splits by {split[name]} ({why})")
         print(f"counters: {len(common)} common frames; " +
               ("no fallbacks, progress equal" if not problems else f"{len(problems)} problems"))
     else:
@@ -231,6 +233,7 @@ def main():
     ap.add_argument("--allow-unchecked", action="store_true")
     ap.add_argument("--sweep-advisory", action="store_true")
     ap.add_argument("--mixed-session", action="store_true")
+    ap.add_argument("--rollback-session", action="store_true")
     args = ap.parse_args()
     a, b = out_dir(args.a), out_dir(args.b)
     result = 0
@@ -280,7 +283,7 @@ def main():
         result = 1
     if judge_sweep(a, b, fa, fb, args):
         result = 1
-    if judge_counters(a, b, fa, fb, args.start, args.allow_unchecked, args.mixed_session):
+    if judge_counters(a, b, fa, fb, args.start, args.allow_unchecked, args.mixed_session, args.rollback_session):
         result = 1
     sys.exit(result)
 

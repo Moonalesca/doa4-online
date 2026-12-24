@@ -1,7 +1,8 @@
 // In-game menu, opened and closed with Escape (bind_doa4_menu).
 //
 // Tabs: Game (display mode, picture, speakers, language, where the game files are), Controls (per-slot controller
-// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics) and Online (hosting and joining a friend).
+// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics), Online (hosting and joining a friend),
+// Friends (friends list, presence, invites) and Achievements (earned ReXGlue SDK achievements and gamerscore).
 // Every setting is applied to its cvar and saved to dead_or_alive_4.toml with doa4::SaveTomlKey; the Extras tab's
 // "Age:" box and slider are saved together with doa4::SaveTomlKeys (SaveBustSetting). The game keeps running while
 // the menu is open; its input is blocked (DeadOrAlive4App::OnBlocksGuestInput),
@@ -22,39 +23,42 @@
 #include <string>
 #include <string_view>
 
-#include <rex/input/input.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/window_listener.h>
+#include <rex/hid/pad.h>
+#include <rex/hid/pad_calibration.h>
+#include <rex/netplay/hid_control.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
+#include <rex/utility.h>
 
+#include "doa4_achievements.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa3_import_flow.h"
+#include "doa4_frame_data.h"
 #include "doa4_extras.h"
+#include "doa4_freecam_binds.h"
+#include "doa4_friends_tab.h"
+#include "doa4_friends_view.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
+#include "doa4_pad_calibration_ui.h"
 #include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_import_flow.h"
 #include "doa4_suits_bust.h"
 #include "doa4_tweaks.h"
 
-namespace rex::input {
-class InputSystem;
-}
-namespace rex::ui {
-class ImGuiDrawer;
-class Window;
-}  // namespace rex::ui
 struct ImFontAtlas;
 typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): this header only declares ImGui's types
 
 namespace doa4 {
 
-// The Esc menu's font (the user, 2026-11-11: text "a few sizes larger"): ImGui's built-in ProggyClean at 13 px, made for that
-// size, with the SDK's Japanese merge, added to the atlas from the app's OnConfigureFonts. The SDK's own font is ProggyTiny
-// at 10 px, and its renderer bakes each font at one size only (no ImGuiBackendFlags_RendererHasTextures), so scaling it
-// would draw soft glyphs (review 1, I2). Without this font the menu falls back to the scaled default.
+// The Esc menu's fullscreen font: baked at display::kMenuLargeFontPx (18 px) using a crisp system sans-serif TrueType
+// font (or ProggyClean fallback) with Japanese fallback merge, added to the atlas from OnConfigureFonts. The SDK's own
+// windowed font stays 10 px. Without this font the menu falls back to the scaled default.
 void AddMenuFont(ImFontAtlas* atlas);
 
 // Whether this platform has exclusive fullscreen (DXGI, Win32 only: the Game tab's Exclusive radio exists only there). The
@@ -66,7 +70,6 @@ inline constexpr bool kExclusiveFullscreenSupported = false;
 #endif
 
 struct MenuHost {
-  rex::ui::Window* window = nullptr;
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
   int running_scale = 1;              // resolution_scale the game started with
@@ -76,13 +79,18 @@ struct MenuHost {
   // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked): read once at start, saved for next start.
   int running_frame_rate = 60;
   int* saved_frame_rate = nullptr;
+  // force_1x_msaa (draw guest 2x MSAA targets as 1x): read once at start, saved for next start.
+  bool running_force_1x_msaa = false;
+  bool* saved_force_1x_msaa = nullptr;
   // Speakers (in the Game tab): audio_speakers as the game started with (the audio driver reads
   // it once, when it opens), and as last saved for the next start (owned by the
   // app like saved_scale; changed only after a successful save).
   std::string running_speakers = "auto";
   std::string* saved_speakers = nullptr;
-  // The runtime's input system, or null (before the runtime exists).
-  std::function<rex::input::InputSystem*()> input;
+  // Optional HID title control override; when unset, MenuDialog queries REX_INTERFACE(rex::netplay::IHidTitleControl).
+  std::function<rex::netplay::IHidTitleControl*()> hid;
+  // Optional close/quit request callback; when unset, MenuDialog calls rex::app::RequestShutdown(0).
+  std::function<void()> request_close;
   // Called by SetAndSave after it wrote `key = value_literal` to config_path (Task 2b): the app keeps the player's own
   // controller saves so a netplay session's config restore (CheckConfigUnchanged) puts them back. May be empty.
   std::function<void(std::string_view key, std::string_view value_literal)> note_saved;
@@ -151,11 +159,26 @@ struct MenuHost {
     std::string swap_problem, reimport_note;
   };
   std::function<Doa2uImportInfo()> doa2u_import_info;
+  // The DOA3 one-pick import: the app's one flow, shared with the start-up offer; borrowed as doa2u_import is (the app
+  // shuts it down after this menu). Null: no DOA3 section.
+  doa3_import::Flow* doa3_import = nullptr;
+  bool doa3_lobby = false;  // a lobby process (the app's Doa2uLobby): the section's Start is made only there
+  struct Doa3ImportInfo {
+    std::filesystem::path game_root, user_data, exe_folder;
+    std::string swap_problem, reimport_note;
+  };
+  std::function<Doa3ImportInfo()> doa3_import_info;
   std::filesystem::path save_dir;  // the ups.dat save package folder, or empty
   // Where the one-time save backup goes: outside the folder the game lists
   // its saves from.
   std::filesystem::path backup_root;
   ExtrasState* extras = nullptr;   // owned by the app: survives closing the menu
+  // Game tab: toggles the local-only live hitbox/hurtbox overlay (host-only, works online too).
+  std::function<void(bool)> set_hitboxes;
+  // Game tab: sets the local-only live frame data HUD mode (off / simple / detailed; works online too).
+  std::function<void(frame_data::DisplayMode)> set_frame_data;
+  // Game tab: toggles the local-only 3D character frame advantage tint (blue = plus, red = minus).
+  std::function<void(bool)> set_frame_data_tint;
   // The Output size row's exclusive mode list (Task 10 review I1): owned by the app, so a list made while exclusive
   // fullscreen was off serves the openings made while it is on. Null: the menu keeps its own, per opening.
   display::ExclusiveModesCache* exclusive_modes = nullptr;
@@ -168,33 +191,41 @@ struct MenuHost {
   // answer. Empty: never locked.
   std::function<bool()> session_locked;
   OnlineHost online;  // the Online tab's callbacks; empty `state` = the tab says it is unavailable
+  FriendsHost friends;  // the Friends tab's callbacks; empty `state` = unavailable
+  // Achievements tab: lists achievements with live unlock state (nullopt when no title is loaded) and loads PNG icon
+  // bytes for an XDBF image_id.
+  std::function<std::optional<std::vector<achievements::Item>>()> list_achievements;
+  std::function<std::vector<uint8_t>(uint32_t image_id)> load_achievement_icon;
   // Game tab: the folder the game started from, whether --game_data_root
   // chose it, and the action that closes the menu and opens the setup screen
   // to choose another (used from the next start).
+  std::filesystem::path exe_dir;
   std::filesystem::path game_files;
   bool game_files_from_command_line = false;
-  std::filesystem::path user_data;  // saves and the shader cache (shown only)
+  std::filesystem::path user_data;  // saves and the shader cache
+  bool user_data_from_command_line = false;
   std::function<void()> change_game_files;
+  bool can_move_portable = false;
+  std::function<std::string()> move_portable;
   // Hotkeys Task 8 (Refs #6): the pad slot (0-3) whose Guide button opened the menu (the keyboard's Guide key gives
   // mnk_user_index), or nothing when Escape or a test hook opened it. That pad drives the menu (A2), the first control
   // of the current tab gets the highlight (A4) and the Controls tab's "Player" starts on it (A5).
   std::optional<int> opened_by_pad;
 };
 
-class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListener {
+class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListener {
  public:
-  // Input listener z-order: above the ImGui drawer (64), so a key or click
-  // that answers "press a key" never reaches ImGui, the binds or the game.
-  static constexpr size_t kInputZOrder = 65;
-
-  MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host);
+  MenuDialog(rex::ui::IUISystem* ui, MenuHost host);
   ~MenuDialog() override;
+
+  bool WantsExclusiveInput() const override { return true; }
 
   // Logs the Online tab's state and the session locks if they changed (the same call OnDraw makes every frame). The
   // app calls it from a timer when DOA4_MENU_OPEN=1: a minimized window never paints, so OnDraw alone would not log.
   void PollNetState();
-  // Whether a row is waiting for a key or a pad button (UI thread): the pad's Back then closes nothing.
-  bool Listening() const { return listen_ != Listen::kNone; }
+  // Whether a row is waiting for a key or a pad button, or the stick calibration is running (UI thread): the pad's Back
+  // then closes nothing.
+  bool Listening() const { return listen_ != Listen::kNone || cal_wizard_.Active(); }
   // Test switch DOA4_EXTRAS_REQUEST: what a click would do, without drawing. "wipe", "restart", "language N" (a pick of
   // text id N in the Language dropdown) or "tweak NB" (tweak N, B = 0 or 1).
   // "suits_import" starts the Esc import from DOA4_SUITS_IMPORT_TEST=<ASCII path> as a click on the button would.
@@ -212,16 +243,18 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
 
  protected:
   void OnDraw(ImGuiIO& io) override;
-  void OnKeyDown(rex::ui::KeyEvent& e) override;
-  void OnMouseDown(rex::ui::MouseEvent& e) override;
+  void OnUIEvent(const rex::ui::UIEvent& event) override;
+  void OnInputEvent(rex::InputEvent& event) override;
 
  private:
-  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
-  enum class Listen { kNone, kPad, kKey, kHotkey };
+  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index);
+  // kFreeCamPad / kFreeCamKey: a Free Camera controller or keyboard binding row listens;
+  // kChatOpenKey / kChatCloseKey: an Online Chat keyboard binding row listens.
+  enum class Listen { kNone, kPad, kKey, kHotkey, kFreeCamPad, kFreeCamKey, kChatOpenKey, kChatCloseKey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
-  float WidestRow();
+  float WidestRow(const friends_view::View& friends_view);
   // The three display-mode radios, VSync and Output size (R60: never locked, memory only near a session).
   void DrawDisplayRows();
   // Keeps the exclusive mode list (ExclusiveModes()) as display::ExclusiveModesStep says: called at the top of every
@@ -238,10 +271,11 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawLanguageSettings();
   // The Game tab's "Skip the intro at start-up" box (doa4_skip_intro, read at the next start; doa4_intro_skip.h).
   void DrawIntroSettings();
-  void DrawAspectSettings();
   // The Extras tab's "Earn extra and imported costumes" box (doa4_earned_extra_costumes; doa4_unlocks.h SetEarnedExtras).
   void DrawEarnedExtras(bool locked);
+  void DrawAspectSettings();
   void DrawDiscordSettings();
+  void DrawOverlaySettings();
   // The box's change (and the test action "skip_intro B"): saved, then set; near a session only set, as Show FPS does.
   void SetSkipIntro(bool on);
   // The dropdown's pick (and the test action "language <id>"): refused when locked, else saved, then applied live.
@@ -250,12 +284,16 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawPadSection();
   void DrawButtonPromptsSection();
   void DrawKeyboardSection();
+  void DrawFreeCameraSection();
+  void DrawOnlineChatSection();
   // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
   // (a click listens), Clear (not on the menu row), then Reset hotkeys.
   void DrawHotkeysSection();
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
+  void DrawFriendsTab(const friends_view::In& in, const friends_view::View& view);
+  void DrawAchievementsTab();
   void DrawSuitsImport();
   // The one answer behind the import button's disabled state and the test action's refusal; *why says what stops it.
   bool SuitsImportEnabled(std::string* why) const;
@@ -266,10 +304,15 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawDoa2uImport();
   bool Doa2uImportEnabled(std::string* why) const;
   void StartDoa2uImport();
+  // The DOA3 section right after DOA2U: mutually exclusive with DOA2U via online_view::Doa3ImportDisabledWhy.
+  void DrawDoa3Import();
+  bool Doa3ImportEnabled(std::string* why) const;
+  void StartDoa3Import();
   // host_.defer, but a call queued before this menu was destroyed does nothing. The import flow is destroyed only after the
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();
   void DrawGameTab();
+  void DrawPlayerNameSettings();
   bool SessionLocked() const;
   bool Locked(online_view::Control control) const;  // LockedInSession(control, SessionLocked())
   // Logs the Online tab's state and the locks once per change (every frame the menu draws, whichever tab is shown).
@@ -287,9 +330,20 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Saves both keys in one write (SaveTomlKeys); only on success calls SetBustSetting. A failed save goes to status_
   // and sets nothing.
   void SaveBustSetting(suits::bust::AgeSetting s);
-  void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
-  void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
+  void StartPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollPadListen(const rex::hid::PadState& pad);
   void AssignPad(size_t target, size_t source);
+  void StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollFreeCamPadListen(const rex::hid::PadState& pad);
+  void SaveFreeCamPadBinds(const freecam::PadBindTable& binds);
+  void SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds);
+  void DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hid,
+                                    rex::netplay::RawPadStatus pad_status,
+                                    const rex::hid::PadState& raw);
+  void ApplyAndSaveCalibration(rex::netplay::IHidTitleControl* hid,
+                               const rex::hid::PadCalibration& cal, bool save_toml);
+  void CancelCalibrationWizard(bool clear_note = true);
+  rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
   // hotkeys::ResetNote goes to status_ (a failed save's text instead, when one failed).
@@ -323,8 +377,9 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void ApplyPendingFocus(pad_menu::Spot spot);
 
   MenuHost host_;
-  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
-  static constexpr int kTabCount = 5;
+  rex::ScopeGuard event_listener_guard_;
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Extras, Online, Friends, Photo, Achievements.
+  static constexpr int kTabCount = 7;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
   std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample
   std::array<bool, 4> claim_seen_{};                 // ... and whether it has one (the first sample counts as held)
@@ -353,6 +408,11 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   size_t listen_row_ = 0;
   uint32_t pad_held_ = 0;  // PadControl bits held since pad listening started
   bool pad_connected_ = false;  // last non-busy GetRawState answer for slot_
+  rex::hid::PadState pad_last_state_{};  // last kOk GetRawState payload for slot_ (prevents kBusy flicker/zero reads)
+  bool pad_has_state_ = false;
+  pad_cal_ui::Wizard cal_wizard_;
+  std::string cal_note_;
+  bool cal_note_ok_ = true;
   double next_save_poll_ = 0.0;  // ImGui time of the next "has the game saved?" check
   bool wipe_armed_ = false;      // the first press of "Wipe unlocks..." happened
   // The Physics block's np::SessionBust(), asked once per opening (the dialog is per opening): the session's values
@@ -364,14 +424,22 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // listing is tried again at the next opening, not on every frame).
   bool exclusive_modes_attempted_ = false;
   std::string status_;     // last error, shown in red
+  char local_name_[16] = {};
+  bool local_name_seeded_ = false;
+  std::string local_name_note_;
+  bool local_name_ok_ = true;
   OnlineTab online_tab_;
+  FriendsTab friends_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written
   bool logged_locks_ = false;    // the "menu: locked in session" line was written
   std::optional<bool> drawn_large_;  // the font of the last frame drawn (true: the fullscreen one); none before the first
-  // The right-edge clamp (display::MenuWindowXAfterWiden): the window's position and width as ImGui reported them, and
-  // the width the menu asked for, on the last recorded frame; none until this opening's second drawn frame (OnDraw).
-  std::optional<float> last_x_, last_y_, last_w_, last_min_w_;
+  // The right/bottom-edge clamps (MenuWindowXAfterWiden / MenuWindowYAfterGrow): the window's position and size as ImGui
+  // reported them, and the width the menu asked for, on the last recorded frame; none until frame 2 (OnDraw).
+  std::optional<float> last_x_, last_y_, last_w_, last_h_, last_min_w_;
+  std::optional<float> pending_y_;  // vertical shift applied on the next frame after an auto-resize grew past display_h
   int frames_drawn_ = 0;  // frames drawn inside Begin in this opening (the dialog is per opening)
+  struct AchievementIconCache;
+  std::unique_ptr<AchievementIconCache> achievement_icons_;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // GuardedDefer's token; cleared by ~MenuDialog
 };
 

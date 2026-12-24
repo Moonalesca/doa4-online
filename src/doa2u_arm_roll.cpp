@@ -68,7 +68,14 @@ ArmRollFrame PrepareArmRoll(const ArmRollRules& rules,const Surface& surface,con
       }
     }
     lower_end*=direction;const double length=std::abs(lower_end-r.lower_start),upper_length=std::abs(r.upper_end-r.upper_start);
-    require(std::isfinite(length)&&length>.01&&direction*(lower_end-r.lower_start)>0,"Invalid forearm roll range");
+    if(!std::isfinite(length)||length<=.01||direction*(lower_end-r.lower_start)<=0){
+      // Extreme arm/wrist fold: forearm interval collapsed past lower_start. Keep full roll on the upper arm
+      // (which is guaranteed valid by ReadArmRoll) and leave elbow/forearm unrolled so draws never reject/flicker.
+      frame.angles.push_back(angle);
+      frame.lower_ends.push_back(r.lower_start+direction*.01);
+      frame.elbow_angles.push_back(0.);
+      continue;
+    }
     frame.angles.push_back(angle);frame.lower_ends.push_back(lower_end);frame.elbow_angles.push_back(angle*length/(upper_length+length));
   }
   return frame;

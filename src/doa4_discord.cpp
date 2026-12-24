@@ -9,8 +9,9 @@
 #include <string>
 #include <thread>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
+
+#include "doa4_sdk.h"
 
 #if defined(_WIN32)
 #include <windows.h>

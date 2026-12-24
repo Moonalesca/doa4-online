@@ -63,11 +63,16 @@ bool CancelSettledHere(Cancelled c, bool on_completing_thread) {
   return false;
 }
 
-std::vector<Request> Queue::TakeDue(uint32_t frame, uint32_t now_ms, const std::function<bool(uint32_t)>& ready) {
+std::vector<Request> Queue::TakeDue(uint32_t frame, uint32_t now_ms, const std::function<bool(uint32_t)>& ready,
+                                    const std::function<uint32_t(uint32_t)>& held_until) {
   std::vector<Request> due;
   for (Entry& e : q_) {
     if (e.running) continue;
     if (e.r.held != 0) {  // Task 11: the ticket or the clock, never the frame
+      if (held_until) {
+        const uint32_t u = held_until(e.r.held);
+        if (u != 0) e.r.held_until_ms = u;
+      }
       const bool at_limit = int32_t(now_ms - e.r.held_until_ms) >= 0;
       if (!at_limit && !(ready && ready(e.r.held))) continue;
     } else if (!Due(e.r.call_frame, e.r.delay, frame)) {

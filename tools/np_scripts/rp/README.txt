@@ -159,7 +159,7 @@ named exactly np_runs, as the server's own debug-delay check wants, server/inter
 --rp online or without --rp, refused with --rp log or on) makes the driver start a local server for the run and stop it
 after the copies:
   - after every refusal and after the run folders are made, before the first launch:
-    "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev3" (m1-dev3 is the dev and test builds' build id,
+    "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev5" (m1-dev5 is the dev and test builds' build id,
     kBuildId in src/retail/rpo_config.h; --server-build ID, needing --server-run-dir and --rp online (without --rp the
     copies get no DOA4_RP, and a release-option exe would start online against its built-in server), puts ID in its
     place: a pair of a release-option exe, DOA4_RPO_RELEASE, whose kBuildId is DOA4_NETPLAY_VERSION, gives e.g.

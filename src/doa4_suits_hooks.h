@@ -23,6 +23,8 @@ void InstallGuards(const costumes::GuardState& state);
 // characters), read back from the state the hook uses: the start-up log line reports this, so a
 // state that was never installed shows as 0.
 uint32_t InstalledEmptySlots();
+// The installed guard state (null before InstallGuards runs), for read-only consumers such as CPU random costume picking.
+const costumes::GuardState* InstalledGuardState();
 
 // How many shell-pass ("fur") draws were skipped because the costume's .cat had no type-6 block.
 uint64_t FurPassesSkipped();

@@ -34,7 +34,7 @@ sys.path.insert(0, HERE)  # -I leaves the script's folder off the path
 import release_stage  # noqa: E402  (holds_marker, TEST_BUILD_MARKER, RELEASE_MARKER: neither build is bundled here)
 
 TEMPLATES = os.path.join(HERE, "np_bundle")
-BIN_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
+BIN_FILES = release_stage.GAME_FILES
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")  # goes into a batch `for` list and into paths: nothing a shell or batch reads
 
 
@@ -268,11 +268,17 @@ def read_nonempty(path, what):
 
 
 def exe_build_id(bin_dir):
-    """The build id of the exe and the dll beside it, as the game computes it (np_session.cpp BuildId(), line 186):
-    h = XXH3_64bits_withSeed(exe, 0); h = XXH3_64bits_withSeed(rexruntime.dll, h); 16 lowercase hex digits."""
-    h = 0
-    for name in ("dead_or_alive_4.exe", "rexruntime.dll"):
-        h = xxh3_64(read_nonempty(os.path.join(bin_dir, name), name), h)
+    """The build id of the exe and its runtime DLLs beside it, as the game computes it (np_session.cpp ComputeBuildId()):
+    the exe first, then the runtime DLLs sorted by filename (case-insensitive, tie-broken by exact name); XXH3-64 of each
+    file's bytes, then XXH3-64 of '<name>=<16 hex>\\n' for each file (0 mapped to 1); 16 lowercase hex digits."""
+    dlls = sorted(BIN_FILES[1:], key=lambda n: (n.lower(), n))
+    lines = []
+    for name in (BIN_FILES[0], *dlls):
+        file_hash = xxh3_64(read_nonempty(os.path.join(bin_dir, name), name), 0)
+        lines.append(f"{name}={file_hash:016x}\n")
+    h = xxh3_64("".join(lines).encode("utf-8"), 0)
+    if h == 0:
+        h = 1
     return f"{h:016x}"
 
 

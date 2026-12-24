@@ -1360,7 +1360,9 @@ static void TestOutboundQueueFull() {
     }
   };
   std::string e;
-  CHECK(t.Start(LoopCfg(), l.Fn(), &e));
+  net::Config c = LoopCfg();
+  c.direct = false;  // the outbound ring is the route of the switched-off case
+  CHECK(t.Start(c, l.Fn(), &e));
   hold = 1;
   CHECK(WaitForSingleObject(entered, 2000) == WAIT_OBJECT_0);
   int accepted = 0;
@@ -1472,6 +1474,459 @@ static void TestWifi() {
 #endif
 
 // =====================================================================================================
+// Direct GekkoNet I/O on the game thread (np_transport.h, top; np_direct.h). This test's threads are "the game thread".
+// =====================================================================================================
+
+static void SetDirectEnv(const char* value) {  // nullptr = unset
+#if defined(_WIN32)
+  _putenv_s("DOA4_DIRECT_NET", value ? value : "");
+#else
+  if (value) setenv("DOA4_DIRECT_NET", value, 1);
+  else unsetenv("DOA4_DIRECT_NET");
+#endif
+}
+
+// DOA4_DIRECT_NET as a group needs it, put back at its end: the suite itself may be run with the switch set.
+struct DirectEnv {
+  std::string old;
+  bool had = false;
+  explicit DirectEnv(const char* value) {
+    if (const char* v = std::getenv("DOA4_DIRECT_NET")) {
+      had = true;
+      old = v;
+    }
+    SetDirectEnv(value);
+  }
+  ~DirectEnv() { SetDirectEnv(had ? old.c_str() : nullptr); }
+};
+
+// Holds the I/O thread inside on_tick: while it is held, only the game thread can touch the socket.
+struct IoHold {
+  std::atomic<bool> want{false}, in{false};
+  void Tick() {
+    if (!want.load()) return;
+    in = true;
+    while (want.load()) SleepMs(1);
+    in = false;
+  }
+  bool Hold() {
+    want = true;
+    for (int i = 0; i < 2000 && !in.load(); ++i) SleepMs(1);
+    return in.load();
+  }
+  void Release() {
+    want = false;
+    for (int i = 0; i < 2000 && in.load(); ++i) SleepMs(1);
+  }
+  ~IoHold() { want = false; }
+};
+
+// Is there something for the game thread to read on the socket? (gekko_readable, looked at and left as it is.)
+static bool Readable(const net::Transport& t, int ms) {
+#if defined(_WIN32)
+  return t.gekko_readable() != nullptr && WaitForSingleObject(static_cast<HANDLE>(t.gekko_readable()), DWORD(ms)) == WAIT_OBJECT_0;
+#else
+  pollfd w{t.gekko_readable(), POLLIN, 0};
+  return poll(&w, 1, ms) > 0;
+#endif
+}
+static bool ReadableOn(const net::Transport& t) {
+#if defined(_WIN32)
+  return t.gekko_readable() != nullptr;
+#else
+  return t.gekko_readable() >= 0;
+#endif
+}
+
+static bool PopWithin(net::Transport& t, Bytes* out, int ms) {
+  const int64_t until = NowUs() + int64_t(ms) * 1000;
+  do {
+    if (t.PopGekko(out)) return true;
+    SleepMs(1);
+  } while (NowUs() < until);
+  return t.PopGekko(out);
+}
+
+// One kGekko datagram of protocol 1... as the wire has it, built here and not by the encoder.
+static Bytes GekkoFrameByHand(uint32_t token, const Bytes& body) {
+  Bytes d = {'D', 'O', 'A', '4', wire::kProto, uint8_t(wire::Type::kGekko), uint8_t(body.size()), uint8_t(body.size() >> 8)};
+  for (int i = 0; i < 4; ++i) d.push_back(uint8_t(token >> (8 * i)));
+  d.insert(d.end(), body.begin(), body.end());
+  return d;
+}
+
+static void TestSpscInPlace() {
+  Group("spsc, Emplace and PopSwap");
+  Spsc<Bytes, 4> q;
+  Bytes item;
+  CHECK(!q.PopSwap(&item));
+  uint32_t in = 0, out = 0, wrong = 0;
+  for (int lap = 0; lap < 5; ++lap) {
+    for (int i = 0; i < 4; ++i, ++in)
+      CHECK(q.Emplace([&](Bytes& slot) {
+        const Bytes p = Payload(in, 4 + in % 9);
+        slot.assign(p.begin(), p.end());
+      }));
+    bool filled = false;
+    CHECK(!q.Emplace([&](Bytes&) { filled = true; }) && !filled);  // full: refused, the fill not called
+    for (int i = 0; i < 4; ++i, ++out) wrong += q.PopSwap(&item) && item == Payload(out, 4 + out % 9) ? 0 : 1;
+    CHECK(!q.PopSwap(&item));
+  }
+  CHECKF(wrong == 0, "%u of %u items wrong or out of order", wrong, in);
+  // The storage goes round: after one lap with big items, every slot (and the consumer's item) keeps its capacity.
+  const Bytes big(500, 7), small(3, 9);
+  for (int i = 0; i < 12; ++i) {
+    CHECK(q.Emplace([&](Bytes& slot) { slot.assign(big.begin(), big.end()); }));
+    CHECK(q.PopSwap(&item));
+  }
+  int grew = 0;
+  for (int i = 0; i < 12; ++i) {
+    CHECK(q.Emplace([&](Bytes& slot) {
+      grew += slot.capacity() < 500 ? 1 : 0;
+      slot.assign(small.begin(), small.end());
+    }));
+    CHECK(q.PopSwap(&item) && item == small);
+  }
+  CHECKF(grew == 0, "%d of 12 slots had lost their storage", grew);
+}
+
+// Every way to switch it: what is on the wire, what arrives, and which route carried it.
+static void TestDirectSwitch() {
+  Group("direct I/O, the switch: the same wire bytes and deliveries on both routes");
+  struct Row {
+    const char* name;
+    const char* env;
+    bool config;
+    const char* sim;
+    std::vector<uint32_t> sim_drop;
+    bool on;
+  };
+  const Row rows[] = {
+      {"default", nullptr, true, "", {}, true},          {"DOA4_DIRECT_NET=1", "1", true, "", {}, true},
+      {"DOA4_DIRECT_NET=0", "0", true, "", {}, false},   {"Config::direct false", nullptr, false, "", {}, false},
+      {"sim 0,0,0", nullptr, true, "0,0,0", {}, false},  {"sim_drop 900", nullptr, true, "", {900}, false},
+  };
+  for (const Row& r : rows) {
+    DirectEnv env(r.env);
+    LogSink l;
+    net::Transport t;
+    net::Config c = LoopCfg();
+    c.direct = r.config;
+    c.sim = r.sim;
+    c.sim_drop = r.sim_drop;
+    std::string e;
+    CHECKF(!ReadableOn(t), "%s: gekko_readable before Start", r.name);
+    CHECKF(t.Start(c, l.Fn(), &e), "%s: start: %s", r.name, e.c_str());
+    Udp peer;
+    CHECK(peer.ok());
+    t.SetPeer(Loop(peer.port), kToken);
+    CHECKF(ReadableOn(t) == r.on, "%s: gekko_readable says on=%d", r.name, int(ReadableOn(t)));
+    Bytes got;
+    uint16_t from = 0;
+    for (size_t len : {size_t(4), size_t(60), size_t(1388)}) {
+      const Bytes p = Payload(uint32_t(len), len);
+      CHECK(t.PushGekko(std::span<const uint8_t>(p)));  // both overloads
+      CHECKF(peer.Recv(1000, &got, &from) && got == GekkoFrameByHand(kToken, p) && from == t.port(), "%s: %zu-byte payload on the wire",
+             r.name, len);
+      CHECK(t.PushGekko(Bytes(p)));
+      CHECKF(peer.Recv(1000, &got) && got == GekkoFrameByHand(kToken, p), "%s: %zu-byte payload on the wire (vector)", r.name, len);
+    }
+    CHECK(t.PushGekko(Payload(1, 1389)));  // too long for a datagram: accepted and discarded
+    CHECKF(!peer.Recv(60, &got), "%s: a 1,389-byte payload put %zu bytes on the wire", r.name, got.size());
+    for (uint32_t i = 0; i < 20; ++i) peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(i, 8 + i)));
+    for (uint32_t i = 0; i < 20; ++i) CHECKF(PopWithin(t, &got, 1000) && got == Payload(i, 8 + i), "%s: payload %u received", r.name, i);
+    t.ClearPeer();
+    CHECK(t.PushGekko(Payload(2, 8)));  // no peer: accepted and discarded
+    CHECKF(!peer.Recv(60, &got), "%s: a payload without a peer put %zu bytes on the wire", r.name, got.size());
+    const net::Stats s = t.stats();
+    CHECKF(s.direct_sent == (r.on ? 6u : 0u), "%s: direct_sent %u", r.name, s.direct_sent);
+    if (!r.on) CHECKF(s.direct_received == 0, "%s: direct_received %u", r.name, s.direct_received);
+    CHECK(s.queue_full == 0 && s.wrong_thread == 0 && SumDropped(s) == 0);
+    CHECKF(l.CountExact(std::string("[doa4][NET] direct GekkoNet I/O on the game thread: ") + (r.on ? "on" : "off")) == 1,
+           "%s: the log line", r.name);
+    t.Stop();
+    CHECK(!ReadableOn(t));
+  }
+}
+
+// With the I/O thread held, the game thread sends, is woken and receives alone, with the same filter; what is not a
+// kGekko packet waits for the I/O thread and is handled there, in order.
+static void TestDirectWithoutIoThread() {
+  Group("direct I/O, the I/O thread held: send, wake, receive, filter, hand-over");
+  DirectEnv env(nullptr);
+  LogSink l;
+  IoHold io;
+  std::mutex mu;
+  std::vector<uint32_t> pings;   // on_packet: the kPing bodies, in order
+  std::vector<uint8_t> carrier;  // on_carrier: each datagram's last byte
+  std::set<std::thread::id> threads;
+  std::atomic<bool> tid_set{false};
+  std::thread::id io_id;
+  net::Transport t;
+  t.on_tick = [&](uint32_t) {
+    if (!tid_set.load()) {
+      io_id = std::this_thread::get_id();
+      tid_set = true;
+    }
+    io.Tick();
+  };
+  t.on_packet = [&](const rules::Endpoint&, const wire::Packet& p) {
+    std::lock_guard<std::mutex> lock(mu);
+    pings.push_back(SeqOf(Bytes(p.body.begin(), p.body.end())));
+    threads.insert(std::this_thread::get_id());
+  };
+  t.on_carrier = [&](const rules::Endpoint&, std::span<const uint8_t> d) {
+    std::lock_guard<std::mutex> lock(mu);
+    carrier.push_back(d.back());
+    threads.insert(std::this_thread::get_id());
+  };
+  std::string e;
+  CHECKF(t.Start(LoopCfg(), l.Fn(), &e), "start: %s", e.c_str());
+  Udp peer, third;
+  CHECK(peer.ok() && third.ok());
+  CHECK(io.Hold());
+  Bytes got;
+  while (t.PopGekko(&got)) {
+  }
+  CHECK(!Readable(t, 0));
+
+  // Send.
+  t.SetPeer(Loop(peer.port), kToken);
+  CHECK(t.PushGekko(Payload(5, 30)));
+  CHECKF(peer.Recv(1000, &got) && got == GekkoFrameByHand(kToken, Payload(5, 30)), "a direct send needed the I/O thread");
+
+  // Wake and receive; afterwards nothing is readable (a waiter does not spin).
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(6, 30)));
+  CHECKF(Readable(t, 1000), "the socket did not end the wait");
+  CHECKF(t.PopGekko(&got) && got == Payload(6, 30), "a direct receive needed the I/O thread");
+  CHECK(!t.PopGekko(&got));
+  CHECKF(!Readable(t, 0), "still readable after everything was read");
+  // Two queued, one taken: still readable (the next wait must not sleep over the second).
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(7, 30)));
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(8, 30)));
+  SleepMs(20);
+  CHECK(t.PopGekko(&got) && got == Payload(7, 30));
+  CHECKF(Readable(t, 0), "not readable with a second datagram queued");
+  CHECK(t.PopGekko(&got) && got == Payload(8, 30) && !t.PopGekko(&got));
+
+  // The filter: another source, a wrong token; then no peer. None is delivered, each is counted as ever.
+  third.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(9, 30)));
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken + 1, Payload(10, 30)));
+  SleepMs(20);
+  CHECK(!t.PopGekko(&got));
+  net::Stats s = t.stats();
+  CHECKF(s.dropped[size_t(wire::Drop::kSource)] == 1 && s.dropped[size_t(wire::Drop::kToken)] == 1 && SumDropped(s) == 2,
+         "kSource %u, kToken %u, all %u", s.dropped[size_t(wire::Drop::kSource)], s.dropped[size_t(wire::Drop::kToken)], SumDropped(s));
+  t.ClearPeer();
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(11, 30)));
+  SleepMs(20);
+  CHECK(!t.PopGekko(&got) && t.stats().gekko_early == 1 && SumDropped(t.stats()) == 2);
+  t.SetPeer(Loop(peer.port), kToken);
+  const uint32_t direct_before = t.stats().direct_received;
+  CHECKF(direct_before == 3, "direct_received %u", direct_before);
+
+  // Hand-over: 20 pings, a carrier datagram and garbage, then a payload. The payload is taken past them; they are not
+  // handled on this thread.
+  for (uint32_t i = 0; i < 20; ++i) third.SendTo(t.port(), wire::Encode(wire::Type::kPing, 0, Payload(i, 4)));
+  third.SendTo(t.port(), Bytes{0x44, 0x34, 0x52, 0x4D, 1, 77});
+  third.SendTo(t.port(), Bytes(40, 0xEE));
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(12, 30)));
+  SleepMs(20);
+  CHECKF(t.PopGekko(&got) && got == Payload(12, 30), "the payload behind 22 other datagrams");
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    CHECKF(pings.empty() && carrier.empty(), "%zu pings and %zu carrier datagrams were handled with the I/O thread held", pings.size(),
+           carrier.size());
+  }
+  CHECK(SumDropped(t.stats()) == 2);  // nor is the garbage counted yet
+
+  // More than the hand-over queue holds: the game thread stops reading, and nothing is lost for it.
+  for (uint32_t i = 20; i < 420; ++i) third.SendTo(t.port(), wire::Encode(wire::Type::kPing, 0, Payload(i, 4)));
+  peer.SendTo(t.port(), GekkoFrameByHand(kToken, Payload(13, 30)));
+  SleepMs(50);
+  int none = 0;
+  for (int i = 0; i < 20; ++i) none += t.PopGekko(&got) ? 0 : 1;
+  CHECKF(none == 20, "a payload behind 400 pings came through a full hand-over queue");
+  io.Release();
+  CHECKF(PopWithin(t, &got, 2000) && got == Payload(13, 30), "the payload behind 400 pings");
+  SleepMs(50);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    uint32_t wrong = 0;
+    for (size_t i = 0; i < pings.size(); ++i) wrong += pings[i] == i ? 0 : 1;
+    CHECKF(pings.size() == 420 && wrong == 0, "%zu of 420 pings, %u out of order", pings.size(), wrong);
+    CHECK(carrier == std::vector<uint8_t>({77}));
+    CHECKF(threads.size() == 1 && *threads.begin() == io_id, "callbacks ran on %zu threads, or not on the I/O thread", threads.size());
+  }
+  s = t.stats();
+  CHECKF(s.dropped[size_t(wire::Drop::kMagic)] == 1 && SumDropped(s) == 3, "kMagic %u, all %u", s.dropped[size_t(wire::Drop::kMagic)],
+         SumDropped(s));
+  CHECK(s.wrong_thread == 0);
+  t.Stop();
+}
+
+// Both sides' game threads send and receive at full speed while their I/O threads read the same sockets: every payload
+// once and in order. A window keeps the sockets' buffers from being what loses them. Lobby traffic runs beside it.
+static void TestDirectStress() {
+  Group("direct I/O, both readers at once: order, no loss, no repeat");
+  DirectEnv env(nullptr);
+  Pair p;
+  CHECK(p.Start(LoopCfg(), LoopCfg()));
+  p.a.SetPeer(Loop(p.b.port()), kToken);
+  p.b.SetPeer(Loop(p.a.port()), kToken);
+  constexpr uint32_t kN = 60000, kWindow = 200;
+  std::atomic<uint32_t> got_a{0}, got_b{0};
+  std::atomic<uint32_t> wrong{0}, refused{0};
+  std::atomic<bool> over{false};
+  auto side = [&](net::Transport& t, std::atomic<uint32_t>& mine, std::atomic<uint32_t>& theirs) {
+    const int64_t until = NowUs() + 40'000'000;
+    uint32_t sent = 0;
+    Bytes b;
+    while ((sent < kN || mine.load() < kN) && NowUs() < until) {
+      // bursts of one to seven, so that the socket is empty, has one and has several when the two readers meet
+      for (uint32_t i = 0; i < 1 + sent % 7 && sent < kN && sent - theirs.load() < kWindow; ++i, ++sent) {
+        const Bytes p2 = Payload(sent, 4 + sent % 50);
+        if (!t.PushGekko(std::span<const uint8_t>(p2))) ++refused;
+      }
+      while (t.PopGekko(&b)) {
+        const uint32_t next = mine.load();
+        if (b != Payload(next, 4 + next % 50)) ++wrong;
+        mine = next + 1;
+      }
+    }
+  };
+  std::thread ta([&] { side(p.a, got_a, got_b); });
+  std::thread tb([&] { side(p.b, got_b, got_a); });
+  uint32_t lobby_sent = 0;
+  std::thread tl([&] {
+    Udp u;
+    while (!over.load()) {
+      u.SendTo(p.b.port(), wire::Encode(wire::Type::kPing, 0, Payload(lobby_sent, 4)));
+      ++lobby_sent;
+      SleepMs(1);
+    }
+  });
+  ta.join();
+  tb.join();
+  over = true;
+  tl.join();
+  SleepMs(50);
+  const net::Stats sa = p.a.stats(), sb = p.b.stats();
+  std::printf("info: direct stress: A got %u, B got %u of %u; read by the game thread %u|%u; %u lobby datagrams\n", got_a.load(),
+              got_b.load(), kN, sa.direct_received, sb.direct_received, lobby_sent);
+  CHECKF(got_a.load() == kN && got_b.load() == kN && wrong.load() == 0, "A %u, B %u of %u; %u wrong or out of order", got_a.load(),
+         got_b.load(), kN, wrong.load());
+  CHECK(refused.load() == 0 && sa.direct_sent == kN && sb.direct_sent == kN);
+  CHECK(sa.queue_full == 0 && sb.queue_full == 0 && SumDropped(sa) == 0 && SumDropped(sb) == 0);
+  // Both readers took part, or this run showed nothing about the two of them.
+  CHECKF(sb.direct_received > 0 && sb.direct_received < kN && sa.direct_received > 0 && sa.direct_received < kN,
+         "read by the game thread: A %u, B %u of %u", sa.direct_received, sb.direct_received, kN);
+  CHECKF(uint32_t(p.b_packets.load()) == lobby_sent, "%d of %u lobby datagrams reached on_packet", p.b_packets.load(), lobby_sent);
+}
+
+// The lobby's thread switches the peer while the game thread sends: each datagram carries the token that belongs to the
+// peer it went to (a torn read would pair one's address with the other's token).
+static void TestDirectPeerSwitch() {
+  Group("direct I/O, the peer switched while the game thread sends");
+  DirectEnv env(nullptr);
+  LogSink l;
+  net::Transport t;
+  std::string e;
+  CHECKF(t.Start(LoopCfg(), l.Fn(), &e), "start: %s", e.c_str());
+  Udp r1, r2;
+  CHECK(r1.ok() && r2.ok());
+  constexpr uint32_t k1 = 0x11111111u, k2 = 0x22222222u;
+  t.SetPeer(Loop(r1.port), k1);
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> switches{0};
+  std::thread sw([&] {
+    while (!stop.load()) {
+      t.SetPeer(Loop(r2.port), k2);
+      t.ClearPeer();
+      t.SetPeer(Loop(r1.port), k1);
+      ++switches;
+    }
+  });
+  uint32_t n1 = 0, n2 = 0, torn = 0;
+  auto drain = [&](const Udp& u, uint32_t token, uint32_t* n) {
+    Bytes d;
+    while (u.Recv(0, &d)) {
+      wire::Packet pk;
+      if (wire::Decode(d, &pk) != wire::Drop::kNone || pk.token != token) ++torn;
+      ++*n;
+    }
+  };
+  constexpr uint32_t kN = 20000;
+  for (uint32_t i = 0; i < kN; ++i) {
+    t.PushGekko(Payload(i, 12));
+    if (i % 64 == 0) {
+      drain(r1, k1, &n1);
+      drain(r2, k2, &n2);
+    }
+  }
+  stop = true;
+  sw.join();
+  SleepMs(20);
+  drain(r1, k1, &n1);
+  drain(r2, k2, &n2);
+  const uint32_t sent = t.stats().direct_sent;
+  std::printf("info: peer switch: %u switches, %u + %u received, %u sent of %u\n", switches.load(), n1, n2, sent, kN);
+  CHECKF(torn == 0, "%u datagrams had the other peer's token", torn);
+  CHECKF(n1 > 0 && n2 > 0 && n1 + n2 == sent && sent <= kN, "%u + %u received, %u sent", n1, n2, sent);
+  t.Stop();
+}
+
+// Stop on another thread while the game thread is inside the calls: they never touch a closed socket, and afterwards
+// they behave as with the switch off (the rings).
+static void TestDirectStop() {
+  Group("direct I/O, Stop while the game thread sends, receives and waits");
+  DirectEnv env(nullptr);
+  int64_t worst = 0;
+  uint32_t stray = 0, late = 0;
+  for (int round = 0; round < 40; ++round) {
+    LogSink l;
+    net::Transport t;
+    std::string e;
+    CHECKF(t.Start(LoopCfg(), l.Fn(), &e), "start: %s", e.c_str());
+    const uint16_t port = t.port();
+    Udp peer;
+    t.SetPeer(Loop(peer.port), kToken);
+    std::atomic<bool> quit{false}, stopped{false};
+    std::atomic<uint32_t> after_stop{0};
+    std::thread game([&] {
+      Bytes b;
+      for (uint32_t i = 0; !quit.load(); ++i) {
+        const bool was = stopped.load();
+        t.PushGekko(Payload(i, 12));
+        t.PopGekko(&b);
+        Readable(t, 0);
+        if (was) ++after_stop;
+      }
+    });
+    for (int i = 0; i < 1 + round % 5; ++i) {
+      peer.SendTo(port, GekkoFrameByHand(kToken, Payload(uint32_t(i), 12)));
+      SleepMs(1);
+    }
+    const int64_t s0 = NowUs();
+    t.Stop();
+    worst = std::max(worst, NowUs() - s0);
+    const uint32_t sent = t.stats().direct_sent;
+    stopped = true;
+    for (int i = 0; i < 500 && after_stop.load() < 100; ++i) SleepMs(1);
+    late += after_stop.load() < 100 ? 1 : 0;
+    quit = true;
+    game.join();
+    stray += t.stats().direct_sent - sent;
+    Udp again(port);
+    CHECKF(again.ok(), "round %d: 127.0.0.1:%u could not be bound after Stop", round, port);
+  }
+  std::printf("info: direct stop: the slowest of 40 Stops took %.3f ms\n", worst / 1000.0);
+  CHECKF(worst <= 200'000, "Stop took %.1f ms (expected <= 200)", worst / 1000.0);
+  CHECKF(stray == 0, "%u direct sends after Stop returned", stray);
+  CHECKF(late == 0, "in %u rounds the game thread did not go on after Stop", late);
+}
+
+// =====================================================================================================
 // Stop
 // =====================================================================================================
 
@@ -1543,6 +1998,12 @@ int main(int argc, char** argv) {
   TestExclusiveBind();
   TestOutboundQueueFull();
   TestNoLogAfterStop();
+  TestSpscInPlace();
+  TestDirectSwitch();
+  TestDirectWithoutIoThread();
+  TestDirectStress();
+  TestDirectPeerSwitch();
+  TestDirectStop();
   TestStop();
   TestWifi();  // last: once wlanapi.dll is loaded it stays loaded
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

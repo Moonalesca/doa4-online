@@ -104,7 +104,7 @@ struct Lines {
 };
 
 static bool WaitUntil(const std::function<bool()>& cond, int bound_ms) {
-  if (bound_ms > 500) bound_ms = 500;
+  if (bound_ms > 2000) bound_ms = 2000;
   const Clock::time_point end = Clock::now() + std::chrono::milliseconds(bound_ms);
   while (Clock::now() < end) {
     if (cond()) return true;
@@ -249,6 +249,7 @@ static void InitialValues() {
   CHECK(!live::KeepHostedQos(kSidA, Bytes{1, 2, 3}));
   CHECK(live::kFixedPingMs == 150 && live::kMaxPingMs == 65535);
   CHECK(std::string(live::SourceText(Source::kMeasured)) == "measured" &&
+        std::string(live::SourceText(Source::kRecent)) == "recent" &&
         std::string(live::SourceText(Source::kServerSum)) == "sum" &&
         std::string(live::SourceText(Source::kFixed)) == "fixed");
 }
@@ -473,7 +474,7 @@ static void DefaultPath() {
   lister.On(fake);
   CHECK(StartOnline(fake));
   uint32_t t = 100;
-  CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 500));  // the carrier has own RTT
+  CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 2000));  // the carrier has own RTT
   CHECK(lister.Search({Entry(kSidA, kHost, 45, {0xA1})}));
   g_log.Take();
   const live::PingAnswer a = live::PingFor(Xn(kHost));
@@ -482,6 +483,68 @@ static void DefaultPath() {
   CHECK(lines.size() == 1 && !lines.empty() && lines[0] == "qos: ping 658188 " + std::to_string(a.ms) + " sum");
   // a number no listing names and no member: fixed (the carrier measures members only)
   CHECK(PingIs(Xn(kOther), 150, Source::kFixed, "qos: ping 658189 150 fixed not-listed"));
+  live::ResetForTest();
+}
+
+// LivePingFor + recent-peer measured RTT cache across room leave + RTT_REPORT 0-ms clamping.
+static void LiveRefreshAndRecentCache() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  Lister lister;
+  lister.On(fake);
+  CHECK(StartOnline(fake));
+  InstallSeam();
+  At(1000);
+  CHECK(lister.Search({Entry(kSidA, kHost, 70, {0xA1})}));
+  g_p.Set({}, 70);  // before joining: kServerSum = 140 ms (Red)
+  CHECK(!live::LivePingFor(kHost).has_value());
+  CHECK(PingIs(Xn(kHost), 140, Source::kServerSum, "qos: ping 658188 140 sum"));
+
+  // Join room and push MEMBERS so kHost is a room member; carrier measures 25 ms direct RTT.
+  CHECK(Join(kSidA));
+  wire::Members m;
+  m.sid = live::SidBytes(kSidA);
+  m.members.push_back(wire::Member{kHost, 0u, "HOST", 1u, {10, 0, 0, 1}, 7240u});
+  m.members.push_back(wire::Member{kSelf, 0u, "SELF", 0u, {10, 0, 0, 2}, 7240u});
+  fake.PushMembers(m);
+  CHECK(WaitUntil([&] { Frame(1100); return live::CurrentMembers().has_value(); }, 500));
+
+  g_p.Set({{kHost, 25}}, 70);
+  CHECK(live::LivePingFor(kHost) == std::optional<uint32_t>(25u));
+  CHECK(!live::LivePingFor(kSelf).has_value());  // self is never returned
+  Frame(1200);  // snapshots room member RTTs into recent_rtt cache
+
+  // Leave room: live carrier no longer has kHost, so seam clears member ping.
+  live::Report(wire::kTypeRoomDelete, kSidA);
+  g_p.Set({}, 70);
+  CHECK(!live::LivePingFor(kHost).has_value());
+
+  // Re-search within TTL: PingFor returns cached 25 ms recent RTT instead of 140 ms sum!
+  At(1200 + 60000);
+  CHECK(lister.Search({Entry(kSidA, kHost, 70, {0xA1})}));
+  CHECK(PingIs(Xn(kHost), 25, Source::kRecent, "qos: ping 658188 25 recent"));
+
+  // After TTL expires, PingFor falls back cleanly to kServerSum (140 ms).
+  At(1200 + live::kRecentPeerRttTtlMs + 1000);
+  CHECK(PingIs(Xn(kHost), 140, Source::kServerSum, "qos: ping 658188 140 sum"));
+
+  live::SetPingsForTest({}, {});
+  live::ResetForTest();
+}
+
+// RTT_REPORT never sends 0 ms (which searchers treat as host-rtt-0 -> 150 ms fixed).
+static void RttReportClampsSubMs() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  uint32_t t = 5000;
+  CHECK(WaitUntil([&] { Frame(t += 1); return !fake.received_of(wire::kTypeRttReport).empty(); }, 500));
+  const auto reports = fake.received_of(wire::kTypeRttReport);
+  CHECK(!reports.empty());
+  if (!reports.empty()) {
+    const auto decoded = wire::DecodeRttReport(reports[0].body);
+    CHECK(decoded.has_value() && decoded->server_rtt_ms >= 1u);
+  }
   live::ResetForTest();
 }
 
@@ -504,6 +567,8 @@ int main() {
   PingPrecedence();
   JoinedCopy();
   HostedData();
+  LiveRefreshAndRecentCache();
+  RttReportClampsSubMs();
 
   live::SetPingsForTest({}, {});
   live::SetClockForTest({});

@@ -1,4 +1,4 @@
-// Host test for the DOA ONLINE binary v1 Costume Catalog codec and remote-pick resolution engine
+// Host test for the DOA ONLINE binary v2 Costume Catalog codec and remote-pick resolution engine
 // (src/retail/rpo_catalog.h, src/retail/rpo_catalog.cpp). Built and run by run_rpo_catalog_test.bat.
 // Pure: standard library only, no file, no socket, no thread.
 
@@ -49,7 +49,7 @@ cat::CatalogEntry MakeRetailAdd(uint8_t c, uint8_t costume, uint8_t first_model,
 }
 
 cat::CatalogEntry MakeCustomAppended(uint8_t c, uint8_t costume, uint8_t first_model, uint8_t u, uint8_t r,
-                                     uint8_t id_seed) {
+                                     uint8_t id_seed, uint8_t default_row = 0) {
   cat::CatalogEntry e;
   e.character = c;
   e.kind = cat::EntryKind::kCustomAppended;
@@ -57,6 +57,7 @@ cat::CatalogEntry MakeCustomAppended(uint8_t c, uint8_t costume, uint8_t first_m
   e.first_model = first_model;
   e.underwear = u;
   e.rows = r;
+  e.default_row = default_row;
   e.identity = MakeId(id_seed);
   return e;
 }
@@ -85,18 +86,18 @@ cat::LocalStartupFacts DefaultFacts() {
 
 // ---- 1. Round-trip empty and populated ----
 void test_roundtrip_empty_and_populated() {
-  CHECK(cat::kCatalogVersion == 1);
+  CHECK(cat::kCatalogVersion == 2);
   CHECK(cat::kMaxCatalogBytes == 32768);
   CHECK(cat::kHelenaChar == 7);
   CHECK(cat::kKokoroChar == 10);
   CHECK(cat::kChristieChar == 20);
   CHECK(cat::kAlpha152Char == 16);
 
-  {  // Empty catalog encodes to exact 2-byte header {1, 0} and decodes back to empty.
+  {  // Empty catalog encodes to exact 2-byte header {2, 0} and decodes back to empty.
     const cat::Catalog empty;
     const std::vector<uint8_t> wire = cat::Encode(empty);
     CHECK(wire.size() == 2);
-    CHECK(wire[0] == 1 && wire[1] == 0);
+    CHECK(wire[0] == 2 && wire[1] == 0);
     const std::optional<cat::Catalog> decoded = cat::Decode(wire);
     CHECK(decoded.has_value() && decoded->entries.empty() && *decoded == empty);
   }
@@ -105,9 +106,9 @@ void test_roundtrip_empty_and_populated() {
     cat::Catalog src;
     src.entries.push_back(MakeCustomReplaced(0, 1, 20, 11));
     src.entries.push_back(MakeCustomAppended(0, 8, 21, 1, 1, 12));
-    src.entries.push_back(MakeCustomAppended(0, 254, 191, 4, 16, 13));  // 191 + 4*16 = 255 exact boundary
+    src.entries.push_back(MakeCustomAppended(0, 254, 191, 4, 16, 13, 15));  // 191 + 4*16 = 255 exact boundary
     src.entries.push_back(MakeRetailAdd(cat::kHelenaChar, 8, 9, 9));
-    src.entries.push_back(MakeCustomAppended(cat::kHelenaChar, 9, 30, 3, 5, 14));
+    src.entries.push_back(MakeCustomAppended(cat::kHelenaChar, 9, 30, 3, 5, 14, 2));
     src.entries.push_back(MakeRetailAdd(cat::kKokoroChar, 9, 11, 11));
     src.entries.push_back(MakeRetailAdd(cat::kChristieChar, 7, 8, 8));
     src.entries.push_back(MakeCustomAppended(24, 5, 18, 2, 1, 15));
@@ -117,7 +118,7 @@ void test_roundtrip_empty_and_populated() {
     // header(2) + 5 char headers (5*2 = 10)
     // + 5 custom entries (5 * 25 = 125) + 3 retail additions (3 * 6 = 18) = 155 bytes
     CHECK(wire.size() == 155);
-    CHECK(wire[0] == 1 && wire[1] == 5);
+    CHECK(wire[0] == 2 && wire[1] == 5);
     CHECK(wire[2] == 0 && wire[3] == 3);  // char 0, 3 entries
 
     const std::optional<cat::Catalog> decoded = cat::Decode(wire);
@@ -209,11 +210,12 @@ void test_roundtrip_empty_and_populated() {
 }
 
 // Helper to build a single-char raw wire payload with one entry.
+// Note: `packed_kind` carries kind in bits 0..1, reserved bits 2..3, and default_row in bits 4..7.
 std::vector<uint8_t> RawSingleEntry(uint8_t version, uint8_t char_count, uint8_t char_id, uint8_t entry_count,
-                                    uint8_t kind, uint8_t costume, uint8_t first_model, uint8_t u, uint8_t r,
+                                    uint8_t packed_kind, uint8_t costume, uint8_t first_model, uint8_t u, uint8_t r,
                                     uint8_t tail_byte) {
-  std::vector<uint8_t> b = {version, char_count, char_id, entry_count, kind, costume, first_model, u, r};
-  if (kind == 0) {
+  std::vector<uint8_t> b = {version, char_count, char_id, entry_count, packed_kind, costume, first_model, u, r};
+  if ((packed_kind & 0x03u) == 0) {
     b.push_back(tail_byte);
   } else {
     for (int i = 0; i < 20; ++i) b.push_back(uint8_t(tail_byte + i));
@@ -226,29 +228,30 @@ void test_decode_rejects_hostile_inputs() {
   // Empty and 1-byte inputs
   CHECK(!cat::Decode(std::span<const uint8_t>{}).has_value());
   {
-    const std::array<uint8_t, 1> one = {1};
+    const std::array<uint8_t, 1> one = {2};
     CHECK(!cat::Decode(one).has_value());
   }
 
-  // Wrong versions
-  for (uint8_t v : {uint8_t(0), uint8_t(2), uint8_t(255)}) {
+  // Wrong versions (including stale v1 payloads!)
+  for (uint8_t v : {uint8_t(0), uint8_t(1), uint8_t(3), uint8_t(255)}) {
     const std::array<uint8_t, 2> hdr = {v, 0};
     CHECK(!cat::Decode(hdr).has_value());
   }
+  CHECK(!cat::Decode(RawSingleEntry(1, 1, 3, 1, 1, 8, 20, 1, 1, 0x42)).has_value());
 
   // char_count > 25
   {
-    const std::array<uint8_t, 2> hdr = {1, 26};
+    const std::array<uint8_t, 2> hdr = {2, 26};
     CHECK(!cat::Decode(hdr).has_value());
   }
 
   // Trailing bytes on empty and populated catalogs
   {
-    const std::array<uint8_t, 3> extra_empty = {1, 0, 0};
+    const std::array<uint8_t, 3> extra_empty = {2, 0, 0};
     CHECK(!cat::Decode(extra_empty).has_value());
   }
   {
-    auto valid = RawSingleEntry(1, 1, 3, 1, 1, 8, 20, 1, 1, 0x42);
+    auto valid = RawSingleEntry(2, 1, 3, 1, 1, 8, 20, 1, 1, 0x42);
     CHECK(cat::Decode(valid).has_value());
     valid.push_back(0x00);
     CHECK(!cat::Decode(valid).has_value());
@@ -258,7 +261,7 @@ void test_decode_rejects_hostile_inputs() {
   {
     cat::Catalog c;
     c.entries.push_back(MakeRetailAdd(7, 8, 9, 9));
-    c.entries.push_back(MakeCustomAppended(7, 9, 20, 2, 3, 77));
+    c.entries.push_back(MakeCustomAppended(7, 9, 20, 2, 3, 77, 2));
     c.entries.push_back(MakeCustomReplaced(12, 1, 25, 88));
     const std::vector<uint8_t> full = cat::Encode(c);
     CHECK(!full.empty());
@@ -272,50 +275,50 @@ void test_decode_rejects_hostile_inputs() {
   }
 
   // charId >= 25
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 25, 1, 1, 8, 20, 1, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 255, 1, 1, 8, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 25, 1, 1, 8, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 255, 1, 1, 8, 20, 1, 1, 1)).has_value());
 
   // entry_count == 0
   {
-    const std::array<uint8_t, 4> zero_entries = {1, 1, 0, 0};
+    const std::array<uint8_t, 4> zero_entries = {2, 1, 0, 0};
     CHECK(!cat::Decode(zero_entries).has_value());
   }
 
   // Invalid kind (3, 255)
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 3, 8, 20, 1, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 255, 8, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 3, 8, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 255, 8, 20, 1, 1, 1)).has_value());
 
   // costume_index == 255 and first_model == 255
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 255, 20, 1, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 255, 1, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 0, 255, 10, 1, 1, 10)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 0, 8, 255, 1, 1, 10)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 255, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 255, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 0, 255, 10, 1, 1, 10)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 0, 8, 255, 1, 1, 10)).has_value());
 
   // underwear == 0 / 5 and rows == 0 / 17
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 20, 0, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 20, 5, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 20, 1, 0, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 20, 1, 17, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 20, 0, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 20, 5, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 20, 1, 0, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 20, 1, 17, 1)).has_value());
 
   // kind == 0 requires U==1, R==1, retail_model < 255
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 7, 1, 0, 8, 9, 2, 1, 9)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 7, 1, 0, 8, 9, 1, 2, 9)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 7, 1, 0, 8, 9, 1, 1, 255)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, 0, 8, 9, 2, 1, 9)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, 0, 8, 9, 1, 2, 9)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, 0, 8, 9, 1, 1, 255)).has_value());
 
   // kind == 2 requires U==1, R==1
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 7, 1, 2, 1, 20, 2, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 7, 1, 2, 1, 20, 1, 2, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, 2, 1, 20, 2, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, 2, 1, 20, 1, 2, 1)).has_value());
 
   // first_model + U * R > 255 (192 + 64 = 256, 254 + 2 = 256, 250 + 6 = 256)
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 192, 4, 16, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 254, 2, 1, 1)).has_value());
-  CHECK(!cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 250, 2, 3, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 192, 4, 16, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 254, 2, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 250, 2, 3, 1)).has_value());
   // Exact boundary 191 + 64 = 255 passes
-  CHECK(cat::Decode(RawSingleEntry(1, 1, 0, 1, 1, 8, 191, 4, 16, 1)).has_value());
+  CHECK(cat::Decode(RawSingleEntry(2, 1, 0, 1, 1, 8, 191, 4, 16, 1)).has_value());
 
   // Duplicate costume_index within same charId
   {
-    std::vector<uint8_t> wire = {1, 1, 5, 2};
+    std::vector<uint8_t> wire = {2, 1, 5, 2};
     // entry 1: kind=0, costume=8, first_model=9, U=1, R=1, retail_model=9
     wire.insert(wire.end(), {0, 8, 9, 1, 1, 9});
     // entry 2: kind=0, costume=8 (duplicate!), first_model=10, U=1, R=1, retail_model=10
@@ -325,7 +328,7 @@ void test_decode_rejects_hostile_inputs() {
 
   // Overlapping model ranges within same charId (both forward and reverse order)
   {
-    std::vector<uint8_t> wire = {1, 1, 5, 2};
+    std::vector<uint8_t> wire = {2, 1, 5, 2};
     wire.insert(wire.end(), {1, 8, 20, 2, 3});  // [20, 26)
     for (int i = 0; i < 20; ++i) wire.push_back(uint8_t(i + 1));
     wire.insert(wire.end(), {1, 9, 25, 1, 2});  // [25, 27) overlaps at 25
@@ -333,7 +336,7 @@ void test_decode_rejects_hostile_inputs() {
     CHECK(!cat::Decode(wire).has_value());
   }
   {
-    std::vector<uint8_t> wire = {1, 1, 5, 2};
+    std::vector<uint8_t> wire = {2, 1, 5, 2};
     wire.insert(wire.end(), {1, 9, 25, 1, 2});  // [25, 27)
     for (int i = 0; i < 20; ++i) wire.push_back(uint8_t(i + 30));
     wire.insert(wire.end(), {1, 8, 20, 2, 3});  // [20, 26) overlaps at 25
@@ -343,7 +346,7 @@ void test_decode_rejects_hostile_inputs() {
 
   // Unsorted charId (char 5 then char 3)
   {
-    std::vector<uint8_t> wire = {1, 2};
+    std::vector<uint8_t> wire = {2, 2};
     wire.insert(wire.end(), {5, 1, 0, 8, 9, 1, 1, 9});
     wire.insert(wire.end(), {3, 1, 0, 8, 9, 1, 1, 9});
     CHECK(!cat::Decode(wire).has_value());
@@ -351,7 +354,7 @@ void test_decode_rejects_hostile_inputs() {
 
   // Duplicate charId (char 5 then char 5)
   {
-    std::vector<uint8_t> wire = {1, 2};
+    std::vector<uint8_t> wire = {2, 2};
     wire.insert(wire.end(), {5, 1, 0, 8, 9, 1, 1, 9});
     wire.insert(wire.end(), {5, 1, 0, 9, 10, 1, 1, 10});
     CHECK(!cat::Decode(wire).has_value());
@@ -360,7 +363,7 @@ void test_decode_rejects_hostile_inputs() {
   // Payload > kMaxCatalogBytes (32768) rejected even if structurally valid
   {
     // 7 chars * (2 + 200 * 25) + 2 = 35016 bytes > 32768
-    std::vector<uint8_t> huge = {1, 7};
+    std::vector<uint8_t> huge = {2, 7};
     for (uint8_t c = 0; c < 7; ++c) {
       huge.push_back(c);
       huge.push_back(200);
@@ -758,6 +761,92 @@ void test_resolve_remote_costume_viewer_has_replaced_slot() {
   CHECK(!cat::ResolveRemoteCostume(uncaptured_local, &vanilla_peer, 2, 1, 0).has_value());
 }
 
+// ---- 9. Catalog v2 default_row packing, validation & LocalIndex symmetry ----
+void test_default_row_v2_packing_and_validation() {
+  // 1. Round-trip preserves default_row (0, 1, 2, 3, and 15 when rows == 16) with identical wire byte size.
+  {
+    cat::Catalog src;
+    src.entries.push_back(MakeCustomAppended(8, 10, 20, 1, 4, 1, 0));   // leo00 -> none (0)
+    src.entries.push_back(MakeCustomAppended(8, 11, 24, 1, 4, 2, 1));   // leo03 -> g1 (1)
+    src.entries.push_back(MakeCustomAppended(8, 12, 28, 1, 4, 3, 2));   // leo04 -> g2 (2)
+    src.entries.push_back(MakeCustomAppended(8, 13, 32, 1, 4, 4, 3));   // leo06 -> g3 (3)
+    src.entries.push_back(MakeCustomAppended(8, 14, 36, 1, 16, 5, 15)); // max 4-bit default_row == 15 with rows == 16
+
+    const std::vector<uint8_t> wire = cat::Encode(src);
+    // Exact same byte size as v1: header(2) + 1 char header(2) + 5 * 25 = 129 bytes (0 extra bytes per entry!)
+    CHECK(wire.size() == 129);
+    CHECK(wire[0] == 2 && wire[1] == 1);
+    CHECK(wire[2] == 8 && wire[3] == 5);
+    // Check packed kind bytes directly on the wire: kind(1) | (default_row << 4), bits 2..3 == 0.
+    CHECK(wire[4 + 0 * 25] == uint8_t(1u | (0u << 4)));
+    CHECK(wire[4 + 1 * 25] == uint8_t(1u | (1u << 4)));
+    CHECK(wire[4 + 2 * 25] == uint8_t(1u | (2u << 4)));
+    CHECK(wire[4 + 3 * 25] == uint8_t(1u | (3u << 4)));
+    CHECK(wire[4 + 4 * 25] == uint8_t(1u | (15u << 4)));
+
+    const std::optional<cat::Catalog> dec = cat::Decode(wire);
+    CHECK(dec.has_value() && *dec == src);
+    if (dec && dec->entries.size() == 5) {
+      CHECK(dec->entries[0].default_row == 0);
+      CHECK(dec->entries[1].default_row == 1);
+      CHECK(dec->entries[2].default_row == 2);
+      CHECK(dec->entries[3].default_row == 3);
+      CHECK(dec->entries[4].default_row == 15);
+    }
+
+    // BuildLocalIndex propagates default_row into LocalCustomTarget.
+    const cat::LocalIndex idx = cat::BuildLocalIndex(src, DefaultFacts());
+    const auto it3 = idx.by_identity[8].find(MakeId(2));
+    const auto it6 = idx.by_identity[8].find(MakeId(4));
+    const auto it15 = idx.by_identity[8].find(MakeId(5));
+    CHECK(it3 != idx.by_identity[8].end() && it3->second.default_row == 1);
+    CHECK(it6 != idx.by_identity[8].end() && it6->second.default_row == 3);
+    CHECK(it15 != idx.by_identity[8].end() && it15->second.default_row == 15);
+  }
+
+  // 2. Decode rejects reserved bits 2..3 non-zero in the packed kind byte.
+  for (uint8_t reserved : {uint8_t(0x04), uint8_t(0x08), uint8_t(0x0C)}) {
+    CHECK(!cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | reserved), 10, 20, 1, 4, 1)).has_value());
+    CHECK(!cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | reserved | (2u << 4)), 10, 20, 1, 4, 1)).has_value());
+    CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, uint8_t(0u | reserved), 8, 9, 1, 1, 9)).has_value());
+    CHECK(!cat::Decode(RawSingleEntry(2, 1, 5, 1, uint8_t(2u | reserved), 1, 20, 1, 1, 1)).has_value());
+  }
+
+  // 3. Decode rejects default_row >= rows and non-zero default_row on kRetailAddition / kCustomReplaced.
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | (4u << 4)), 10, 20, 1, 4, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | (1u << 4)), 10, 20, 1, 1, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | (15u << 4)), 10, 20, 1, 15, 1)).has_value());
+  CHECK(cat::Decode(RawSingleEntry(2, 1, 8, 1, uint8_t(1u | (15u << 4)), 10, 20, 1, 16, 1)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 7, 1, uint8_t(0u | (1u << 4)), 8, 9, 1, 1, 9)).has_value());
+  CHECK(!cat::Decode(RawSingleEntry(2, 1, 5, 1, uint8_t(2u | (1u << 4)), 1, 20, 1, 1, 1)).has_value());
+
+  // 4. Encode rejects default_row >= rows, default_row > 15, and non-zero default_row on kRetailAddition / kCustomReplaced.
+  {
+    cat::Catalog bad;
+    bad.entries.push_back(MakeCustomAppended(8, 10, 20, 1, 4, 1, 4));
+    CHECK(cat::Encode(bad).empty());
+  }
+  {
+    cat::Catalog bad;
+    bad.entries.push_back(MakeCustomAppended(8, 10, 20, 1, 16, 1, 16));
+    CHECK(cat::Encode(bad).empty());
+  }
+  {
+    cat::Catalog bad;
+    auto e = MakeRetailAdd(7, 8, 9, 9);
+    e.default_row = 1;
+    bad.entries.push_back(e);
+    CHECK(cat::Encode(bad).empty());
+  }
+  {
+    cat::Catalog bad;
+    auto e = MakeCustomReplaced(5, 1, 20, 1);
+    e.default_row = 1;
+    bad.entries.push_back(e);
+    CHECK(cat::Encode(bad).empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -769,6 +858,7 @@ int main() {
   test_total_count_and_custom_sync();
   test_resolve_remote_costume_retail_passthrough_vs_custom();
   test_resolve_remote_costume_viewer_has_replaced_slot();
+  test_default_row_v2_packing_and_validation();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
