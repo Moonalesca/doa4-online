@@ -1508,8 +1508,8 @@ static bool IsLowerHex40(const char* s) {
 static void TestSourceTable() {
   Group("source_table");
   const cc::SlotTable& slots = cc::Slots();
-  CKF(std::size(cg::kSources) == 7 && slots.size() == 7, "kSources %zu rows, Slots() %zu", std::size(cg::kSources),
-      slots.size());
+  CKF(std::size(cg::kSources) == cc::kSlotCount && slots.size() == cc::kSlotCount, "kSources %zu rows, Slots() %zu",
+      std::size(cg::kSources), slots.size());
   if (std::size(cg::kSources) != slots.size()) return;
   for (size_t i = 0; i < slots.size(); ++i) {
     const cg::SourceDef& s = cg::kSources[i];
@@ -1520,10 +1520,10 @@ static void TestSourceTable() {
         unsigned(s.afs_entry));
     CKF(IsLowerHex40(s.sha1), "row %zu (%s): SHA-1 '%s' is not 40 lower-case hex digits", i, s.slot, s.sha1);
   }
-  // rows of one file agree on entry, size and SHA-1 (and the table has such rows: Alpha's three share file 427)
+  // rows of one file agree on entry, size and SHA-1 (and the table has such rows: Alpha's rows share file 427)
   int shared_pairs = 0, disagree = 0;
-  for (size_t i = 0; i < 7; ++i)
-    for (size_t j = i + 1; j < 7; ++j) {
+  for (size_t i = 0; i < slots.size(); ++i)
+    for (size_t j = i + 1; j < slots.size(); ++j) {
       const cg::SourceDef &a = cg::kSources[i], &b = cg::kSources[j];
       if (a.file != b.file) continue;
       ++shared_pairs;
@@ -1658,16 +1658,43 @@ static void TestLightRefusals() {
 // nothing, a name with a trailing space or a string that only starts with a name among them.
 static void TestLightRecipeNames() {
   Group("light_recipe_names");
-  static const char* const kNames[3] = {"alpha_red", "alpha_blue", "alpha_lilac"};
+  static const char* const kNames[5] = {"alpha_red", "alpha_blue", "alpha_lilac", "alpha_light_blue",
+                                        "alpha_fallen_angel"};
+  static const cg::AlphaRecipe kAllAlpha[5] = {cg::kAlphaRed, cg::kAlphaBlue, cg::kAlphaLilac, cg::kAlphaLightBlue,
+                                               cg::kAlphaFallenAngel};
+  static const char* const kExtraAlphaPin[2] = {
+      "80655dc937f48900298d4345364a5d216409ca1e",
+      "83768f087a0fcb2ae071b18c968b49c404a7d966",
+  };
+  static const char* const kExtraLightPin[2] = {
+      "6599adc7c66aa135fb8941563a25aefe5f9bd609",
+      "dc7cbd9bbaeecb4a359062e2effef81d8fc0d96c",
+  };
+  const Bytes light_in = LightSet();
   const Bytes src = Pack(GoodLayout());
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 5; ++i) {
     const std::optional<cg::AlphaRecipe> r = cg::AlphaRecipeFor(kNames[i]);
-    CKF(r.has_value() && r->hue == kRecipes[i].hue && r->spread == kRecipes[i].spread && r->sat == kRecipes[i].sat,
+    CKF(r.has_value() && r->hue == kAllAlpha[i].hue && r->spread == kAllAlpha[i].spread && r->sat == kAllAlpha[i].sat,
         "%s: %s", kNames[i], r ? "another recipe" : "nullopt");
     const std::optional<Bytes> direct = r ? cg::MakeAlpha(Sp(src), *r, nullptr) : std::nullopt;
     const std::optional<Bytes> by_name = cg::Make(kNames[i], Sp(src), nullptr);
     CKF(direct.has_value() && by_name.has_value() && *direct == *by_name, "%s: MakeAlpha(src, *AlphaRecipeFor) %s Make",
         kNames[i], direct ? "differs from" : "missing beside");
+    if (i >= 3) {
+      Bytes w(2 * 65536);
+      for (uint32_t c = 0; c < 65536; ++c) {
+        const uint16_t o = cg::AlphaRecolour565(static_cast<uint16_t>(c), kAllAlpha[i]);
+        w[2 * c] = static_cast<uint8_t>(o >> 8);
+        w[2 * c + 1] = static_cast<uint8_t>(o & 0xFF);
+      }
+      const std::string got = Sha1(w);
+      CKF(got == kExtraAlphaPin[i - 3], "%s: sha1 %s, pin %s", kNames[i], got.c_str(), kExtraAlphaPin[i - 3]);
+      Bytes lw = light_in;
+      const bool lok = cg::RecolourLightDxt1(MutSp(lw, lw.size()), kAllAlpha[i]);
+      const std::string lgot = Sha1(lw);
+      CKF(lok && lgot == kExtraLightPin[i - 3], "%s light: ok %d sha1 %s, pin %s", kNames[i], int(lok), lgot.c_str(),
+          kExtraLightPin[i - 3]);
+    }
   }
   // one name-to-recipe table (ruling TC30): every Alpha slot of the real slot table has a recipe
   for (const doa4::colour_costumes::SlotDef& d : doa4::colour_costumes::Slots()) {
@@ -1835,7 +1862,7 @@ static void Diagnose(const char* name, const Bytes& got, bool spartan) {
 }
 
 // The four-thread pass calls Make only through this, so a pass that skips a call is visible in the count.
-static std::atomic<int> g_worker_calls[7];
+static std::atomic<int> g_worker_calls[cc::kSlotCount];
 
 static std::optional<Bytes> WorkerMake(size_t i, const char* name, std::span<const uint8_t> src, std::string* why) {
   g_worker_calls[i].fetch_add(1);
@@ -1963,9 +1990,9 @@ static void TestRealFiles() {
     Bytes bytes;
     std::string sha1;
   };
-  std::map<uint32_t, Entry> entries;  // each distinct entry read once, kept for both passes
-  std::optional<Bytes> made[7];       // pass 1's accepted results
-  const Bytes* source_of[7] = {};
+  std::map<uint32_t, Entry> entries;            // each distinct entry read once, kept for both passes
+  std::optional<Bytes> made[cc::kSlotCount];    // pass 1's accepted results
+  const Bytes* source_of[cc::kSlotCount] = {};
   double gen_total = 0;
   const auto p1 = std::chrono::steady_clock::now();
   double diag_time = 0;
@@ -2021,8 +2048,8 @@ static void TestRealFiles() {
               Secs(p1, std::chrono::steady_clock::now()) - diag_time);
 
   // pass 2: the same calls on four workers taking slots from one counter; results kept per slot index
-  std::optional<Bytes> made2[7];
-  std::string fail2[7];
+  std::optional<Bytes> made2[cc::kSlotCount];
+  std::string fail2[cc::kSlotCount];
   for (auto& c : g_worker_calls) c.store(0);
   std::atomic<size_t> next{0};
   const auto q0 = std::chrono::steady_clock::now();
@@ -2292,38 +2319,39 @@ static void TestRealMakeMissing() {
     return out;
   };
 
-  // (1) the folder is absent: seven made
+  // (1) the folder is absent: all slots made
   const cc::MakeReport r1 = cc::MakeMissing(slots, cc::MakeDefs(), folder, *game, guest, opt);
   print("first call", r1);
   CK(slot_notes(r1) == r1.not_made);
-  CK(r1.good == 0 && r1.made == 7 && r1.not_made == 0);
+  CK(r1.good == 0 && r1.made == cc::kSlotCount && r1.not_made == 0);
   CK(r1.notes.empty());
-  CK(calls.load() == 7);
-  CK(starts.size() == 1 && starts[0] == 7);
-  // (2) Load serves the seven files
+  CK(calls.load() == int(cc::kSlotCount));
+  CK(starts.size() == 1 && starts[0] == cc::kSlotCount);
+  // (2) Load serves all files
   {
     const cc::Status s = cc::Load(slots, folder, *game, guest);
     size_t from_files = 0;
     for (const cc::LoadedSlot& l : s.slots) from_files += (!l.stand_in && l.tpr) ? 1 : 0;
-    CKF(s.usable && s.slots.size() == 7 && from_files == 7 && s.notes.empty(), "Load: usable %d, %zu slots, %zu from files, %zu notes",
-        int(s.usable), s.slots.size(), from_files, s.notes.size());
+    CKF(s.usable && s.slots.size() == cc::kSlotCount && from_files == cc::kSlotCount && s.notes.empty(),
+        "Load: usable %d, %zu slots, %zu from files, %zu notes", int(s.usable), s.slots.size(), from_files,
+        s.notes.size());
   }
-  // (3) a second call: seven good, Make not called, no write time moved
+  // (3) a second call: all good, Make not called, no write time moved
   const std::map<std::string, fs::file_time_type> before = times();
   calls.store(0);
   const cc::MakeReport r2 = cc::MakeMissing(slots, cc::MakeDefs(), folder, *game, guest, opt);
   print("second call", r2);
   CK(slot_notes(r2) == r2.not_made);
-  CK(r2.good == 7 && r2.made == 0 && r2.not_made == 0 && r2.notes.empty());
+  CK(r2.good == cc::kSlotCount && r2.made == 0 && r2.not_made == 0 && r2.notes.empty());
   CK(calls.load() == 0);
-  CK(before.size() == 8 && times() == before);
+  CK(before.size() == cc::kSlotCount + 1 && times() == before);
   // (4) two files deleted: those two are made
   const bool removed = fs::remove(folder / "alpha_blue.tpr", ec) && fs::remove(folder / "spartan_h2_cyan.tpr", ec);
   CK(removed);
   const cc::MakeReport r3 = cc::MakeMissing(slots, cc::MakeDefs(), folder, *game, guest, opt);
   print("third call", r3);
   CK(slot_notes(r3) == r3.not_made);
-  CK(r3.good == 5 && r3.made == 2 && r3.not_made == 0 && r3.notes.empty());
+  CK(r3.good == cc::kSlotCount - 2 && r3.made == 2 && r3.not_made == 0 && r3.notes.empty());
   CK(calls.load() == 2);
   CK(starts.size() == 2 && starts[1] == 2);
   fs::remove_all(base, ec);

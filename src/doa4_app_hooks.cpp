@@ -6,35 +6,55 @@
 //
 // Each hook is annotated with what it does and *why* it is necessary.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/xmemory.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
+#include "doa2u_runtime.h"
 #include "doa4_intro_skip.h"
+#include "doa4_lobby_tv.h"
+#include "doa4_online_chat.h"
 #include "doa4_online_item_block.h"
+#include "doa4_sdk.h"
+#include "doa4_spectator_toggle.h"
+#include "doa4_thread_init.h"
 #include "doa4_title_word.h"
 #include "doa4_update_notice.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
+#if defined(DOA4_ROLLBACK)
+#include <algorithm>  // T16 fix 1 W12: HostFiberTable's sort and vector, inside the guard (the plain object gains nothing)
+#include <vector>
+
+#include "rollback/rb_driver.h"  // T15: FiberRecordsForRollback's declaration
+#include "rollback/rb_heap.h"
+#if defined(_WIN32)
+#include <rex/savestate.h>
+
+#include "rollback/rb_fiber.h"
+#endif
+#endif
 
 
 namespace {
 
 uint32_t Tid() {
-  auto* ts = rex::runtime::ThreadState::Get();
-  return ts ? ts->thread_id() : 0;
+  return doa4::sdk::CurrentThreadId();
 }
 
 uint32_t LoadU32(uint8_t* base, uint32_t guest_addr) {
@@ -91,10 +111,9 @@ REX_HOOK_RAW(sub_823BB470) {
   doa4::np::NoteTitleMaskSprite(sprite, visible);
   // The first title logo draw of the run (doa4_intro_skip.h): the intro skip's latch, set once, never reset.
   if (doa4::intro_skip::NoteSpriteDraw(sprite)) {
-    auto* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
     REXLOG_INFO("[doa4][INTRO] first title logo draw at swap {} frame {} (lr {:08X}, {} thread {:#x})",
                 doa4::intro_skip::Swaps(), doa4::intro_skip::Frames(), uint32_t(ctx.lr),
-                thread && thread->main_thread() ? "main" : "guest", Tid());
+                doa4::sdk::IsMainGuestThread() ? "main" : "guest", Tid());
   }
   // The start-up update notice (doa4_update_notice.h): every submission with its draw bit (byte 23 & 0x08; the original
   // returns at once without drawing when it is clear). PRESS START (0x30001) drawn = the title on screen; a sprite id the
@@ -118,23 +137,22 @@ REX_HOOK_RAW(sub_823BB470) {
     }
   }
   // DOA ONLINE spectator camera icon (sprite 0x000201D9, submitted solely by sub_823CC4A0 after verifying
-  // online mode, spectator role, and no overlay/menu hiding the match HUD). Pressing Back alone (DOA4 bit
-  // 0x200 without Start 0x100) toggles its visibility; purely a local 2D draw skip on spectators.
-  constexpr uint32_t kSpectatorCameraSprite = 0x000201D9u;
-  if (sprite == kSpectatorCameraSprite) {
+  // online mode, spectator role, and no overlay/menu hiding the match HUD). Pressing Xbox B / Kick (DOA4 bit
+  // 0x20 without Start 0x100, and while online chat input is closed) toggles its visibility; purely a local 2D
+  // draw skip on spectators.
+  if (sprite == doa4::spectator::kCameraSpriteId) {
     static std::atomic<bool> s_hide_spectator_icon{false};
     static std::atomic<uint64_t> s_last_spectator_frame{UINT64_MAX};
     const uint64_t frame = doa4::intro_skip::Frames();
     if (s_last_spectator_frame.exchange(frame, std::memory_order_relaxed) != frame) {
       constexpr uint32_t kPadArrayBase = 0x831011E0u;
       constexpr uint32_t kPadStride = 44u;
-      constexpr uint32_t kPadStartBit = 0x100u;
-      constexpr uint32_t kPadBackBit = 0x200u;
+      const bool chat_open = doa4::online_chat::IsChatInputOpen();
       for (uint32_t slot = 0; slot < 6; ++slot) {
         const uint32_t pad = kPadArrayBase + slot * kPadStride;
         const uint32_t held = LoadU32(base, pad);
         const uint32_t edge = LoadU32(base, pad + 8u);
-        if ((edge & kPadBackBit) != 0 && (held & kPadStartBit) == 0) {
+        if (doa4::spectator::ShouldToggleCameraIcon(edge, held, chat_open)) {
           const bool hidden = !s_hide_spectator_icon.load(std::memory_order_relaxed);
           s_hide_spectator_icon.store(hidden, std::memory_order_relaxed);
           break;
@@ -210,7 +228,16 @@ uint32_t GuestHeapAllocZero(PPCContext& ctx, uint8_t* base) {
   ctx.r3.s64 = kBypassBufBytes;
   ctx.r4.s64 = 0x64200000;
   ctx.lr = 0;
+#if defined(DOA4_ROLLBACK)
+  {
+    // T12 (ruling H7): this buffer stays in the process heap; the RtlAllocateHeap hook does not route while the
+    // scope lives (cleared on every path out). The call bypasses the XMemAlloc hook, so it carries no allocator ID.
+    const ::doa4::rb::ProcessHeapScope process_heap_only;
+    __imp__sub_827930E0(ctx, base);
+  }
+#else
   __imp__sub_827930E0(ctx, base);
+#endif
   uint32_t addr = (uint32_t)ctx.r3.u64;
 
   ctx.r3.u64 = saved_r3;
@@ -218,6 +245,7 @@ uint32_t GuestHeapAllocZero(PPCContext& ctx, uint8_t* base) {
   ctx.lr = saved_lr;
 
   if (addr) {
+    DOA4_RB_ANNOUNCE(base + addr, kBypassBufBytes);
     std::memset(base + addr, 0, kBypassBufBytes);
   }
   return addr;
@@ -294,7 +322,7 @@ REX_HOOK_RAW(sub_828980E0) {
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include <rex/thread/fiber.h>
+#include <rex/platform/thread.h>
 #endif
 
 #include <mutex>
@@ -311,6 +339,7 @@ struct GuestFiber {
   void* host_fiber = nullptr;  // host fiber handle (HostFiberCurrent etc.)
   uint32_t buf = 0;            // guest save-buffer address (= map key)
   uint8_t* base = nullptr;     // captured for GuestFiberProc
+  PPCContext* ctx = nullptr;   // host thread's guest context (shared by its fibers)
   bool is_initial = false;     // true if this represents the host thread's
                                // original stack (no GuestFiberProc — we just
                                // SwitchToFiber back to its handle on resume).
@@ -325,6 +354,40 @@ std::mutex g_fiber_mu;
 std::unordered_map<uint32_t, std::unique_ptr<GuestFiber>> g_fibers;
 
 }  // namespace
+
+#if defined(DOA4_ROLLBACK)
+// T15 (ledger R214 K4): the registry's records (its keys, the guest fiber records) for the rollback driver's host block
+// (rollback/rb_driver.h). Entries are never erased, so no liveness rule: a record's bytes copied at frame F and written
+// back by a load of F are F's bytes. The premise (T15g fix 1, review W-M2): the guest fiber records live in the game
+// heap, which is listed, so Load(F) has already put back those same bytes (a deleted fiber's record, still registered,
+// included), and R216's committed check skips a page given back. A record in an unlisted heap would be reverted where
+// design 6.4 says memory "stays as it is".
+size_t doa4::rb::FiberRecordsForRollback(uint32_t* out, size_t cap) {
+  std::lock_guard<std::mutex> lk(g_fiber_mu);
+  size_t i = 0;
+  for (const auto& entry : g_fibers) {
+    if (i < cap) out[i] = entry.first;
+    ++i;
+  }
+  return i;
+}
+
+// T16c (rulings Z5, RZ-6; ledger R288): the table itself for the judge (rollback/rb_driver.h), sorted ascending by
+// buf (the map's key): unordered_map order can change on a rehash.
+size_t doa4::rb::HostFiberTable(HostFiberEntry* out, size_t max) {
+  std::lock_guard<std::mutex> lk(g_fiber_mu);
+  const size_t count = g_fibers.size();
+  if (out == nullptr) return count;
+  std::vector<HostFiberEntry> all;
+  all.reserve(count);
+  for (const auto& entry : g_fibers) {
+    all.push_back(HostFiberEntry{entry.first, entry.second->host_fiber, entry.second->is_initial});
+  }
+  std::sort(all.begin(), all.end(), [](const HostFiberEntry& a, const HostFiberEntry& b) { return a.buf < b.buf; });
+  for (size_t i = 0; i < count && i < max; ++i) out[i] = all[i];
+  return count;
+}
+#endif
 
 // Diagnostic heartbeat lives in doa4_debug_hooks.cpp; we just notify it on
 // each successful fiber resume so it can update its per-fiber tables.
@@ -353,7 +416,38 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param);
 // Host fiber primitives. Windows keeps its Win32 fibers; elsewhere the SDK's
 // rex::thread::Fiber (ucontext), which XThread already uses to convert every
 // guest thread, so Fiber::Current() is set when the swap hook first runs.
-#if defined(_WIN32)
+#if defined(DOA4_ROLLBACK)
+// The rollback exe (T13, design 6.7, R-14; ledger R166): every guest fiber's host side is a flow of rb_fiber.h, a
+// 1 MiB stack of ours switched by our routine, so SaveFibers / LoadFibers can copy and restore it. The OS thread stays
+// the Win32 fiber XThread::Execute made (xthread.cpp:643-645); GetCurrentFiber() then returns that one handle for
+// every flow, and nothing here reads it. A host fiber handle (GuestFiber::host_fiber, tls_initial_fiber) is a
+// doa4::rb::FlowStack*. Create, delete and FIX 7's restart run under g_fiber_mu; rb_fiber's own registry lock is taken
+// inside them, never the other way round, so no new lock order. The counts (T15g fix 1 F2, ledger R233): kFibNew and
+// kFibDel are counted at the guest CreateFiber / DeleteFiber hooks (rb_list_glue.cpp), not at the host flows here; no
+// counter is bound to rb_fiber's seam (a FIX 7 restart is put back by LoadFibers, so it needs no count).
+void RbFlowEntry(void* param) { GuestFiberProc(param); }
+void RbLogFlowError(const char* line) {
+  REXLOG_ERROR("{}", line);
+  ::rex::log::Flush();  // a guard failure aborts next
+}
+void* HostFiberCreate(GuestFiber* fs) {
+  return doa4::rb::FlowCreate(&RbFlowEntry, fs);
+}
+// No caller in the rollback exe: FIX 7 restarts a flow in place (FlowRestart) instead of deleting it.
+[[maybe_unused]] void HostFiberDelete(void* fiber) { doa4::rb::FlowDelete(static_cast<doa4::rb::FlowStack*>(fiber)); }
+void* HostFiberCurrent() { return doa4::rb::CurrentFlow(); }
+void HostFiberSwitch(void* fiber) { doa4::rb::SwitchTo(static_cast<doa4::rb::FlowStack*>(fiber)); }
+void* HostFiberConvertThread() {
+  // The log seam is bound here: the first call on any thread comes before any create or restart (DoFiberSwap calls
+  // EnsureInitialFiber before GetOrCreateFiber and FIX 7). No Win32 call: the thread's initial flow, made once a thread.
+  // No counting seam (T15g fix 1 F2): the guest fiber hooks count.
+  doa4::rb::SetFlowLog(&RbLogFlowError);
+  return doa4::rb::ConvertThread();
+}
+bool HostFiberDispatched(const GuestFiber* fs) {
+  return fs->host_fiber != nullptr && doa4::rb::FlowUserFlag(static_cast<const doa4::rb::FlowStack*>(fs->host_fiber)) != 0;
+}
+#elif defined(_WIN32)
 // 64 KiB host stack — fibers in DOA4 don't recurse deeply on the host side.
 // (The commit size: the reserve is the exe's default stack reserve.)
 constexpr size_t kHostFiberStack = 64 * 1024;
@@ -377,20 +471,31 @@ void* HostFiberConvertThread() {
 // A ucontext stack does not grow like a Win32 fiber's reserve, so it gets the
 // 1 MiB a Windows fiber can grow to (the exe's default stack reserve).
 constexpr size_t kHostFiberStack = 1024 * 1024;
-void* HostFiberCreate(GuestFiber* fs) { return rex::thread::Fiber::Create(kHostFiberStack, &GuestFiberProc, fs); }
-void HostFiberDelete(void* fiber) { static_cast<rex::thread::Fiber*>(fiber)->Destroy(); }
-void* HostFiberCurrent() { return rex::thread::Fiber::Current(); }
-void HostFiberSwitch(void* fiber) { rex::thread::Fiber::SwitchTo(static_cast<rex::thread::Fiber*>(fiber)); }
+void* HostFiberCreate(GuestFiber* fs) { return rex::platform::Fiber::Create(kHostFiberStack, &GuestFiberProc, fs); }
+void HostFiberDelete(void* fiber) { static_cast<rex::platform::Fiber*>(fiber)->Destroy(); }
+void* HostFiberCurrent() { return rex::platform::Fiber::GetCurrent(); }
+void HostFiberSwitch(void* fiber) { rex::platform::Fiber::SwitchTo(static_cast<rex::platform::Fiber*>(fiber)); }
 void* HostFiberConvertThread() {
-  // Normally set by XThread::Execute(); a thread it did not start is converted here.
-  if (void* fiber = rex::thread::Fiber::Current()) return fiber;
-  void* fiber = rex::thread::Fiber::ConvertCurrentThread();
+  // Normally set by KernelThread::Execute(); a thread it did not start is converted here.
+  if (void* fiber = rex::platform::Fiber::GetCurrent()) return fiber;
+  void* fiber = rex::platform::Fiber::ConvertCurrentThread();
   if (!fiber) REXLOG_ERROR("[doa4][Fiber] ConvertCurrentThread FAILED on tid={}", Tid());
   return fiber;
 }
 #endif
 
-GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
+// GuestFiberProc's park loop reads tls_initial_fiber after a switch that may come back on another OS thread. In the
+// rollback exe (T13 fix 1, K2, review I1) the read goes through a noinline accessor, so the TLS slot is found again on
+// the thread running then (as rb_fiber.cpp reads its own thread_locals; observation 0919): the compiler hoisted the
+// slot's address out of the loop. The plain exes expand to today's tokens (the plain object stays the same).
+#if defined(DOA4_ROLLBACK)
+[[gnu::noinline]] void* LoadTlsInitialFiber() { return tls_initial_fiber; }
+#define DOA4_TLS_INITIAL_FIBER() LoadTlsInitialFiber()
+#else
+#define DOA4_TLS_INITIAL_FIBER() tls_initial_fiber
+#endif
+
+GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base, PPCContext* ctx) {
   // Fibers are never removed from g_fibers (RecreateHostFiber mutates host_fiber in place), so a small thread-local
   // direct-mapped cache avoids g_fiber_mu + unordered_map on >99.9% of cooperative swaps.
   struct FiberCacheEntry {
@@ -411,6 +516,7 @@ GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
   auto p = std::make_unique<GuestFiber>();
   p->buf = buf;
   p->base = base;
+  p->ctx = ctx;
   p->host_fiber = HostFiberCreate(p.get());
   if (!p->host_fiber) {
     REXLOG_ERROR("[doa4][Fiber] CreateFiber FAILED for buf={:#x}", buf);
@@ -434,6 +540,18 @@ GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
 // discarded by the guest when it reinitialised the buffer.
 void RecreateHostFiber(GuestFiber* fs) {
   std::lock_guard<std::mutex> lk(g_fiber_mu);
+#if defined(DOA4_ROLLBACK)
+  // T13 (design 6.7, R-14): the same flow and block, its initial frame made again in place; a new serial, user_flag
+  // (dispatched) cleared; FlowRestart's kFibDel / kFibNew go to rb_fiber's counting seam, which the product leaves
+  // unbound since T15g fix 1 F2 (not counted). No FlowCreate or FlowDelete here.
+  void* old = fs->host_fiber;
+  void* fresh = old;
+  if (!doa4::rb::FlowRestart(static_cast<doa4::rb::FlowStack*>(old), &RbFlowEntry, fs)) {
+    REXLOG_ERROR("[doa4][Fiber][FIX7] FlowRestart REFUSED for buf={:#x} (null, initial, free or running); keeping old",
+                 fs->buf);
+    return;
+  }
+#else
   void* old = fs->host_fiber;
   void* fresh = HostFiberCreate(fs);
   if (!fresh) {
@@ -443,6 +561,7 @@ void RecreateHostFiber(GuestFiber* fs) {
   fs->host_fiber = fresh;
   fs->dispatched = false;
   if (old) HostFiberDelete(old);  // old is parked (not current/running) -> safe
+#endif
   static std::atomic<uint64_t> s_n{0};
   uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed);
   if (n < 40 || (n % 200) == 0) {
@@ -451,7 +570,7 @@ void RecreateHostFiber(GuestFiber* fs) {
   }
 }
 
-void EnsureInitialFiber(uint32_t out_buf, uint8_t* base) {
+void EnsureInitialFiber(uint32_t out_buf, uint8_t* base, PPCContext* ctx) {
   if (tls_initial_fiber) return;
   tls_initial_fiber = HostFiberConvertThread();
   if (!tls_initial_fiber) return;
@@ -463,6 +582,7 @@ void EnsureInitialFiber(uint32_t out_buf, uint8_t* base) {
       auto p = std::make_unique<GuestFiber>();
       p->buf = out_buf;
       p->base = base;
+      p->ctx = ctx;
       p->is_initial = true;
       p->host_fiber = tls_initial_fiber;
       g_fibers.emplace(out_buf, std::move(p));
@@ -482,9 +602,10 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
 
   uint32_t kpcr = LoadU32(base, ctx.r13.u32 + 256);
   uint32_t out_buf = kpcr ? LoadU32(base, kpcr + 356) : 0;
-  EnsureInitialFiber(out_buf, base);
+  EnsureInitialFiber(out_buf, base, &ctx);
 
-  GuestFiber* dst = GetOrCreateFiber(dst_buf, base);
+  GuestFiber* dst = GetOrCreateFiber(dst_buf, base, &ctx);
+  dst->ctx = &ctx;
 
   // Record the outgoing fiber's last guest state BEFORE the swap overwrites
   // ctx — this is what powers the freeze-dump / per-fiber gap diagnostics.
@@ -512,8 +633,13 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
   // host fiber for it is still parked in a previous execution. Resuming it
   // would run the old chain with the new stack pointer -> corruption. Recreate
   // a clean host fiber so GuestFiberProc runs the new entry from scratch.
+#if defined(DOA4_ROLLBACK)
+  if ((uint32_t)ctx.lr == 0x82793F70u && HostFiberDispatched(dst) && !dst->is_initial &&
+      dst->host_fiber != HostFiberCurrent()) {
+#else
   if ((uint32_t)ctx.lr == 0x82793F70u && dst->dispatched && !dst->is_initial &&
       dst->host_fiber != HostFiberCurrent()) {
+#endif
     RecreateHostFiber(dst);
   }
 
@@ -530,7 +656,8 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
 
 static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
   GuestFiber* fs = (GuestFiber*)param;
-  PPCContext& ctx = *rex::runtime::current_ppc_context();
+  auto* ts = rex::kernel::ThreadState::Get();
+  PPCContext& ctx = *(fs->ctx ? fs->ctx : ts->GetContext());
   uint8_t* base = fs->base;
 
   REXLOG_DEBUG("[doa4][Fiber] proc start buf={:#x} lr={:#x} r1={:#x} r3={:#x} r31={:#x}",
@@ -550,9 +677,14 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
     ctx.r3.s64 = (int32_t)arg;
     ctx.ctr.u64 = entry;
     ctx.lr = 0;
+#if defined(DOA4_ROLLBACK)
+    // T13: FIX 7's mark lives in the flow (user_flag), so SaveFibers / LoadFibers carry it.
+    doa4::rb::SetFlowUserFlag(static_cast<doa4::rb::FlowStack*>(fs->host_fiber), 1);
+#else
     fs->dispatched = true;  // FIX 7: mark this host fiber as carrying a live
                             // dispatch so a later fresh reuse of the buffer
                             // recreates it instead of resuming this chain.
+#endif
 
     REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
 
@@ -566,8 +698,8 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
   // Fibers MUST NOT let their proc return. Park forever, yielding to the
   // initial fiber so the rest of the title can keep running.
   while (true) {
-    if (tls_initial_fiber && tls_initial_fiber != HostFiberCurrent()) {
-      HostFiberSwitch(tls_initial_fiber);
+    if (DOA4_TLS_INITIAL_FIBER() && DOA4_TLS_INITIAL_FIBER() != HostFiberCurrent()) {
+      HostFiberSwitch(DOA4_TLS_INITIAL_FIBER());
     } else {
 #if defined(_WIN32)
       Sleep(1000);
@@ -773,11 +905,7 @@ REX_EXTERN(__imp__KeGetCurrentProcessType);
 }
 
 REX_HOOK_RAW(KeGetCurrentProcessType) {
-  uint32_t pt = 1;  // X_PROCTYPE_USER (fallback if kernel state not ready)
-  if (auto* ks = rex::system::kernel_state()) {
-    pt = ks->process_type();
-  }
-  ctx.r3.u64 = pt;
+  ctx.r3.u64 = 1;  // X_PROCTYPE_USER (single-title recompilation)
 }
 
 // ===========================================================================
@@ -907,7 +1035,7 @@ loc_823FC5C4:
   ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 2) & 0xFFFFFFFC;
   ctx.r31.u64 = ctx.r11.u64 + ctx.r10.u64;
   ctx.r10.u64 = REX_LOAD_U8(ctx.r31.u32 + 0);
-  ctx.cr6.compare<uint32_t>(ctx.r10.u32, 1, ctx.xer);
+  ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 1, ctx.xer);
   if (!ctx.cr6.eq) goto loc_823FC640_idle;
   REX_STORE_U8(ctx.r31.u32 + 0, ctx.r25.u8);
   ctx.r3.u64 = ctx.r29.u64;
@@ -928,7 +1056,7 @@ loc_823FC5C4:
   REX_STORE_U8(ctx.r31.u32 + 0, ctx.r26.u8);
   ctx.r11.u64 = REX_LOAD_U32(ctx.r30.u32 + 0);
   ctx.r11.s64 = ctx.r11.s64 + 1;
-  ctx.cr6.compare<int32_t>(ctx.r11.s32, 16, ctx.xer);
+  ctx.cr6.Compare<int32_t>(ctx.r11.s32, 16, ctx.xer);
   REX_STORE_U32(ctx.r30.u32 + 0, ctx.r11.u32);
   if (ctx.cr6.lt) goto loc_823FC640;
   ctx.r11.s64 = 0;
@@ -944,6 +1072,48 @@ loc_823FC640_idle:  // the same leave as loc_823FC640, reached from the "not que
   __imp__RtlLeaveCriticalSection(ctx, base);
   doa4_loader_idle_wait(base);  // added: sleeps until the enqueue wakes it or 5 ms; touches no guest state
   goto loc_823FC5C4;
+}
+
+REX_HOOK_RAW(sub_824F15B0) {
+  // Stable descending Pass-8 transparent draw sort by camera-space Z (*(be float*)(base + ptr + 0)).
+  // Retail DOA4's std::sort (sub_824F15B0) uses insertion sort for <= 32 entries and unstable introsort
+  // (sub_824F1FB0) above 32 entries. On stages with > 32 Pass-8 objects (e.g. Biolab), unstable
+  // partitioning can reverse equal-Z two-layer DOA2U/DOA3 hair pairs (MAIN zwrite=1 vs ALT zwrite=0),
+  // popping the back hair layer into the foreground while a stage partition crosses head Z.
+  const uint32_t first = ctx.r3.u32;
+  const uint32_t last = ctx.r4.u32;
+  if (last <= first || ((last - first) & 3u) != 0u) {
+    return;
+  }
+  const size_t count = size_t(last - first) >> 2;
+  if (count <= 1u) {
+    return;
+  }
+  thread_local std::vector<std::pair<float, uint32_t>> items;
+  items.resize(count);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t raw_be = 0;
+    std::memcpy(&raw_be, base + first + i * 4u, 4);
+    const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + first + i * 4u);
+    float z = -std::numeric_limits<float>::infinity();
+    if (ptr != 0u) {
+      const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + ptr);
+      std::memcpy(&z, &bits, 4);
+      if (std::isnan(z)) z = -std::numeric_limits<float>::infinity();
+    }
+    items[i] = {z, raw_be};
+  }
+  if (doa4::doa2u::Active()) {
+    doa4::doa2u::AdjustPass8SortKeys(base, items);
+  }
+  std::stable_sort(items.begin(), items.end(),
+                   [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+                     return a.first > b.first;
+                   });
+  DOA4_RB_ANNOUNCE(base + first, count * 4u);
+  for (size_t i = 0; i < count; ++i) {
+    std::memcpy(base + first + i * 4u, &items[i].second, 4);
+  }
 }
 
 REX_HOOK_RAW(sub_824F4560) {
@@ -1049,4 +1219,258 @@ extern "C" void doa4_arm_shutdown_watchdog() {
     _exit(0);
   }).detach();
 #endif
+}
+
+// ===========================================================================
+// Wave 3 rendering optimizations:
+//  - 3.2 Opt-in single-tile non-MSAA mode (doa4_disable_native_msaa)
+//  - 3.3 Elide dead 0x82765540 debug-FPS GPU interrupt callbacks in D3DDevice_Swap
+//  - 3.4 Elide dead dcbf cache-flush loop + mfence in sub_8275C6A0 on x86-64
+// ===========================================================================
+
+extern "C" {
+REX_EXTERN(__imp__sub_8275A1A0);
+REX_EXTERN(__imp__sub_8275C6A0);
+REX_EXTERN(__imp__sub_82765960);
+REX_EXTERN(__imp__sub_8277A3C0);
+}
+
+REXCVAR_DECLARE(bool, doa4_disable_native_msaa);
+
+REX_HOOK_RAW(sub_8275A1A0) {
+  // Callback 0x82765540 only writes unused debug FPS timestamps (0x8357A560, already masked in kSweepMasks).
+  // Skipping it eliminates two synchronous GPU->PPC interrupt round-trips per frame.
+  if (ctx.r6.u32 == 0x82765540u) {
+    ctx.r3.u64 = ctx.r4.u64;
+    return;
+  }
+  __imp__sub_8275A1A0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8275C6A0) {
+  // Original function only executes dcbf (commented out by recompiler) + sync. On x86-64 TSO this is a no-op.
+#if !defined(__x86_64__) && !defined(_M_X64)
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+  (void)ctx;
+  (void)base;
+}
+
+REX_HOOK_RAW(sub_82765960) {
+  if (!doa4::np::Active() && REXCVAR_GET(doa4_disable_native_msaa)) {
+    rex::memory::store_and_swap<uint32_t>(base + 0x8357D0E0u, 0u);
+  }
+  __imp__sub_82765960(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8277A3C0) {
+  if (!doa4::np::Active() && REXCVAR_GET(doa4_disable_native_msaa)) {
+    ctx.r6.u64 = 0u;  // 1x MSAA
+    ctx.r7.u64 = (ctx.r7.u32 & 0x00FFFFFFu) | 0x01000000u;  // single-tile (1 tile)
+  }
+  __imp__sub_8277A3C0(ctx, base);
+}
+
+// ===========================================================================
+// Wave 4 soft-body collision optimization (6.3): native sub_82348D20
+// Replaces per-particle guest sub_8279B450 calls (and their stack spills +
+// MXCSR flushes) with native float32 row-major transforms, and restores exact
+// original world coordinates for particles untouched by capsule callbacks
+// (eliminating both redundant M*v multiplies and M * M^-1 FP drift).
+// ===========================================================================
+
+extern "C" {
+REX_EXTERN(__imp__sub_82348D20);
+}
+
+namespace {
+inline void TransformPointRowMajor(const float m[16], float x, float y, float z, float out[3]) {
+  out[0] = ((z * m[8] + m[12]) + y * m[4]) + x * m[0];
+  out[1] = ((z * m[9] + m[13]) + y * m[5]) + x * m[1];
+  out[2] = ((z * m[10] + m[14]) + y * m[6]) + x * m[2];
+}
+}  // namespace
+
+REX_HOOK_RAW(sub_82348D20) {
+#if defined(DOA4_ROLLBACK)
+  __imp__sub_82348D20(ctx, base);
+  return;
+#else
+  if (doa4::np::Active()) {
+    __imp__sub_82348D20(ctx, base);
+    return;
+  }
+  const uint32_t cloth = ctx.r3.u32;
+  if (cloth == 0) return;
+  uint32_t cap = LoadU32(base, cloth + 88u);
+  if (cap == 0 || base[cap + 1u] == 255u) return;
+
+  const uint32_t rows = base[cloth + 6u];
+  const uint32_t cols = base[cloth + 7u];
+  const uint32_t total = rows * cols;
+  if (total == 0 || total > 256u) {
+    __imp__sub_82348D20(ctx, base);
+    return;
+  }
+
+  const uint32_t particles = LoadU32(base, cloth + 112u);
+  const uint32_t row_table = LoadU32(base, cloth + 72u);
+  const uint32_t owner = LoadU32(base, cloth + 124u);
+  const uint32_t r18 = base[cloth + 0u] == 0u ? rows : (rows > 0 ? rows - 1u : 0u);
+  const uint32_t r19 = base[cloth + 0u] == 0u ? 0u : 1u;
+  const uint32_t r20 = base[cloth + 0u] == 0u ? (rows > 0 ? rows - 1u : 0u) : 0u;
+
+  constexpr uint32_t kPinLimitAddr = static_cast<uint32_t>(-32212 * 65536 - 13668);  // 0x822BCA9C
+  constexpr uint32_t kWConstAddr = static_cast<uint32_t>(-32251 * 65536 - 400);      // 0x8204FE70
+  constexpr uint32_t kVtableAddr = static_cast<uint32_t>(-32049 * 65536 - 27604);    // 0x82CE942C
+  constexpr uint32_t kScratchMatAddr = static_cast<uint32_t>(-31974 * 65536 - 3392); // 0x8319F2C0
+  constexpr uint32_t kBoneOffset = 0x371B0u;
+
+  const float pin_limit = rex::memory::load_and_swap<float>(base + kPinLimitAddr);
+  uint32_t w_const_raw = 0;
+  std::memcpy(&w_const_raw, base + kWConstAddr, 4);
+
+  struct SavedParticle {
+    uint32_t world_raw[3];
+    uint32_t local_raw[3];
+  };
+  SavedParticle saved[256];
+
+  const PPCContext saved_ctx = ctx;
+  const uint32_t saved_csr = ctx.fpscr.GetCSR();
+
+  while (base[cap + 1u] != 255u) {
+    const uint32_t bone = base[cap + 0u];
+    const uint32_t bone_base = owner + kBoneOffset;
+    const uint32_t inv_addr =
+        bone >= 128u ? (bone_base + (bone - 54u) * 64u) : (LoadU32(base, bone_base + 5460u) + bone * 64u);
+    std::memcpy(base + kScratchMatAddr, base + inv_addr, 64u);
+    float inv[16];
+    for (int k = 0; k < 16; ++k) inv[k] = rex::memory::load_and_swap<float>(base + inv_addr + uint32_t(k) * 4u);
+
+    for (uint32_t i = 0; i < total; ++i) {
+      uint8_t* p = base + particles + i * 64u;
+      std::memcpy(saved[i].world_raw, p, 12u);
+      const float wx = rex::memory::load_and_swap<float>(p + 0u);
+      const float wy = rex::memory::load_and_swap<float>(p + 4u);
+      const float wz = rex::memory::load_and_swap<float>(p + 8u);
+      float loc[3];
+      TransformPointRowMajor(inv, wx, wy, wz, loc);
+      rex::memory::store_and_swap<float>(p + 0u, loc[0]);
+      rex::memory::store_and_swap<float>(p + 4u, loc[1]);
+      rex::memory::store_and_swap<float>(p + 8u, loc[2]);
+      std::memcpy(p + 12u, &w_const_raw, 4u);
+      std::memcpy(saved[i].local_raw, p, 12u);
+    }
+
+    do {
+      const uint32_t shape = base[cap + 1u];
+      const uint32_t fn = LoadU32(base, kVtableAddr + shape * 4u);
+      if (r18 > 0 && cols > 0 && fn != 0) {
+        uint32_t off_b = r19 * 32u;
+        uint32_t off_a = r20 * 32u;
+        for (uint32_t r = 0; r < r18; ++r) {
+          uint32_t pA = LoadU32(base, row_table + off_a + 20u);
+          uint32_t pB = LoadU32(base, row_table + off_b + 20u);
+          for (uint32_t c = 0; c < cols; ++c) {
+            const float pinA = rex::memory::load_and_swap<float>(base + pA + 32u);
+            const float pinB = rex::memory::load_and_swap<float>(base + pB + 32u);
+            if (!(pinA >= pin_limit) && !(pinB >= pin_limit)) {
+              ctx.r3.u64 = pA;
+              ctx.r4.u64 = pB;
+              ctx.r5.u64 = cap + 4u;
+              ctx.ctr.u64 = fn;
+              ctx.lr = 0x82348EE8u;
+              REX_CALL_INDIRECT_FUNC(fn);
+            }
+            pA += 64u;
+            pB += 64u;
+          }
+          off_a = off_b;
+          off_b += 32u;
+        }
+      }
+      cap += 28u;
+    } while (base[cap + 1u] != 255u && base[cap + 0u] == bone);
+
+    const uint32_t fwd_addr =
+        bone >= 128u ? (bone_base + (bone - 64u) * 64u) : (LoadU32(base, bone_base + 5456u) + bone * 64u);
+    std::memcpy(base + kScratchMatAddr, base + fwd_addr, 64u);
+    bool fwd_loaded = false;
+    float fwd[16];
+    for (uint32_t i = 0; i < total; ++i) {
+      uint8_t* p = base + particles + i * 64u;
+      if (std::memcmp(p, saved[i].local_raw, 12u) == 0) {
+        std::memcpy(p, saved[i].world_raw, 12u);
+        std::memcpy(p + 12u, &w_const_raw, 4u);
+      } else {
+        if (!fwd_loaded) {
+          for (int k = 0; k < 16; ++k) fwd[k] = rex::memory::load_and_swap<float>(base + fwd_addr + uint32_t(k) * 4u);
+          fwd_loaded = true;
+        }
+        const float lx = rex::memory::load_and_swap<float>(p + 0u);
+        const float ly = rex::memory::load_and_swap<float>(p + 4u);
+        const float lz = rex::memory::load_and_swap<float>(p + 8u);
+        float wld[3];
+        TransformPointRowMajor(fwd, lx, ly, lz, wld);
+        rex::memory::store_and_swap<float>(p + 0u, wld[0]);
+        rex::memory::store_and_swap<float>(p + 4u, wld[1]);
+        rex::memory::store_and_swap<float>(p + 8u, wld[2]);
+        std::memcpy(p + 12u, &w_const_raw, 4u);
+      }
+    }
+  }
+
+  ctx = saved_ctx;
+  ctx.fpscr.SetCSR(saved_csr);
+#endif
+}
+
+// ===========================================================================
+// Guest thread entry register sanitization (0x834C2020 start-up desync fix).
+//
+// SDK ThreadState aggregate-initializes PPCContext, which only zeroes byte 0
+// of each PPCRegister union (i8 s8), leaving bytes 1..7 with stale host heap
+// memory. Zero all uninitialized 64-bit GPRs/FPRs/ctr/reserved on entry to
+// the main thread (xstart, 0x827929B0) and XAPI worker threads (sub_82797768).
+// ===========================================================================
+extern "C" {
+REX_EXTERN(__imp__xstart);
+REX_EXTERN(__imp__sub_82797768);
+REX_EXTERN(__imp__sub_823EAE20);
+}
+
+REX_HOOK_RAW(xstart) {
+  doa4::ZeroUninitializedThreadRegisters(ctx, /*keep_args=*/1);
+  __imp__xstart(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82797768) {
+  doa4::ZeroUninitializedThreadRegisters(ctx, /*keep_args=*/2);
+  __imp__sub_82797768(ctx, base);
+}
+
+// ===========================================================================
+// DOA Online Avatar Lobby TV 60 fps hook (sub_823EAE20, fight_ResetOnlineStateRecord).
+//
+// The retail spectator stream (0x833F9F14) already runs at 60 fps, but retail
+// time-slices the local offscreen fight-to-TV capture across 2+ frames
+// (0x82E7621C = 3, plus optional idle skip 0x82E76240). Switching to single-frame
+// phase 1 (0x82E7621C = 1, 0x82E76240 = 0) works together with the corrected
+// case-1 runner in REX_HOOK_RAW(sub_824F4E90) (doa4_alpha_select_hooks.cpp +
+// doa4_lobby_tv.h), which avoids retail case 1's broken double-BeginTiling bug.
+// Purely local/visual; zero online desync risk.
+// ===========================================================================
+REX_HOOK_RAW(sub_823EAE20) {
+  __imp__sub_823EAE20(ctx, base);
+  namespace tv = doa4::lobby_tv;
+  const uint8_t spectator_mode = base[tv::kSpectatorModeAddr];
+  const uint32_t state = rex::memory::load_and_swap<uint32_t>(base + tv::kTvStateAddr);
+  const uint32_t phase = rex::memory::load_and_swap<uint32_t>(base + tv::kTvPhaseAddr);
+  if (tv::ShouldEnableSingleFrameMode(spectator_mode, state, phase)) {
+    DOA4_RB_ANNOUNCE(base + tv::kTvPhaseAddr, 4);
+    rex::memory::store_and_swap<uint32_t>(base + tv::kTvPhaseAddr, 1u);
+    DOA4_RB_ANNOUNCE(base + tv::kTvIdleSkipAddr, 4);
+    rex::memory::store_and_swap<uint32_t>(base + tv::kTvIdleSkipAddr, 0u);
+  }
 }

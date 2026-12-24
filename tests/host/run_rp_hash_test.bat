@@ -12,7 +12,7 @@ if "%REXSDK_DIR%"=="" set "REXSDK_DIR=%~dp0..\..\..\sdk-rp"
 set "OUT=%TEMP%\doa4_rp_hash_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rp_hash_host_test.exe" del "%OUT%\rp_hash_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\thirdparty\xxHash" "%~dp0rp_hash_host_test.cpp" "%~dp0..\..\src\retail\rp_hash.cpp" "%~dp0..\..\src\retail\rp_switch.cpp" "%~dp0..\..\src\retail\rp_answers.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rp_hash_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%~dp0..\..\src" /I"%REXSDK_DIR%\thirdparty\xxHash" "%~dp0rp_hash_host_test.cpp" "%~dp0..\..\src\retail\rp_hash.cpp" "%~dp0..\..\src\retail\rp_switch.cpp" "%~dp0..\..\src\retail\rp_answers.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rp_hash_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

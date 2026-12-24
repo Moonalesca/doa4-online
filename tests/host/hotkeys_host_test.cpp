@@ -120,7 +120,7 @@ static void table_order_and_defaults() {
   struct Row {
     const char *cvar, *label, *key;
   };
-  const Row want[10] = {
+  const Row want[14] = {
       {"bind_doa4_menu", "Open / close this menu", "Escape"},
       {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
       {"bind_doa4_photo", "Take a photo", "F12"},
@@ -130,10 +130,14 @@ static void table_order_and_defaults() {
       {"bind_doa4_diag", "Diagnostics overlay", "F6"},
       {"bind_debug_overlay", "Debug overlay", "F3"},
       {"bind_settings", "Settings overlay", "F4"},
+      {"bind_achievements", "Achievements overlay", "F5"},
       {"bind_console", "Console", "Backtick"},
+      {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
+      {"bind_doa4_freecam", "Toggle free camera", "F1"},
+      {"bind_doa4_frame_data", "Cycle frame data overlay", "F2"},
   };
-  CHECK(kHotkeys.size() == 10);
-  for (size_t i = 0; i < 10 && i < kHotkeys.size(); ++i) {
+  CHECK(kHotkeys.size() == 14);
+  for (size_t i = 0; i < 14 && i < kHotkeys.size(); ++i) {
     CHECK(std::strcmp(kHotkeys[i].cvar, want[i].cvar) == 0);
     CHECK(std::strcmp(kHotkeys[i].label, want[i].label) == 0);
     CHECK(std::strcmp(kHotkeys[i].default_key, want[i].key) == 0);
@@ -143,7 +147,11 @@ static void table_order_and_defaults() {
   CHECK(std::strcmp(kHotkeys[kPhoto].cvar, "bind_doa4_photo") == 0);
   CHECK(std::strcmp(kHotkeys[kFps].cvar, "bind_doa4_fps") == 0);
   CHECK(std::strcmp(kHotkeys[kNetStats].cvar, "bind_doa4_netstats") == 0);
+  CHECK(std::strcmp(kHotkeys[kAchievements].cvar, "bind_achievements") == 0);
   CHECK(std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
+  CHECK(std::strcmp(kHotkeys[kHitboxes].cvar, "bind_doa4_hitboxes") == 0);
+  CHECK(std::strcmp(kHotkeys[kFreeCam].cvar, "bind_doa4_freecam") == 0);
+  CHECK(std::strcmp(kHotkeys[kFrameData].cvar, "bind_doa4_frame_data") == 0);
   CHECK(IsMouseKey("LMB") && IsMouseKey("RMB") && IsMouseKey("MMB"));
   CHECK(!IsMouseKey("lmb") && !IsMouseKey("Escape") && !IsMouseKey("") && !IsMouseKey("M"));
 }
@@ -153,6 +161,10 @@ static void assign_swaps_within_hotkeys() {
   const Tables t = Defaults();
   // photo F12 <- F7: fps (F7) gets photo's F12.
   Expect("photo<-F7", Assign(t, H(kPhoto), "F7"), {{H(kFps), "F12"}, {H(kPhoto), "F7"}}, "", {});
+  // achievements F5 <- F13 (rebind to free key), F5 <- F2 (swaps with frame data), and F5 <- F7 (swaps with fps).
+  Expect("achievements<-F13", Assign(t, H(kAchievements), "F13"), {{H(kAchievements), "F13"}}, "", {});
+  Expect("achievements<-F2", Assign(t, H(kAchievements), "F2"), {{H(kFrameData), "F5"}, {H(kAchievements), "F2"}}, "", {});
+  Expect("achievements<-F7", Assign(t, H(kAchievements), "F7"), {{H(kFps), "F5"}, {H(kAchievements), "F7"}}, "", {});
   // A photo row with no key: fps gets (none), which is a swap, not a clear.
   Tables n = Defaults();
   n.hotkey_keys[kPhoto] = "";
@@ -238,7 +250,7 @@ static void assign_same_key_is_no_change() {
   Expect("Guide<-none", Assign(t, K(kGuide), ""), {}, "", {});
   // A row past either table is no change (and no out-of-range read: the runner is built hardened).
   Expect("K99<-F1", Assign(t, K(99), "F1"), {}, "", {});
-  Expect("H10<-F1", Assign(t, H(10), "F1"), {}, "", {});
+  Expect("H14<-F13", Assign(t, H(14), "F13"), {}, "", {});
 }
 
 static void clear_never_swaps() {
@@ -473,7 +485,7 @@ static void gate_swallows_hk35() {
   const auto event_is = [](std::string_view key) {  // the naive match: "" equals an event with no name
     return [key](std::string_view name) { return name == key; };
   };
-  CHECK(kConsole == 9 && std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
+  CHECK(kConsole == 10 && std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
   // Rule 1: the console's key, typing in the open console: passes, so the binds (z 0) close it.
   CHECK(!GateSwallows(true, true, "Backtick", "F11", false, sdk_is("Backtick")));
   CHECK(!GateSwallows(true, true, "Backtick", "F11", true, sdk_is("Backtick")));  // a held key: the binds eat repeats
@@ -584,15 +596,17 @@ static void menu_key_at_start_m1() {
   CHECK(MenuKeyAtStart("F11", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // the second row: fullscreen
   CHECK(why == "bind_doa4_menu \"F11\" is also bind_doa4_fullscreen's key: the menu keeps Escape");
   why = "stale";
-  CHECK(MenuKeyAtStart("F1", FakeIsKeyName, &why, others, FakeSameKey) == "F1");  // a free key is kept
+  CHECK(MenuKeyAtStart("F13", FakeIsKeyName, &why, others, FakeSameKey) == "F13");  // a free key is kept
   CHECK(why.empty());
+  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // frame data holds F2
+  CHECK(why == "bind_doa4_menu \"F2\" is also bind_doa4_frame_data's key: the menu keeps Escape");
   // the fps row moved off F7 (its own saved value, applied before the menu's): F7 is free
   std::vector<std::pair<std::string, std::string>> moved = others;
-  moved[kFps - 1].second = "F2";
+  moved[kFps - 1].second = "F13";
   CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why, moved, FakeSameKey) == "F7");
   CHECK(why.empty());
-  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
-  CHECK(why == "bind_doa4_menu \"F2\" is also bind_doa4_fps's key: the menu keeps Escape");
+  CHECK(MenuKeyAtStart("F13", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
+  CHECK(why == "bind_doa4_menu \"F13\" is also bind_doa4_fps's key: the menu keeps Escape");
   // one key under two names (same_key): NumpadEnter is Return
   moved[kFps - 1].second = "Return";
   CHECK(MenuKeyAtStart("NumpadEnter", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
@@ -672,7 +686,7 @@ static void apply_all_or_undo_m4() {
   }
   // A reset with three changes: three hotkeys moved off their defaults and back; the 2nd save fails, the 3rd never runs.
   Tables moved = before;
-  moved.hotkey_keys[kFullscreen] = "F1";
+  moved.hotkey_keys[kFullscreen] = "F13";
   moved.hotkey_keys[kPhoto] = "F2";
   moved.hotkey_keys[kFps] = "F5";
   const Outcome reset = ResetHotkeys(moved);
@@ -682,7 +696,7 @@ static void apply_all_or_undo_m4() {
     const ApplyResult r = ApplyAllOrUndo(moved, reset.changes, [&](const Change& c) { return s.Apply(c); });
     CHECK(r.failed == std::optional<size_t>(1) && !r.undo_failed);
     CHECK(s.t.hotkey_keys == moved.hotkey_keys);
-    CHECK(s.log == (std::vector<std::string>{"H1=F11", "H2=F12", "H2=F2", "H1=F1"}));
+    CHECK(s.log == (std::vector<std::string>{"H1=F11", "H2=F12", "H2=F2", "H1=F13"}));
   }
   {  // an undo fails too: reported, and the undo goes on to the first change
     Store s{before, 0, {2, 3}};
@@ -736,6 +750,42 @@ static void parse_test_menu_save_b2() {
   }
 }
 
+// Issue #56: SDK 0.13 Keyboard defaults include comma-separated pairs (e.g. "Z,Tab", "Semicolon,Space").
+// Assigning a key held in another Keyboard row's comma-separated list strips it from that list so no key fires twice.
+static void multi_key_list_conflicts_issue56() {
+  Group("multi_key_list_conflicts_issue56");
+  Tables t = Defaults();
+  t.keyboard_keys[kA] = "Semicolon,Space";
+  t.keyboard_keys[kBack] = "Z,Tab";
+
+  // Assigning A -> Z strips Z from Back ("Z,Tab" -> "Tab") and gives A "Z".
+  Expect("A->Z strips Back", Assign(t, K(kA), "Z"), {{K(kBack), "Tab"}, {K(kA), "Z"}}, "", {});
+
+  // Assigning A -> Space (which A already contains in its pair) replaces A with single "Space".
+  Expect("A->Space narrows A", Assign(t, K(kA), "Space"), {{K(kA), "Space"}}, "", {});
+
+  // Assigning A -> F12 (held by Photo hotkey) gives Photo the first usable single key from A's pair ("Semicolon").
+  Expect("A->F12 hands hotkey first key", Assign(t, K(kA), "F12"),
+         {{H(kPhoto), "Semicolon"}, {K(kA), "F12"}}, "", {});
+
+  // ResetHotkeys strips colliding default hotkey keys out of a multi-key Keyboard row without clearing the rest.
+  Tables t2 = Defaults();
+  t2.keyboard_keys[kBack] = "F12,Tab";
+  t2.hotkey_keys[kPhoto] = "F2";
+  Expect("ResetHotkeys strips F12 from Back", ResetHotkeys(t2),
+         {{K(kBack), "Tab"}, {H(kPhoto), "F12"}}, "", {});
+
+  // ResetKeyboard spares the menu key inside a multi-key default and clears non-menu hotkeys colliding with either key.
+  Tables t3 = Defaults();
+  t3.hotkey_keys[kMenu] = "Z";
+  t3.hotkey_keys[kPhoto] = "Tab";
+  std::vector<std::string> defs = kKeyDefaults;
+  defs[kBack] = "Z,Tab";
+  t3.keyboard_keys[kBack] = "RShift";
+  Expect("ResetKeyboard strips menu key and clears colliding hotkey", ResetKeyboard(t3, defs),
+         {{K(kBack), "Tab"}, {H(kPhoto), ""}}, "", {H(kPhoto)});
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -768,6 +818,7 @@ int main(int argc, char** argv) {
   apply_all_or_undo_m4();
   parse_test_hotkey_hk49();
   parse_test_menu_save_b2();
+  multi_key_list_conflicts_issue56();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

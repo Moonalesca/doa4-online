@@ -587,13 +587,13 @@ static void TestDefaultsAreProduction() {
   {
     // X040 Task 2: the import checks the recipe entries plus the 0.4.0 fixes' six, and converts at kX040.
     const Hooks d;
-    CKF(d.disc.size() == 137 && d.game.size() == 24, "default tables %zu / %zu", d.disc.size(), d.game.size());
+    CKF(d.disc.size() == 138 && d.game.size() == 25, "default tables %zu / %zu", d.disc.size(), d.game.size());
     CK(d.disc.data() == CheckedDiscEntries().data() && d.game.data() == CheckedGameEntries().data());
     auto same = [](const EntryRef& a, const EntryRef& b) {
       return a.arc == b.arc && a.index == b.index && a.size == b.size && std::string(a.sha1) == b.sha1;
     };
-    bool fix_tail = d.disc.size() == 137 && d.game.size() == 24 && FixDiscEntries().size() == 3 && FixGameEntries().size() == 3;
-    for (size_t i = 0; fix_tail && i < 3; ++i)
+    bool fix_tail = d.disc.size() == 138 && d.game.size() == 25 && FixDiscEntries().size() == 4 && FixGameEntries().size() == 4;
+    for (size_t i = 0; fix_tail && i < 4; ++i)
       fix_tail = same(d.disc[134 + i], FixDiscEntries()[i]) && same(d.game[21 + i], FixGameEntries()[i]);
     CK(fix_tail);
     bool head = d.disc.size() >= 134 && d.game.size() >= 21;

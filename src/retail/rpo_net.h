@@ -49,7 +49,7 @@
 #include <string_view>
 #include <vector>
 
-#include <rex/system/xam/live_endpoint.h>  // standard library only
+#include <rex/xam/live_endpoint.h>  // standard library only
 
 namespace doa4::rpo::net {
 
@@ -89,9 +89,9 @@ enum class Route { kBind, kSendTo, kRecvFrom };  // = xam::LiveRoute
 enum class Kind { kNoAnswer, kUse, kDrop };      // = xam::LiveAddressKind
 struct Address {
   Kind kind = Kind::kNoAnswer;
-  rex::kernel::xam::LiveEndpoint endpoint;  // kUse only
+  rex::xam::LiveEndpoint endpoint;  // kUse only
 };
 inline constexpr uint32_t kLoopback = 0x7F000001;  // 127.0.0.1, most significant octet first
-Address AnswerAddress(Route route, rex::kernel::xam::LiveEndpoint endpoint);
+Address AnswerAddress(Route route, rex::xam::LiveEndpoint endpoint);
 
 }  // namespace doa4::rpo::net

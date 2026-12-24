@@ -29,6 +29,7 @@ struct AlphaRecipe {
   double hue, spread, sat;
 };
 inline constexpr AlphaRecipe kAlphaRed{352.0, 0.3, 1.2}, kAlphaBlue{238.0, 0.3, 1.2}, kAlphaLilac{256.0, 0.3, 1.1};
+inline constexpr AlphaRecipe kAlphaLightBlue{212.0, 0.3, 1.0}, kAlphaFallenAngel{275.0, 0.3, 1.25};
 
 // One RGB565 word recoloured: to HSV (doubles), h' = (hue / 360 + (h - 0.5) * spread) mod 1, s' = min(1, s * sat),
 // back to RGB, each channel rounded half to even. Defined for recipes with 0 <= hue <= 360, -1 <= spread <= 1 and
@@ -113,7 +114,7 @@ std::optional<Bytes> Make(std::string_view slot, std::span<const uint8_t> source
 // The retail file each slot is made from: its global file number, its entry in chrthree.afs, and the size and
 // SHA-1 the entry has on the supported disc. A source that differs is not passed to Make.
 struct SourceDef { const char* slot; uint16_t file; uint32_t afs_entry; uint64_t size; const char* sha1; };
-inline constexpr SourceDef kSources[7] = {
+inline constexpr SourceDef kSources[9] = {
     {"alpha_red", 427, 22, 3758080, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
     {"alpha_blue", 427, 22, 3758080, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
     {"alpha_lilac", 427, 22, 3758080, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
@@ -121,8 +122,10 @@ inline constexpr SourceDef kSources[7] = {
     {"spartan_h3_orchid", 445, 40, 18741248, "7467381f8b20fa3a0ab739e3f4486ddba81b3fe2"},
     {"spartan_h2_orange", 437, 32, 18741248, "05274f0370b48e8306580d3585ce7f6de655e098"},
     {"spartan_h2_cyan", 447, 42, 18741248, "9c4fc2f8019a2b12a1c5bfd9374a4d2d8f1b40ea"},
+    {"alpha_light_blue", 427, 22, 3758080, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
+    {"alpha_fallen_angel", 427, 22, 3758080, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
 };
-static_assert(sizeof(kSources) / sizeof(kSources[0]) == 7, "seven colour slots: seven source rows");
+static_assert(sizeof(kSources) / sizeof(kSources[0]) == 9, "nine colour slots: nine source rows");
 static_assert(
     [] {
       for (const SourceDef& s : kSources) {

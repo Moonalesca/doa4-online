@@ -12,7 +12,7 @@ if not defined ONLINE_VIEW_OUT set "ONLINE_VIEW_OUT=%TEMP%\doa4_online_view_test
 set "OUT=%ONLINE_VIEW_OUT%"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\online_view_host_test.exe" del "%OUT%\online_view_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "%~dp0online_view_host_test.cpp" "%~dp0..\..\src\doa4_online_view.cpp" "%~dp0..\..\src\net\np_rules.cpp" "%~dp0..\..\src\net\np_wire.cpp" /Fo"%OUT%\\" /Fe"%OUT%\online_view_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "%~dp0online_view_host_test.cpp" "%~dp0..\..\src\doa4_online_view.cpp" "%~dp0..\..\src\doa4_doa3_import_flow.cpp" "%~dp0..\..\src\doa4_doa2u_import_flow.cpp" "%~dp0..\..\src\doa4_doa2u_import_runner.cpp" "%~dp0..\..\src\doa4_doa2u_importer_get.cpp" "%~dp0..\..\src\doa4_doa2u_import_swap.cpp" "%~dp0..\..\src\doa4_gamefiles.cpp" "%~dp0..\..\src\doa4_xdvdfs.cpp" "%~dp0..\..\src\net\np_rules.cpp" "%~dp0..\..\src\net\np_wire.cpp" /Fo"%OUT%\\" /Fe"%OUT%\online_view_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

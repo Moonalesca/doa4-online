@@ -1561,6 +1561,70 @@ static void TestOpenGetsGatewayAddress() {
          g.open_addr.size(), to_gw);
 }
 
+static void TestIndependentRetailAndLobbySlots() {
+  std::printf("group: independent_retail_and_lobby_slots\n");
+  FakeRouter r;
+  FakeGateway g;
+  upnp::detail::Timing t;
+  t.renew_ms = 60;
+  t.retry_ms = 40;
+  t.lease_ms = 500;
+  Reset(&r, &g, t);
+  // Retail maps 7240 while Lobby stays idle.
+  upnp::MapAsync(7240, kAll, upnp::Slot::kRetail);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kRetail).state == upnp::State::kOk; }, 1000));
+  CHECK(upnp::Get(upnp::Slot::kLobby).state == upnp::State::kIdle);
+  CHECK(upnp::Get(upnp::Slot::kRetail).external_port == 7240);
+  // Lobby maps 7200 independently; Retail stays kOk and neither deletes the other.
+  upnp::MapAsync(7200, kAll, upnp::Slot::kLobby);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kLobby).state == upnp::State::kOk; }, 1000));
+  CHECK(upnp::Get(upnp::Slot::kRetail).state == upnp::State::kOk);
+  CHECK(upnp::Get(upnp::Slot::kLobby).external_port == 7200);
+  // Both slots renew on the shared worker.
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(r.mu);
+    int c7240 = 0, c7200 = 0;
+    for (const auto& a : r.adds) {
+      if (a.port == 7240) ++c7240;
+      if (a.port == 7200) ++c7200;
+    }
+    return c7240 >= 2 && c7200 >= 2;
+  }, 1500));
+  // Unmapping Lobby deletes only 7200; Retail stays kOk and keeps 7240 mapped.
+  upnp::Unmap(upnp::Slot::kLobby);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kLobby).state == upnp::State::kIdle; }, 1000));
+  CHECK(upnp::Get(upnp::Slot::kRetail).state == upnp::State::kOk);
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    CHECK(r.deletes.size() == 1 && r.deletes[0] == 7200);
+  }
+  // Shutdown cleans up Retail (7240) too.
+  upnp::Shutdown(2000);
+  CHECK(upnp::Get(upnp::Slot::kRetail).state == upnp::State::kIdle);
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    CHECK(r.deletes.size() == 2 && r.deletes[0] == 7200 && r.deletes[1] == 7240);
+  }
+  // Shared-port guard: if both slots map the same port, unmapping one keeps the router mapping until both unmap.
+  FakeRouter r2;
+  Reset(&r2, &g);
+  upnp::MapAsync(7240, kAll, upnp::Slot::kRetail);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kRetail).state == upnp::State::kOk; }, 1000));
+  upnp::MapAsync(7240, kAll, upnp::Slot::kLobby);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kLobby).state == upnp::State::kOk; }, 1000));
+  upnp::Unmap(upnp::Slot::kLobby);
+  CHECK(WaitFor([&] { return upnp::Get(upnp::Slot::kLobby).state == upnp::State::kIdle; }, 1000));
+  {
+    std::lock_guard<std::mutex> l(r2.mu);
+    CHECK(r2.deletes.empty());
+  }
+  upnp::Shutdown(2000);
+  {
+    std::lock_guard<std::mutex> l(r2.mu);
+    CHECK(r2.deletes.size() == 1 && r2.deletes[0] == 7240);
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const auto t0 = Clock::now();
@@ -1610,6 +1674,7 @@ int main() {
   TestNatPmpShippedCapEndsMap();
   TestNoAnswerDeletesPossibleGrant();
   TestOpenGetsGatewayAddress();
+  TestIndependentRetailAndLobbySlots();
   FakeRouter last;
   Reset(&last);
   std::printf("info: run time %lld ms\n", (long long)Ms(t0));

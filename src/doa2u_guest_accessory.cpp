@@ -1,7 +1,8 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "doa2u_guest_accessory.h"
 #include "doa2u_surface.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
+#include "rollback/rb_announce.h"
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -19,9 +20,9 @@ std::vector<uint8_t> AccessorySignature(uint8_t* base,uint32_t descriptor,uint32
 void EmitAccessoryDraw(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind,uint32_t stage){
  if((kind!=0 && kind!=8) || (kind==8 && (stage>=3 || REX_LOAD_U8(descriptor)!=8)))throw std::runtime_error("unsupported source accessory draw");
  if(kind==0 && (!REX_LOAD_U8(descriptor+1) || REX_LOAD_U8(descriptor)==3))return;
- const auto saved=ctx;const auto host=ctx.fpscr.getcsr();std::array<uint8_t,64> matrix{};std::memcpy(matrix.data(),base+0x8319F2C0,64);
+ const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> matrix{};std::memcpy(matrix.data(),base+0x8319F2C0,64);
  struct Restore {PPCContext& ctx;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& matrix;
-  ~Restore(){ctx=saved;ctx.fpscr.setcsr(host);std::memcpy(base+0x8319F2C0,matrix.data(),64);}} restore{ctx,saved,host,base,matrix};
+  ~Restore(){ctx=saved;ctx.fpscr.SetCSR(host);DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,matrix.data(),64);}} restore{ctx,saved,host,base,matrix};
  // DOA4 Online: the patch stored SourceMatrixAngles(descriptor+144) into the guest descriptor's angles at +18/+20/+22
  // here (kind 0, stage 0). Removed (DOA2U phase 2 deviation 5): no host code reads them, and the draw below takes the
  // +144 matrix itself.
@@ -29,8 +30,9 @@ void EmitAccessoryDraw(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_
  if(!owner || part>1)throw std::runtime_error("invalid source accessory ownership");
  const auto holder=REX_LOAD_U32(owner+0x38708+part*4);if(!holder)throw std::runtime_error("missing accessory model");
  static constexpr uint32_t offsets[]={2,26,50};
- if(kind==0)std::memcpy(base+0x8319F2C0,base+descriptor+144,64);
+ if(kind==0){DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,base+descriptor+144,64);}
  ctx.r1.u64-=256;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);
+ DOA4_RB_ANNOUNCE(base+ctx.r1.u32+80,16);
  std::memcpy(base+ctx.r1.u32+80,base+0x8319F2F0,16);
  REX_STORE_U32(ctx.r1.u32+100,REX_LOAD_U32(owner+0x3872c));REX_STORE_U32(ctx.r1.u32+108,REX_LOAD_U8(owner+0x38740));
  ctx.r3.u64=holder;ctx.r4.u64=kind==0?REX_LOAD_U16(descriptor+10):REX_LOAD_U16(REX_LOAD_U32(descriptor+16)+offsets[stage]);

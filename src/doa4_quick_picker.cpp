@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "doa4_random_costume.h"
+#include "doa4_random_costume_slot.h"
 
 namespace doa4::quick_picker {
 
@@ -13,6 +14,7 @@ void Reset(State& s) {
   s.costume_prev = 0;
   s.list_prev = 0;
   s.from_open_list = false;
+  s.confirm_button = 0;
 }
 
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
@@ -24,6 +26,15 @@ uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, co
   }
   const uint8_t fixed = rpo::gate::FixedCount(character, s, max);
   return std::max<uint32_t>(1u, fixed);
+}
+
+uint32_t PickerCountWithRandom(uint32_t actual_count) {
+  return random_costume_slot::ListCountWithRandom(actual_count);
+}
+
+uint8_t ConfirmButtonFromPressed(uint32_t pressed) {
+  const std::optional<int> button = doa2u_select::ConfirmButton(pressed);
+  return (button && *button >= 0 && *button <= 3) ? uint8_t(*button) : uint8_t(0);
 }
 
 rpo::gate::FixedPick RollRandomPick(const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
@@ -79,6 +90,7 @@ doa2u_select::ListStep HandleOpenListInput(State& s, int step, uint32_t pressed,
 int ResolveCommitVariant(State& s, int game_variant, const doa2u_select::Dims* dims, bool from_open_list) {
   s.doa2u.open = false;
   s.from_open_list = false;
+  s.confirm_button = 0;
   if (from_open_list) return game_variant;
   if (dims != nullptr && dims->rows == 1 && dims->underwear > 1) {
     int button = -1;
@@ -126,16 +138,18 @@ int ListDirectionStep(uint32_t held, uint32_t dir_repeat) {
   return 0;
 }
 
-bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims) {
+bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count) {
   if (s.doa2u.open && open_dims != nullptr && open_dims->rows > 1) return true;
+  if (random_costume_slot::IsRandomCursor(costume, list_count)) return true;
   return costume >= kNativeSpriteLimit;
 }
 
-std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims) {
+std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count) {
   if (s.doa2u.open && open_dims != nullptr && open_dims->rows > 1) {
     const int cur = std::clamp(s.doa2u.cursor, 0, open_dims->rows - 1);
     return "STYLE " + std::to_string(cur + 1) + "/" + std::to_string(open_dims->rows);
   }
+  if (random_costume_slot::IsRandomCursor(costume, list_count)) return "RANDOM";
   return "COS. " + std::to_string(costume + 1u);
 }
 

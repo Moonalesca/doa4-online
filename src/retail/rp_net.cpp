@@ -169,6 +169,44 @@ uint32_t DataHash(std::span<const uint8_t> bytes) {
   return h;
 }
 
+void LiveQosTracker::Track(uint32_t block_addr, std::vector<LiveQosEntry> entries) {
+  if (block_addr == 0u) return;
+  Release(block_addr);
+  if (blocks_.size() >= kMaxBlocks) {
+    blocks_.erase(blocks_.begin());
+  }
+  blocks_.push_back(Block{block_addr, std::move(entries)});
+}
+
+bool LiveQosTracker::Release(uint32_t block_addr) {
+  if (block_addr == 0u) return false;
+  const auto it = std::remove_if(blocks_.begin(), blocks_.end(),
+                                 [block_addr](const Block& b) { return b.addr == block_addr; });
+  if (it == blocks_.end()) return false;
+  blocks_.erase(it, blocks_.end());
+  return true;
+}
+
+void LiveQosTracker::Clear() { blocks_.clear(); }
+
+std::vector<LiveQosUpdate> LiveQosTracker::CollectUpdates(
+    const std::function<std::optional<uint32_t>(uint32_t)>& ping_fn) {
+  std::vector<LiveQosUpdate> out;
+  if (!ping_fn || blocks_.empty()) return out;
+  for (Block& b : blocks_) {
+    for (LiveQosEntry& e : b.entries) {
+      if (e.player_number == 0u) continue;
+      const std::optional<uint32_t> measured = ping_fn(e.player_number);
+      if (!measured) continue;
+      const uint16_t clamped = uint16_t(std::min<uint32_t>(*measured, 65535u));
+      if (clamped == e.last_ms) continue;
+      e.last_ms = clamped;
+      out.push_back(LiveQosUpdate{b.addr + e.info_offset + 12u, clamped});
+    }
+  }
+  return out;
+}
+
 int CopyOf(std::span<const uint8_t, 36> xnaddr) {
   for (int k = 1; k <= 2; ++k) {
     const std::array<uint8_t, 36> record = XnAddrBytes(k);

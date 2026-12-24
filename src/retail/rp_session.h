@@ -84,8 +84,9 @@ inline constexpr uint32_t kSetProperty = 0x000B0007;  // XUserSetProperty
 inline constexpr uint32_t kCreate = 0x000B0010;       // XSessionCreate
 inline constexpr uint32_t kJoin = 0x000B0012;         // XSessionJoinLocal / Remote (not answered by this round)
 inline constexpr uint32_t kSearch = 0x000B0016;       // XSessionSearch
+inline constexpr uint32_t kSearchById = 0x000B001B;   // XSessionSearchByID
 inline constexpr uint32_t kContextRequestSize = 0x18, kPropertyRequestSize = 0x20, kCreateRequestSize = 0x1C,
-                          kSearchRequestSize = 0x20;
+                          kSearchRequestSize = 0x20, kSearchByIdRequestSize = 0x14;
 inline constexpr uint32_t kInfoSize = 0x3C, kHeaderSize = 0x8, kResultSize = 0x5C, kContextSize = 0x8,
                           kPropertySize = 0x18;
 inline constexpr uint32_t kHostFlag = 0x1;  // XSESSION_CREATE_HOST
@@ -178,6 +179,19 @@ struct SearchReply {
 // leaves out the asker's own room; this check by number stays).
 SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index,
                         HostForm form = HostForm::kCopy);
+
+// ---- XSessionSearchByID (0xFB / 0x000B001B) ----
+struct SearchByIdRequest {
+  uint32_t user_index = 0;
+  uint64_t sid = 0;
+  uint32_t results_size = 0;
+  uint32_t results_ptr = 0;
+};
+SearchByIdRequest DecodeSearchById(std::span<const uint8_t, kSearchByIdRequestSize> b);
+// Emits at most 1 result with compact contexts {3, 4, 5, 0x0000800A} and property {0x10000001} so the reply always
+// fits within DOA4's 180-byte buffer (<= 160 B). When `!session`, writes a 0-result 8-byte header.
+SearchReply BuildSearchById(const SearchByIdRequest& r, const std::optional<Session>& session,
+                            HostForm form = HostForm::kCopy);
 
 // "<16 uppercase hex>" for a session id (the store's file name form).
 std::string IdText(uint64_t id);

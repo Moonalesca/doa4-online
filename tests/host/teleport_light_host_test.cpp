@@ -744,20 +744,20 @@ static void TestNinthKey() {
   World w;
   SetPlayerSlot(w.f, 0, 0);
   SetLoadRow(w.f, 0, 16, kRed);
-  for (uint32_t i = 0; i < 9; ++i) {
+  for (uint32_t i = 0; i < tl::kMaxLightSets + 1; ++i) {
     SetList(w.f, kDescA + 0x100 * i);
     const std::optional<uint32_t> r = w.Swap(kCallA, 0, Efc(kDescA + 0x100 * i, kDescB + 0x100 * i));
-    if (i < 8) {
+    if (i < tl::kMaxLightSets) {
       CKF(r == std::optional<uint32_t>(SetDesc(i, 0)), "key %u (place %u): %08x", i + 1, i, r.value_or(0));
       CKF(!w.store.Full(), "full after key %u", i + 1);
     } else {
-      CKF(!r.has_value() && w.store.Full(), "the 9th key: %s, full %d", r ? "swapped" : "none", int(w.store.Full()));
+      CKF(!r.has_value() && w.store.Full(), "key past capacity: %s, full %d", r ? "swapped" : "none", int(w.store.Full()));
     }
   }
-  CKF(w.builds.size() == 8, "%zu builds", w.builds.size());
+  CKF(w.builds.size() == tl::kMaxLightSets, "%zu builds", w.builds.size());
   SetList(w.f, kDescA);
   CK(w.Swap(kCallA, 0) == std::optional<uint32_t>(SetDesc(0, 0)));  // a built set is still served
-  CKF(w.builds.size() == 8, "%zu builds", w.builds.size());
+  CKF(w.builds.size() == tl::kMaxLightSets, "%zu builds", w.builds.size());
 }
 
 static void TestBuildOnce() {
@@ -927,7 +927,7 @@ static void TestRecipeIndexSlots() {
     CKF(r == std::optional<uint32_t>(i), "%s: %d (want %u)", d.name, r ? int(*r) : -1, i);
     ++i;
   }
-  CKF(i == 3, "%u Alpha rows", i);
+  CKF(i == 5, "%u Alpha rows", i);
   // D1's order, by hand: red 0, blue 1, lilac 2
   World w;
   SetPlayerSlot(w.f, 0, 0);
@@ -983,9 +983,10 @@ static void TestRecipeForIndex() {
     ++i;
   }
   CKF(!tl::RecipeForIndex(i).has_value() && !tl::RecipeForIndex(0xFFFFFFFFu).has_value(), "past the %u rows", i);
-  // D1's order, by hand: red 0, blue 1, lilac 2
-  const cg::AlphaRecipe pins[3] = {cg::kAlphaRed, cg::kAlphaBlue, cg::kAlphaLilac};
-  for (uint32_t k = 0; k < 3; ++k) {
+  // D1's order, by hand: red 0, blue 1, lilac 2, light_blue 3, fallen_angel 4
+  const cg::AlphaRecipe pins[5] = {cg::kAlphaRed, cg::kAlphaBlue, cg::kAlphaLilac, cg::kAlphaLightBlue,
+                                   cg::kAlphaFallenAngel};
+  for (uint32_t k = 0; k < 5; ++k) {
     const std::optional<cg::AlphaRecipe> got = tl::RecipeForIndex(k);
     CKF(got && got->hue == pins[k].hue && got->sat == pins[k].sat, "index %u", k);
   }
@@ -1266,6 +1267,88 @@ static void TestRewriteBe32() {
   CK(tl::SetIntact(f.g, s, kSetVa) && f.Get32(d1) == built1);
 }
 
+static void TestSetStoreDeterministicPerRecipe() {
+  Group("SetStoreDeterministicPerRecipe");
+
+  auto make_cb = [](std::vector<uint32_t>* indices) {
+    return [indices](uint32_t index, tl::LightSet* out) {
+      if (indices) indices->push_back(index);
+      out->desc[0] = SetDesc(index, 0);
+      out->desc[1] = SetDesc(index, 1);
+      out->data_hash = 0x100u + index;
+      return true;
+    };
+  };
+
+  // Peer A: speculative P0 (red=0) teleports first, rolls back, then P1 (blue=1) and lilac=2 teleport.
+  // Peer B: never speculates P0; P1 (blue=1) teleports first, then lilac=2, then P0 (red=0).
+  // Both peers MUST assign identical block indices and descriptors to every recipe.
+  tl::SetStore peer_a(/*deterministic_per_recipe=*/true);
+  tl::SetStore peer_b(/*deterministic_per_recipe=*/true);
+  std::vector<uint32_t> built_a, built_b;
+  uint32_t idx_a = 99, idx_b = 99;
+
+  const auto a_red = peer_a.Get({0, kDescA, kDescB}, make_cb(&built_a), &idx_a);
+  CK(a_red.has_value() && idx_a == 0 && a_red->desc[0] == SetDesc(0, 0));
+
+  const auto a_blue = peer_a.Get({1, kDescA, kDescB}, make_cb(&built_a), &idx_a);
+  const auto b_blue = peer_b.Get({1, kDescA, kDescB}, make_cb(&built_b), &idx_b);
+  CKF(a_blue.has_value() && b_blue.has_value() && idx_a == 1 && idx_b == 1 && a_blue->desc[0] == b_blue->desc[0] &&
+          a_blue->desc[1] == b_blue->desc[1],
+      "blue mismatch: A idx=%u desc0=%08x, B idx=%u desc0=%08x", idx_a, a_blue ? a_blue->desc[0] : 0u, idx_b,
+      b_blue ? b_blue->desc[0] : 0u);
+
+  const auto a_lilac = peer_a.Get({2, kDescA, kDescB}, make_cb(&built_a), &idx_a);
+  const auto b_lilac = peer_b.Get({2, kDescA, kDescB}, make_cb(&built_b), &idx_b);
+  CKF(a_lilac.has_value() && b_lilac.has_value() && idx_a == 2 && idx_b == 2 && a_lilac->desc[0] == b_lilac->desc[0],
+      "lilac mismatch: A idx=%u, B idx=%u", idx_a, idx_b);
+
+  const auto b_red = peer_b.Get({0, kDescA, kDescB}, make_cb(&built_b), &idx_b);
+  CKF(b_red.has_value() && idx_b == 0 && b_red->desc[0] == a_red->desc[0] && b_red->desc[1] == a_red->desc[1],
+      "red mismatch: B idx=%u desc0=%08x", idx_b, b_red ? b_red->desc[0] : 0u);
+
+  // Second efc0 source pair maps deterministically to places kAlphaRecipeStride + recipe regardless of recipe order.
+  const uint32_t kDescA2 = kDescA + 0x100, kDescB2 = kDescB + 0x100;
+  uint32_t idx_s2 = 99;
+  const auto s2_lilac = peer_a.Get({2, kDescA2, kDescB2}, make_cb(nullptr), &idx_s2);
+  CKF(s2_lilac.has_value() && idx_s2 == tl::kAlphaRecipeStride + 2, "source2 lilac idx=%u (want %u)", idx_s2,
+      tl::kAlphaRecipeStride + 2);
+  const auto s2_red = peer_a.Get({0, kDescA2, kDescB2}, make_cb(nullptr), &idx_s2);
+  CKF(s2_red.has_value() && idx_s2 == tl::kAlphaRecipeStride + 0, "source2 red idx=%u (want %u)", idx_s2,
+      tl::kAlphaRecipeStride + 0);
+  const auto s2_blue = peer_a.Get({1, kDescA2, kDescB2}, make_cb(nullptr), &idx_s2);
+  CKF(s2_blue.has_value() && idx_s2 == tl::kAlphaRecipeStride + 1, "source2 blue idx=%u (want %u)", idx_s2,
+      tl::kAlphaRecipeStride + 1);
+
+  // Failed build on one recipe caches failure and never blocks other recipes.
+  tl::SetStore fail_store(/*deterministic_per_recipe=*/true);
+  int fail_calls = 0;
+  const auto fail_cb = [&fail_calls](uint32_t, tl::LightSet*) {
+    ++fail_calls;
+    return false;
+  };
+  CK(!fail_store.Get({1, kDescA, kDescB}, fail_cb).has_value());
+  CK(!fail_store.Get({1, kDescA, kDescB}, fail_cb).has_value());
+  CKF(fail_calls == 1, "failed recipe retried: %d calls", fail_calls);
+  uint32_t ok_idx = 99;
+  const auto ok_lilac = fail_store.Get({2, kDescA, kDescB}, make_cb(nullptr), &ok_idx);
+  CK(ok_lilac.has_value() && ok_idx == 2 && !fail_store.Full());
+
+  // Filling all kMaxLightSets slots succeeds; next distinct key sets Full() and returns nullopt.
+  tl::SetStore cap_store(/*deterministic_per_recipe=*/true);
+  for (uint32_t i = 0; i < tl::kMaxLightSets; ++i) {
+    const uint32_t group = i / tl::kAlphaRecipeStride;
+    const uint32_t recipe = i % tl::kAlphaRecipeStride;
+    uint32_t got = 99;
+    const auto r = cap_store.Get({recipe, kDescA + 0x100 * group, kDescB + 0x100 * group}, make_cb(nullptr), &got);
+    CKF(r.has_value() && got == i && !cap_store.Full(), "slot %u: has=%d got=%u full=%d", i, int(r.has_value()), got,
+        int(cap_store.Full()));
+  }
+  const uint32_t overflow_group = tl::kMaxLightSets / tl::kAlphaRecipeStride;
+  const auto overflow = cap_store.Get({0, kDescA + 0x100 * overflow_group, kDescB + 0x100 * overflow_group}, make_cb(nullptr));
+  CK(!overflow.has_value() && cap_store.Full());
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 // A group that throws loses its remaining checks, never the other groups'.
@@ -1326,6 +1409,7 @@ int main() {
   RunGroup(TestDecideRecipeNotPlace, "DecideSwapRewriteRecipeNotPlace");
   RunGroup(TestDecideNoReplacement, "DecideSwapNoReplacementNothing");
   RunGroup(TestRewriteBe32, "RewriteStoresWordZeroOnce");
+  RunGroup(TestSetStoreDeterministicPerRecipe, "SetStoreDeterministicPerRecipe");
   PrintSites();
   std::printf("teleport_light: %d checks run\n", g_checks);
   if (g_failures) {

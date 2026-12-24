@@ -79,7 +79,7 @@ inline constexpr uint32_t kMaxWords = 3;
 
 // The lowest low half a marker can carry: F1 builds before Task 5c marked 1-8, and every F1 build of that time shared the
 // build id "m1-dev", so a room host on such a build could still send kMarkTag | 1 (ruling R5c-5). Historical since match
-// wait (MW plan Task 6): the default and test builds' id is now "m1-dev3" (rpo_config.h kBuildId), a release build
+// wait (MW plan Task 6): the default and test builds' id is now "m1-dev5" (rpo_config.h kBuildId), a release build
 // (DOA4_RPO_RELEASE) carries kBuildId = DOA4_NETPLAY_VERSION; the value 1 is still read as before.
 inline constexpr int kMarkLowest = 1;
 
@@ -199,8 +199,21 @@ std::string AlertLine(uint32_t delay);
 // 1 <= delay <= 10 (the game's own range).
 bool DelayInRange(uint32_t delay);
 
+// Auto delay selection: uses rollback auto delay only on fight scenes when every participant supports rollback;
+// select screens and mixed lockstep rooms keep RoomAutoDelay.
+int PickAutoDelay(bool fight_scene, bool all_rollback, int room_auto_delay, int rb_auto_delay);
+
 // The last match's delay, for the menu: 0 = none.
 void NoteMatchDelay(uint32_t frames);
 std::optional<uint32_t> LastMatchDelay();
+
+// sub_82430730 (match_SendReady): countdown before resending a ready packet (netmatch + 14596 = 0x830C55B4).
+// The guest reloads it to 0x3C (60 frames = 1000 ms) on every send; clamping to 12 frames (200 ms) matches the
+// game's other reliable resend timers and avoids 1-2 s screen-transition stalls on a single dropped UDP packet.
+inline constexpr uint32_t kReadyResendAt = 0x830C55B4u;
+inline constexpr uint32_t kReadyResendCap = 12u;
+inline constexpr uint32_t ClampReadyResend(uint32_t frames) {
+  return frames > kReadyResendCap ? kReadyResendCap : frames;
+}
 
 }  // namespace doa4::rpo::delay

@@ -70,6 +70,11 @@ func (m omap) MarshalJSON() ([]byte, error) {
 func toFields(t testing.TB, v reflect.Value) any {
 	t.Helper()
 	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		return toFields(t, v.Elem())
 	case reflect.Struct:
 		m := omap{}
 		for i := 0; i < v.NumField(); i++ {
@@ -98,6 +103,11 @@ func toFields(t testing.TB, v reflect.Value) any {
 		return v.String()
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32:
 		return v.Uint()
+	case reflect.Int64:
+		if v.Int() <= -(1<<53) || v.Int() >= 1<<53 {
+			t.Fatalf("i64 %d does not survive a JSON number; pick a smaller sample", v.Int())
+		}
+		return v.Int()
 	case reflect.Uint64:
 		if v.Uint() >= 1<<53 {
 			t.Fatalf("u64 %#x does not survive a JSON number; pick a smaller sample", v.Uint())
@@ -332,7 +342,7 @@ func TestVectorMagicPrefixes(t *testing.T) {
 	for _, e := range buildVectors(t) {
 		switch {
 		case e.Name == "hello":
-			if !strings.HasPrefix(e.Hex, "4434524f0200") {
+			if !strings.HasPrefix(e.Hex, "4434524f0300") {
 				t.Errorf("hello starts %s", e.Hex[:12])
 			}
 		case e.Side == "udp":
@@ -363,5 +373,45 @@ func TestHandshakeFrameReads(t *testing.T) {
 	}
 	if _, err := UnmarshalChallenge(mustHex(t, f["challenge_body"].(string))); err != nil {
 		t.Errorf("challenge body: %v", err)
+	}
+}
+
+func TestLobbyUxVectorsPresent(t *testing.T) {
+	raw, err := os.ReadFile(vectorPath)
+	if err != nil {
+		t.Fatalf("read vectors: %v", err)
+	}
+	var got []vecEntry
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("parse vectors: %v", err)
+	}
+	byName := map[string]vecEntry{}
+	for _, e := range got {
+		byName[e.Name] = e
+	}
+	wantNames := []string{
+		"members_conn_flags",
+		"conn_type_set",
+		"room_probe_req",
+		"room_probe_grant",
+		"room_join_ping",
+		"room_rejoin",
+		"udp_pre_probe",
+		"udp_pre_pong",
+	}
+	for _, name := range wantNames {
+		if _, ok := byName[name]; !ok {
+			t.Errorf("vector file missing %q", name)
+		}
+	}
+	if e, ok := byName["members_conn_flags"]; ok {
+		b, err := hex.DecodeString(e.Hex)
+		if err != nil {
+			t.Fatalf("members_conn_flags bad hex: %v", err)
+		}
+		m, err := UnmarshalMembers(b)
+		if err != nil || len(m.Members) == 0 || m.Members[0].Flags != (0x01|(2<<1)) {
+			t.Errorf("members_conn_flags decoded %#v (%v), want member[0].Flags == 0x05", m, err)
+		}
 	}
 }

@@ -24,6 +24,7 @@ struct Writer {
   void u64(uint64_t v) {
     for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
   }
+  void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
   void raw(std::span<const uint8_t> p) { b.insert(b.end(), p.begin(), p.end()); }
   // strN: one length byte then the bytes.
   void str(const std::string& s, size_t max) {
@@ -83,6 +84,7 @@ struct Reader {
   uint16_t u16() { return static_cast<uint16_t>(le(2)); }
   uint32_t u32() { return static_cast<uint32_t>(le(4)); }
   uint64_t u64() { return le(8); }
+  int64_t i64() { return static_cast<int64_t>(u64()); }
   template <size_t N>
   void fixed(std::array<uint8_t, N>* out) {
     const uint8_t* p = take(N);
@@ -141,6 +143,115 @@ bool AllZero(const std::array<uint8_t, N>& a) {
   uint8_t acc = 0;
   for (uint8_t c : a) acc |= c;
   return acc == 0;
+}
+
+constexpr uint8_t kPromoFlagsMask =
+    kPromoFlagPopupPending | kPromoFlagLobbyPending | kPromoFlagLobbyFallbackPick;
+
+bool IsPromoIdByte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+bool ValidUtf8(std::span<const uint8_t> s) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = s[i];
+    if (c < 0x80) {
+      ++i;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80) return false;
+      i += 2;
+    } else if (c == 0xE0) {
+      if (i + 2 >= n || s[i + 1] < 0xA0 || s[i + 1] > 0xBF || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) {
+      if (i + 2 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if (c == 0xED) {
+      if (i + 2 >= n || s[i + 1] < 0x80 || s[i + 1] > 0x9F || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if (c == 0xF0) {
+      if (i + 3 >= n || s[i + 1] < 0x90 || s[i + 1] > 0xBF || (s[i + 2] & 0xC0) != 0x80 ||
+          (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+      if (i + 3 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else if (c == 0xF4) {
+      if (i + 3 >= n || s[i + 1] < 0x80 || s[i + 1] > 0x8F || (s[i + 2] & 0xC0) != 0x80 ||
+          (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+void WritePromoId(Writer& w, const std::string& s) {
+  if (s.empty() || s.size() > kMaxPromoIdLen) {
+    w.ok = false;
+    return;
+  }
+  for (char ch : s) {
+    if (!IsPromoIdByte(static_cast<uint8_t>(ch))) {
+      w.ok = false;
+      return;
+    }
+  }
+  w.u8(static_cast<uint8_t>(s.size()));
+  w.b.insert(w.b.end(), s.begin(), s.end());
+}
+
+std::string ReadPromoId(Reader& r) {
+  const size_t n = r.u8();
+  if (!r.ok) return {};
+  if (n < 1 || n > kMaxPromoIdLen) {
+    r.fail();
+    return {};
+  }
+  const uint8_t* p = r.take(n);
+  if (!p) return {};
+  for (size_t i = 0; i < n; ++i) {
+    if (!IsPromoIdByte(p[i])) {
+      r.fail();
+      return {};
+    }
+  }
+  return std::string(reinterpret_cast<const char*>(p), n);
+}
+
+void WritePromoText(Writer& w, const std::string& s) {
+  if (s.size() > kMaxPromoTextLen) {
+    w.ok = false;
+    return;
+  }
+  if (!ValidUtf8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()))) {
+    w.ok = false;
+    return;
+  }
+  w.u16(static_cast<uint16_t>(s.size()));
+  w.b.insert(w.b.end(), s.begin(), s.end());
+}
+
+std::string ReadPromoText(Reader& r) {
+  const size_t n = r.u16();
+  if (!r.ok) return {};
+  if (n > kMaxPromoTextLen) {
+    r.fail();
+    return {};
+  }
+  const uint8_t* p = r.take(n);
+  if (!p) return {};
+  if (!ValidUtf8(std::span<const uint8_t>(p, n))) {
+    r.fail();
+    return {};
+  }
+  return std::string(reinterpret_cast<const char*>(p), n);
 }
 
 // ---- shared pieces ----
@@ -209,6 +320,115 @@ BoardPage ReadBoardPage(Reader& r) {
     p.rows.push_back(std::move(row));
   }
   return p;
+}
+
+void WriteTeamXuids(Writer& w, const std::vector<uint64_t>& xs) {
+  w.count(xs.size(), 1, kMaxTeamPlayers);
+  for (uint64_t x : xs) w.u64(x);
+}
+std::vector<uint64_t> ReadTeamXuids(Reader& r) {
+  const size_t n = r.count(1, kMaxTeamPlayers);
+  std::vector<uint64_t> xs;
+  xs.reserve(n);
+  for (size_t i = 0; i < n && r.ok; ++i) xs.push_back(r.u64());
+  return xs;
+}
+
+void WriteRoomEntry(Writer& w, const RoomEntry& e) {
+  w.raw(e.sid);
+  w.u32(e.host_number);
+  w.u8(e.filled);
+  w.u8(e.total);
+  w.u16(e.host_rtt_ms);
+  w.u8(e.verdict);
+  w.blob16(e.record, kMaxRecord);
+  w.blob16(e.qos, kMaxQos);
+}
+RoomEntry ReadRoomEntry(Reader& r) {
+  RoomEntry e;
+  r.fixed(&e.sid);
+  e.host_number = r.u32();
+  e.filled = r.u8();
+  e.total = r.u8();
+  e.host_rtt_ms = r.u16();
+  e.verdict = r.u8();
+  e.record = r.blob16(kMaxRecord);
+  e.qos = r.blob16(kMaxQos);
+  return e;
+}
+
+void WriteFriendEntry(Writer& w, const FriendEntry& e) {
+  w.u32(e.number);
+  w.u64(e.xuid);
+  w.str(e.name, kMaxName);
+  w.u8(e.flags);
+  w.u8(e.activity);
+  w.raw(e.sid);
+  w.u8(e.pub_slots);
+  w.u8(e.priv_slots);
+  w.u8(e.filled_pub);
+  w.u8(e.filled_priv);
+  w.u8(e.effective_cap);
+}
+FriendEntry ReadFriendEntry(Reader& r) {
+  FriendEntry e;
+  e.number = r.u32();
+  e.xuid = r.u64();
+  e.name = r.str(kMaxName);
+  e.flags = r.u8();
+  e.activity = r.u8();
+  r.fixed(&e.sid);
+  e.pub_slots = r.u8();
+  e.priv_slots = r.u8();
+  e.filled_pub = r.u8();
+  e.filled_priv = r.u8();
+  e.effective_cap = r.u8();
+  return e;
+}
+
+void WriteFriendReqs(Writer& w, const std::vector<FriendReqEntry>& rs) {
+  w.count(rs.size(), 0, kMaxFriendReqs);
+  for (const FriendReqEntry& e : rs) {
+    w.u32(e.number);
+    w.str(e.name, kMaxName);
+  }
+}
+std::vector<FriendReqEntry> ReadFriendReqs(Reader& r) {
+  const size_t n = r.count(0, kMaxFriendReqs);
+  std::vector<FriendReqEntry> rs;
+  rs.reserve(n);
+  for (size_t i = 0; i < n && r.ok; ++i) {
+    FriendReqEntry e;
+    e.number = r.u32();
+    e.name = r.str(kMaxName);
+    rs.push_back(std::move(e));
+  }
+  return rs;
+}
+
+void WriteFriendInviteEntry(Writer& w, const FriendInviteEntry& e) {
+  w.raw(e.sid);
+  w.u32(e.inviter_number);
+  w.str(e.inviter_name, kMaxName);
+  w.u8(e.pub_slots);
+  w.u8(e.priv_slots);
+  w.u8(e.filled_pub);
+  w.u8(e.filled_priv);
+  w.u8(e.effective_cap);
+  w.u16(e.expires_s);
+}
+FriendInviteEntry ReadFriendInviteEntry(Reader& r) {
+  FriendInviteEntry e;
+  r.fixed(&e.sid);
+  e.inviter_number = r.u32();
+  e.inviter_name = r.str(kMaxName);
+  e.pub_slots = r.u8();
+  e.priv_slots = r.u8();
+  e.filled_pub = r.u8();
+  e.filled_priv = r.u8();
+  e.effective_cap = r.u8();
+  e.expires_s = r.u16();
+  return e;
 }
 
 // ---- W2 header, padding, relay body ----
@@ -450,34 +670,14 @@ Bytes Encode(const RoomList& m) {
   Writer w;
   w.u32(m.req);
   w.count(m.rooms.size(), 0, kMaxU8Count);
-  for (const RoomEntry& e : m.rooms) {
-    w.raw(e.sid);
-    w.u32(e.host_number);
-    w.u8(e.filled);
-    w.u8(e.total);
-    w.u16(e.host_rtt_ms);
-    w.u8(e.verdict);
-    w.blob16(e.record, kMaxRecord);
-    w.blob16(e.qos, kMaxQos);
-  }
+  for (const RoomEntry& e : m.rooms) WriteRoomEntry(w, e);
   return w.done();
 }
 std::optional<RoomList> DecodeRoomList(std::span<const uint8_t> b) {
   return DecodeWith<RoomList>(b, [](Reader& r, RoomList& m) {
     m.req = r.u32();
     size_t n = r.count(0, kMaxU8Count);
-    for (size_t i = 0; i < n && r.ok; ++i) {
-      RoomEntry e;
-      r.fixed(&e.sid);
-      e.host_number = r.u32();
-      e.filled = r.u8();
-      e.total = r.u8();
-      e.host_rtt_ms = r.u16();
-      e.verdict = r.u8();
-      e.record = r.blob16(kMaxRecord);
-      e.qos = r.blob16(kMaxQos);
-      m.rooms.push_back(std::move(e));
-    }
+    for (size_t i = 0; i < n && r.ok; ++i) m.rooms.push_back(ReadRoomEntry(r));
   });
 }
 
@@ -534,6 +734,25 @@ Bytes Encode(const CatalogSet& m) {
 }
 std::optional<CatalogSet> DecodeCatalogSet(std::span<const uint8_t> b) {
   return DecodeWith<CatalogSet>(b, [](Reader& r, CatalogSet& m) { m.catalog = r.blob16(kMaxCatalog); });
+}
+
+Bytes Encode(const RoomClaim& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.public_slots);
+  w.u8(m.private_slots);
+  w.blob16(m.record, kMaxRecord);
+  w.blob16(m.qos, kMaxQos);
+  return w.done();
+}
+std::optional<RoomClaim> DecodeRoomClaim(std::span<const uint8_t> b) {
+  return DecodeWith<RoomClaim>(b, [](Reader& r, RoomClaim& m) {
+    r.fixed(&m.sid);
+    m.public_slots = r.u8();
+    m.private_slots = r.u8();
+    m.record = r.blob16(kMaxRecord);
+    m.qos = r.blob16(kMaxQos);
+  });
 }
 
 Bytes Encode(const StatsWrite& m) {
@@ -704,6 +923,532 @@ std::optional<MemberCatalog> DecodeMemberCatalog(std::span<const uint8_t> b) {
   });
 }
 
+Bytes Encode(const PromoList&) { return {}; }
+std::optional<PromoList> DecodePromoList(std::span<const uint8_t> b) {
+  return DecodeWith<PromoList>(b, [](Reader&, PromoList&) {});
+}
+
+Bytes Encode(const Promos& m) {
+  if (m.zack_cash_pct < kMinZackCashPct || m.zack_cash_pct > kMaxZackCashPct) return {};
+  Writer w;
+  w.u16(m.zack_cash_pct);
+  w.count(m.items.size(), 0, kMaxPromos);
+  for (const PromoItem& it : m.items) {
+    WritePromoId(w, it.id);
+    if ((it.flags & ~kPromoFlagsMask) != 0) return {};
+    w.u8(it.flags);
+    w.u32(it.zack_cash);
+    if (it.lobby_id > kMaxLobbyId) return {};
+    w.u8(it.lobby_id);
+    WritePromoText(w, it.popup_text);
+    WritePromoText(w, it.nikki_grant_text);
+    WritePromoText(w, it.nikki_pick_text);
+  }
+  return w.done();
+}
+std::optional<Promos> DecodePromos(std::span<const uint8_t> b) {
+  return DecodeWith<Promos>(b, [](Reader& r, Promos& m) {
+    m.zack_cash_pct = r.u16();
+    if (r.ok && (m.zack_cash_pct < kMinZackCashPct || m.zack_cash_pct > kMaxZackCashPct)) r.fail();
+    const size_t n = r.count(0, kMaxPromos);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      PromoItem it;
+      it.id = ReadPromoId(r);
+      it.flags = r.u8();
+      if (r.ok && (it.flags & ~kPromoFlagsMask) != 0) r.fail();
+      it.zack_cash = r.u32();
+      it.lobby_id = r.u8();
+      if (r.ok && it.lobby_id > kMaxLobbyId) r.fail();
+      it.popup_text = ReadPromoText(r);
+      it.nikki_grant_text = ReadPromoText(r);
+      it.nikki_pick_text = ReadPromoText(r);
+      m.items.push_back(std::move(it));
+    }
+  });
+}
+
+Bytes Encode(const PromoClaim& m) {
+  if ((m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) || m.lobby_id > kMaxLobbyId) return {};
+  Writer w;
+  WritePromoId(w, m.id);
+  w.u8(m.stage);
+  w.u8(m.lobby_id);
+  return w.done();
+}
+std::optional<PromoClaim> DecodePromoClaim(std::span<const uint8_t> b) {
+  return DecodeWith<PromoClaim>(b, [](Reader& r, PromoClaim& m) {
+    m.id = ReadPromoId(r);
+    m.stage = r.u8();
+    if (r.ok && m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) r.fail();
+    m.lobby_id = r.u8();
+    if (r.ok && m.lobby_id > kMaxLobbyId) r.fail();
+  });
+}
+
+// ---- match attestation & economy (proto 3) ----
+Bytes Encode(const MatchStart& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.track);
+  w.u8(m.mode);
+  w.u8(m.rounds);
+  WriteTeamXuids(w, m.team_a);
+  WriteTeamXuids(w, m.team_b);
+  return w.done();
+}
+std::optional<MatchStart> DecodeMatchStart(std::span<const uint8_t> b) {
+  return DecodeWith<MatchStart>(b, [](Reader& r, MatchStart& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.track = r.u8();
+    m.mode = r.u8();
+    m.rounds = r.u8();
+    m.team_a = ReadTeamXuids(r);
+    m.team_b = ReadTeamXuids(r);
+  });
+}
+
+Bytes Encode(const MatchResult& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.outcome);
+  return w.done();
+}
+std::optional<MatchResult> DecodeMatchResult(std::span<const uint8_t> b) {
+  return DecodeWith<MatchResult>(b, [](Reader& r, MatchResult& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.outcome = r.u8();
+  });
+}
+
+Bytes Encode(const MatchSettled& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.track);
+  w.u8(m.status);
+  w.i64(m.new_gp);
+  w.i64(m.gp_delta);
+  w.u64(m.new_cash);
+  w.u64(m.cash_delta);
+  return w.done();
+}
+std::optional<MatchSettled> DecodeMatchSettled(std::span<const uint8_t> b) {
+  return DecodeWith<MatchSettled>(b, [](Reader& r, MatchSettled& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.track = r.u8();
+    m.status = r.u8();
+    m.new_gp = r.i64();
+    m.gp_delta = r.i64();
+    m.new_cash = r.u64();
+    m.cash_delta = r.u64();
+  });
+}
+
+Bytes Encode(const RoomBonusClaim& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.track);
+  w.u8(m.mode);
+  w.u8(m.rounds);
+  return w.done();
+}
+std::optional<RoomBonusClaim> DecodeRoomBonusClaim(std::span<const uint8_t> b) {
+  return DecodeWith<RoomBonusClaim>(b, [](Reader& r, RoomBonusClaim& m) {
+    r.fixed(&m.sid);
+    m.track = r.u8();
+    m.mode = r.u8();
+    m.rounds = r.u8();
+  });
+}
+
+Bytes Encode(const EconomyGet&) { return {}; }
+std::optional<EconomyGet> DecodeEconomyGet(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyGet>(b, [](Reader&, EconomyGet&) {});
+}
+
+Bytes Encode(const EconomyState& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.flags);
+  w.u32(m.reset_epoch);
+  w.i64(m.gp_0e);
+  w.i64(m.gp_0f);
+  w.u64(m.zack_cash);
+  w.u64(m.playtime_sec);
+  w.u64(m.milestone_sec);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyState> DecodeEconomyState(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyState>(b, [](Reader& r, EconomyState& m) {
+    m.req = r.u32();
+    m.flags = r.u8();
+    m.reset_epoch = r.u32();
+    m.gp_0e = r.i64();
+    m.gp_0f = r.i64();
+    m.zack_cash = r.u64();
+    m.playtime_sec = r.u64();
+    m.milestone_sec = r.u64();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+    m.equip_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyMigrate& m) {
+  Writer w;
+  w.u64(m.zack_cash);
+  w.u64(m.playtime_sec);
+  w.u64(m.milestone_sec);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyMigrate> DecodeEconomyMigrate(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyMigrate>(b, [](Reader& r, EconomyMigrate& m) {
+    m.zack_cash = r.u64();
+    m.playtime_sec = r.u64();
+    m.milestone_sec = r.u64();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+    m.equip_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyBuy& m) {
+  Writer w;
+  w.u64(m.cost);
+  w.u8(m.is_free_starter);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyBuy> DecodeEconomyBuy(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyBuy>(b, [](Reader& r, EconomyBuy& m) {
+    m.cost = r.u64();
+    m.is_free_starter = r.u8();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyMilestone& m) {
+  Writer w;
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyMilestone> DecodeEconomyMilestone(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyMilestone>(b, [](Reader& r, EconomyMilestone& m) {
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyEquip& m) {
+  Writer w;
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyEquip> DecodeEconomyEquip(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyEquip>(b, [](Reader& r, EconomyEquip& m) {
+    m.equip_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+// ---- friends, presence, invites & room lookup (types 80..93) ----
+Bytes Encode(const FriendsSync&) { return {}; }
+std::optional<FriendsSync> DecodeFriendsSync(std::span<const uint8_t> b) {
+  return DecodeWith<FriendsSync>(b, [](Reader&, FriendsSync&) {});
+}
+
+Bytes Encode(const FriendsState& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.privacy_flags);
+  w.count(m.friends.size(), 0, kMaxFriends);
+  for (const FriendEntry& e : m.friends) WriteFriendEntry(w, e);
+  WriteFriendReqs(w, m.incoming);
+  WriteFriendReqs(w, m.outgoing);
+  w.count(m.invites.size(), 0, kMaxFriendInvites);
+  for (const FriendInviteEntry& e : m.invites) WriteFriendInviteEntry(w, e);
+  return w.done();
+}
+std::optional<FriendsState> DecodeFriendsState(std::span<const uint8_t> b) {
+  return DecodeWith<FriendsState>(b, [](Reader& r, FriendsState& m) {
+    m.req = r.u32();
+    m.privacy_flags = r.u8();
+    const size_t nf = r.count(0, kMaxFriends);
+    m.friends.reserve(nf);
+    for (size_t i = 0; i < nf && r.ok; ++i) m.friends.push_back(ReadFriendEntry(r));
+    m.incoming = ReadFriendReqs(r);
+    m.outgoing = ReadFriendReqs(r);
+    const size_t ninv = r.count(0, kMaxFriendInvites);
+    m.invites.reserve(ninv);
+    for (size_t i = 0; i < ninv && r.ok; ++i) m.invites.push_back(ReadFriendInviteEntry(r));
+  });
+}
+
+Bytes Encode(const FriendSearch& m) {
+  Writer w;
+  w.str(m.prefix, kMaxName);
+  return w.done();
+}
+std::optional<FriendSearch> DecodeFriendSearch(std::span<const uint8_t> b) {
+  return DecodeWith<FriendSearch>(b, [](Reader& r, FriendSearch& m) { m.prefix = r.str(kMaxName); });
+}
+
+Bytes Encode(const FriendSearchResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.count(m.hits.size(), 0, kMaxFriendSearch);
+  for (const FriendSearchHit& h : m.hits) {
+    w.u32(h.number);
+    w.str(h.name, kMaxName);
+    w.u8(h.relation);
+  }
+  return w.done();
+}
+std::optional<FriendSearchResult> DecodeFriendSearchResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendSearchResult>(b, [](Reader& r, FriendSearchResult& m) {
+    m.req = r.u32();
+    const size_t n = r.count(0, kMaxFriendSearch);
+    m.hits.reserve(n);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      FriendSearchHit h;
+      h.number = r.u32();
+      h.name = r.str(kMaxName);
+      h.relation = r.u8();
+      m.hits.push_back(std::move(h));
+    }
+  });
+}
+
+Bytes Encode(const FriendAction& m) {
+  Writer w;
+  w.u8(m.op);
+  w.u32(m.target_number);
+  w.str(m.target_name, kMaxName);
+  return w.done();
+}
+std::optional<FriendAction> DecodeFriendAction(std::span<const uint8_t> b) {
+  return DecodeWith<FriendAction>(b, [](Reader& r, FriendAction& m) {
+    m.op = r.u8();
+    m.target_number = r.u32();
+    m.target_name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const FriendActionResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u32(m.target_number);
+  w.str(m.target_name, kMaxName);
+  return w.done();
+}
+std::optional<FriendActionResult> DecodeFriendActionResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendActionResult>(b, [](Reader& r, FriendActionResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.target_number = r.u32();
+    m.target_name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const PresenceSet& m) {
+  Writer w;
+  w.u8(m.activity);
+  w.u8(m.privacy_flags);
+  return w.done();
+}
+std::optional<PresenceSet> DecodePresenceSet(std::span<const uint8_t> b) {
+  return DecodeWith<PresenceSet>(b, [](Reader& r, PresenceSet& m) {
+    m.activity = r.u8();
+    m.privacy_flags = r.u8();
+  });
+}
+
+Bytes Encode(const FriendInvite& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.target_number);
+  return w.done();
+}
+std::optional<FriendInvite> DecodeFriendInvite(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInvite>(b, [](Reader& r, FriendInvite& m) {
+    r.fixed(&m.sid);
+    m.target_number = r.u32();
+  });
+}
+
+Bytes Encode(const FriendInviteResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u8(m.sent_count);
+  return w.done();
+}
+std::optional<FriendInviteResult> DecodeFriendInviteResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInviteResult>(b, [](Reader& r, FriendInviteResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.sent_count = r.u8();
+  });
+}
+
+Bytes Encode(const RoomLookup& m) {
+  Writer w;
+  w.raw(m.sid);
+  return w.done();
+}
+std::optional<RoomLookup> DecodeRoomLookup(std::span<const uint8_t> b) {
+  return DecodeWith<RoomLookup>(b, [](Reader& r, RoomLookup& m) { r.fixed(&m.sid); });
+}
+
+Bytes Encode(const RoomLookupResult& m) {
+  const bool has_room = (m.flags & kLookupFlagHasRoom) != 0;
+  if (has_room != m.room.has_value()) return {};
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u8(m.flags);
+  w.u8(m.pub_slots);
+  w.u8(m.priv_slots);
+  w.u8(m.filled_pub);
+  w.u8(m.filled_priv);
+  w.u8(m.effective_cap);
+  if (m.room) WriteRoomEntry(w, *m.room);
+  return w.done();
+}
+std::optional<RoomLookupResult> DecodeRoomLookupResult(std::span<const uint8_t> b) {
+  return DecodeWith<RoomLookupResult>(b, [](Reader& r, RoomLookupResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.flags = r.u8();
+    m.pub_slots = r.u8();
+    m.priv_slots = r.u8();
+    m.filled_pub = r.u8();
+    m.filled_priv = r.u8();
+    m.effective_cap = r.u8();
+    if (r.ok && (m.flags & kLookupFlagHasRoom) != 0) {
+      RoomEntry e = ReadRoomEntry(r);
+      if (r.ok) m.room = std::move(e);
+    }
+  });
+}
+
+Bytes Encode(const FriendPresencePush& m) {
+  Writer w;
+  WriteFriendEntry(w, m.entry);
+  return w.done();
+}
+std::optional<FriendPresencePush> DecodeFriendPresencePush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendPresencePush>(b, [](Reader& r, FriendPresencePush& m) { m.entry = ReadFriendEntry(r); });
+}
+
+Bytes Encode(const FriendEventPush& m) {
+  Writer w;
+  w.u8(m.event);
+  w.u32(m.number);
+  w.str(m.name, kMaxName);
+  return w.done();
+}
+std::optional<FriendEventPush> DecodeFriendEventPush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendEventPush>(b, [](Reader& r, FriendEventPush& m) {
+    m.event = r.u8();
+    m.number = r.u32();
+    m.name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const FriendInvitePush& m) {
+  Writer w;
+  WriteFriendInviteEntry(w, m.invite);
+  return w.done();
+}
+std::optional<FriendInvitePush> DecodeFriendInvitePush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInvitePush>(b, [](Reader& r, FriendInvitePush& m) { m.invite = ReadFriendInviteEntry(r); });
+}
+
+// ---- connection type, pre-join ping probe & room rejoin (types 94, 96..99) ----
+Bytes Encode(const ConnTypeSet& m) {
+  if (m.conn_type > kConnWifi) return {};
+  Writer w;
+  w.u8(m.conn_type);
+  return w.done();
+}
+std::optional<ConnTypeSet> DecodeConnTypeSet(std::span<const uint8_t> b) {
+  return DecodeWith<ConnTypeSet>(b, [](Reader& r, ConnTypeSet& m) {
+    m.conn_type = r.u8();
+    if (r.ok && m.conn_type > kConnWifi) r.fail();
+  });
+}
+
+Bytes Encode(const RoomProbeReq& m) {
+  Writer w;
+  w.raw(m.sid);
+  return w.done();
+}
+std::optional<RoomProbeReq> DecodeRoomProbeReq(std::span<const uint8_t> b) {
+  return DecodeWith<RoomProbeReq>(b, [](Reader& r, RoomProbeReq& m) { r.fixed(&m.sid); });
+}
+
+Bytes Encode(const RoomProbeGrant& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u16(m.max_ping_ms);
+  w.u32(m.host_number);
+  w.raw(m.host_ip);
+  w.u16(m.host_port);
+  w.raw(m.probe_token);
+  return w.done();
+}
+std::optional<RoomProbeGrant> DecodeRoomProbeGrant(std::span<const uint8_t> b) {
+  return DecodeWith<RoomProbeGrant>(b, [](Reader& r, RoomProbeGrant& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.max_ping_ms = r.u16();
+    m.host_number = r.u32();
+    r.fixed(&m.host_ip);
+    m.host_port = r.u16();
+    r.fixed(&m.probe_token);
+  });
+}
+
+Bytes Encode(const RoomJoinPing& m) {
+  if (m.path > 2) return {};
+  Writer w;
+  w.raw(m.sid);
+  w.raw(m.probe_token);
+  w.u16(m.measured_rtt_ms);
+  w.u8(m.path);
+  return w.done();
+}
+std::optional<RoomJoinPing> DecodeRoomJoinPing(std::span<const uint8_t> b) {
+  return DecodeWith<RoomJoinPing>(b, [](Reader& r, RoomJoinPing& m) {
+    r.fixed(&m.sid);
+    r.fixed(&m.probe_token);
+    m.measured_rtt_ms = r.u16();
+    m.path = r.u8();
+    if (r.ok && m.path > 2) r.fail();
+  });
+}
+
+Bytes Encode(const RoomRejoin& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.raw(m.token);
+  return w.done();
+}
+std::optional<RoomRejoin> DecodeRoomRejoin(std::span<const uint8_t> b) {
+  return DecodeWith<RoomRejoin>(b, [](Reader& r, RoomRejoin& m) {
+    r.fixed(&m.sid);
+    r.fixed(&m.token);
+  });
+}
+
 // ---- W2 ----
 Bytes Encode(const Hello0& m) {
   Writer w;
@@ -805,6 +1550,52 @@ Bytes Encode(const Relay& m) { return EncodeRelayLike(m, kKindRelay); }
 Bytes Encode(const Direct& m) { return EncodeRelayLike(m, kKindDirect); }
 std::optional<Relay> DecodeRelay(std::span<const uint8_t> b) { return DecodeRelayLike<Relay>(b, kKindRelay); }
 std::optional<Direct> DecodeDirect(std::span<const uint8_t> b) { return DecodeRelayLike<Direct>(b, kKindDirect); }
+
+Bytes Encode(const PreProbe& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPreProbe);
+  w.raw(m.probe_token);
+  w.u32(m.from);
+  w.u32(m.to);
+  w.u32(m.id);
+  w.u32(m.t_ms);
+  w.raw(m.peer_ip);
+  w.u16(m.peer_port);
+  return w.done();
+}
+std::optional<PreProbe> DecodePreProbe(std::span<const uint8_t> b) {
+  return DecodeWith<PreProbe>(b, [](Reader& r, PreProbe& m) {
+    ReadUdpHeader(r, kKindPreProbe);
+    r.fixed(&m.probe_token);
+    m.from = r.u32();
+    m.to = r.u32();
+    m.id = r.u32();
+    m.t_ms = r.u32();
+    r.fixed(&m.peer_ip);
+    m.peer_port = r.u16();
+  });
+}
+
+Bytes Encode(const PrePong& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPrePong);
+  w.raw(m.probe_token);
+  w.u32(m.from);
+  w.u32(m.to);
+  w.u32(m.id);
+  w.u32(m.t_ms);
+  return w.done();
+}
+std::optional<PrePong> DecodePrePong(std::span<const uint8_t> b) {
+  return DecodeWith<PrePong>(b, [](Reader& r, PrePong& m) {
+    ReadUdpHeader(r, kKindPrePong);
+    r.fixed(&m.probe_token);
+    m.from = r.u32();
+    m.to = r.u32();
+    m.id = r.u32();
+    m.t_ms = r.u32();
+  });
+}
 
 // ---- W1 frames ----
 Bytes Frame(std::span<const uint8_t> key, uint8_t dir, uint8_t type, uint32_t seq, std::span<const uint8_t> body) {

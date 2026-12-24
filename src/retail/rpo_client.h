@@ -86,6 +86,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -134,6 +135,26 @@ struct ClientConfig {
   // Custom costumes (kProto = 2): opaque local catalog bytes (<= wire::kMaxCatalog) uploaded via CATALOG_SET right
   // after WELCOME on initial sign-in and every reconnect. Empty = nothing uploaded until SetLocalCatalog is called.
   std::vector<uint8_t> initial_catalog;
+  // Server promos: optional callback invoked on the client thread (with no client lock held) whenever a PROMOS reply
+  // is decoded.
+  std::function<void(const wire::Promos&)> on_promos;
+  // Economy state (kProto = 3): optional callback invoked on the client thread (with no client lock held) whenever a
+  // valid ECONOMY_STATE reply or push is decoded.
+  std::function<void(const wire::EconomyState&)> on_economy_state;
+  // Match attestation / room bonus (kProto = 3): optional callback invoked on the client thread (with no client lock
+  // held) whenever an unsolicited MATCH_SETTLED frame is decoded. When unset, frames queue for TakeMatchSettled().
+  std::function<void(const wire::MatchSettled&)> on_match_settled;
+  // Friends, presence, and invites (types 80..93): optional callbacks invoked on the client thread (with no client
+  // lock held). When on_friends_state is set, FRIENDS_SYNC is sent automatically right after WELCOME on initial
+  // sign-in and every reconnect.
+  std::function<void(const wire::FriendsState&)> on_friends_state;
+  std::function<void(const wire::FriendPresencePush&)> on_friend_presence;
+  std::function<void(const wire::FriendEventPush&)> on_friend_event;
+  std::function<void(const wire::FriendInvitePush&)> on_friend_invite;
+  // Connection type (kProto = 3): optional detector called on the client thread (outside mu_) right after each
+  // accepted TCP WELCOME with the server's IPv4 address (host order) and port; returns wire::kConnUnknown..kConnWifi.
+  // When set, CONN_TYPE_SET (type 94) is posted automatically after WELCOME on initial sign-in and every reconnect.
+  std::function<uint8_t(uint32_t ipv4_host_order, uint16_t port)> detect_conn_type;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
@@ -203,13 +224,35 @@ class Client {
   void Post(uint8_t type, std::vector<uint8_t> body);
   Poll Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body);
   bool Ready(uint32_t ticket) const;
+  // Non-destructive status peek for a settled kTypeRoomJoined or kTypeAck reply (std::nullopt if waiting, failed,
+  // expired, missing, or another reply type). Optionally outputs the reply wire type in `*out_type`.
+  std::optional<uint8_t> PeekReplyStatus(uint32_t ticket, uint8_t* out_type = nullptr) const;
   bool TakeMembers(wire::Members* out);
   bool TakeMemberCatalog(wire::MemberCatalog* out);
   bool TakeRoomGone(wire::RoomGone* out);
+  bool TakeMatchSettled(wire::MatchSettled* out);
   // Custom costumes: updates the stored opaque local catalog (<= wire::kMaxCatalog; larger inputs increment
   // encode_failures and leave the stored catalog unchanged). Sends CATALOG_SET immediately when link() == kUp, and
   // uploads it right after WELCOME on every reconnect.
   void SetLocalCatalog(std::vector<uint8_t> bytes);
+  // Server promos: encodes wire::PromoClaim{id, stage, lobby_id} and tracks it for durable delivery (deduplicated by
+  // (id, stage, lobby_id)). Sent when link() == kUp and resent after WELCOME / reconnect before PROMO_LIST until
+  // acknowledged with ACK StatusOk (0) or StatusInvalid (2). Does nothing if encoding fails (empty body).
+  void ClaimPromo(std::string_view id, uint8_t stage, uint8_t lobby_id = 0);
+  void SendPromoClaim(std::string_view id, uint8_t stage, uint8_t lobby_id = 0);
+  bool SyncPromoClaim(std::string_view id, uint8_t stage, uint8_t lobby_id,
+                      std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
+  // Match attestation and server-authoritative economy (kProto = 3).
+  bool SendMatchStart(const wire::MatchStart& msg);
+  bool SendMatchResult(const wire::MatchResult& msg);
+  bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
+  bool SendEconomyMigrate(const wire::EconomyMigrate& msg);
+  bool SendEconomyEquip(const wire::EconomyEquip& msg);
+  bool SendRttReport(const wire::RttReport& msg);
+  std::optional<wire::EconomyState> SyncEconomyBuy(
+      const wire::EconomyBuy& msg, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
+  std::optional<wire::EconomyState> SyncEconomyMilestone(
+      const wire::EconomyMilestone& msg, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
   // Task 16a: hands a STATS_WRITE body to the client's thread (see the header comment).
   bool QueueStatsWrite(std::vector<uint8_t> body);
 
@@ -242,9 +285,25 @@ class Client {
     std::vector<uint8_t> body;
   };
   struct Out {
-    uint32_t ticket = 0;  // 0 = a Post
+    uint32_t ticket = 0;   // 0 = a Post or SyncWait
+    uint32_t sync_id = 0;  // non-zero = synchronous bounded waiter key in sync_waits_
     uint8_t type = 0;
     std::vector<uint8_t> body;
+  };
+  struct PendingPromoClaim {
+    std::string id;
+    uint8_t stage = 0;
+    uint8_t lobby_id = 0;
+    std::vector<uint8_t> body;
+    uint32_t inflight_seq = 0;  // 0 = not yet sent on the current connection
+    Clock::time_point due_at{};
+  };
+  struct SyncWait {
+    uint8_t type = 0;
+    uint32_t seq = 0;
+    bool done = false;
+    bool ok = false;
+    std::optional<wire::EconomyState> economy;
   };
 
   void Run();
@@ -255,10 +314,14 @@ class Client {
   bool HandleFrame(Conn* c, std::span<const uint8_t> frame, End* end);
   bool QueueFrame(Conn* c, uint8_t type, std::span<const uint8_t> body);
   void FailWaitingLocked();
+  void QueueAutoRequestsLocked();
   void ExpireLocked(Clock::time_point now);
   void EraseSeqLocked(uint32_t ticket, uint32_t seq);
   void Say(const std::string& line) const;
   uint32_t Enqueue(uint8_t type, std::vector<uint8_t> body, bool post);
+  bool SendEncodedPost(uint8_t type, std::vector<uint8_t> body);
+  std::optional<std::shared_ptr<SyncWait>> SyncRoundTrip(uint8_t type, std::vector<uint8_t> body,
+                                                         std::chrono::milliseconds timeout);
   // Task 16a, the client's thread only (no lock: only that thread reads or writes the stats_* members below)
   void FileHandOvers();                       // moves stats_in_ to the outbox (outside mu_)
   void StatsStep(Conn* c);                     // sends the oldest write when none is in flight and it is due
@@ -283,6 +346,7 @@ class Client {
 
   mutable std::mutex mu_;  // guards everything below
   std::condition_variable cv_;
+  std::condition_variable sync_cv_;
   bool started_ = false;
   bool gave_up_ = false;  // Start returned kNoAnswer at its deadline
   bool thread_running_ = false;
@@ -306,9 +370,15 @@ class Client {
   std::deque<wire::Members> members_;
   std::deque<wire::MemberCatalog> member_catalogs_;
   std::deque<wire::RoomGone> gone_;
+  std::deque<wire::MatchSettled> match_settled_;
   std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
   std::vector<uint8_t> local_catalog_;
   bool has_local_catalog_ = false;
+  uint8_t local_conn_type_ = wire::kConnUnknown;
+  std::vector<PendingPromoClaim> pending_promo_claims_;
+  uint32_t next_sync_id_ = 1;
+  std::map<uint32_t, std::shared_ptr<SyncWait>> sync_waits_;
+  std::map<uint32_t, uint32_t> seq_to_sync_;
 };
 
 }  // namespace doa4::rpo

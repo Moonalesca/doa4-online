@@ -173,21 +173,27 @@ static Tree OldTree() {
   return {{"engine/", ""},
           {"engine/_internal/", ""},
           {"engine/_internal/python/", ""},
-          {"engine/_internal/python/python.exe", "old python"},
+#if !defined(_WIN32)
+          {"engine/_internal/python/bin/", ""},
+#endif
+          {kPythonRel, "old python"},
           {"importer.json", MarkerText(kOldId)},
           {"sentinel.txt", "the old importer, kept"}};
 }
 // What the fake unpack writes under the target (relative to it), and so what <exe>/doa2u holds after a swap.
 static Tree NewTreeUnderTarget() {
   return {{"doa2u/importer.json", MarkerText(kPinId)},
-          {"doa2u/engine/_internal/python/python.exe", "new python"},
+          {std::string("doa2u/") + kPythonRel, "new python"},
           {"doa2u/new.txt", "the new importer"}};
 }
 static Tree NewTree() {
   return {{"engine/", ""},
           {"engine/_internal/", ""},
           {"engine/_internal/python/", ""},
-          {"engine/_internal/python/python.exe", "new python"},
+#if !defined(_WIN32)
+          {"engine/_internal/python/bin/", ""},
+#endif
+          {kPythonRel, "new python"},
           {"importer.json", MarkerText(kPinId)},
           {"new.txt", "the new importer"}};
 }
@@ -442,9 +448,17 @@ static void TestPythonPathAgrees() {
   Row("python_path_agrees");
   // flow.cpp's PythonExe is exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe" (Task 3 makes it use
   // kPythonRel and asserts the two agree); Decide's python is exe / "doa2u" / kPythonRel.
+#if defined(_WIN32)
   CHECK_EQ_STR(kPythonRel, "engine/_internal/python/python.exe");
+#else
+  CHECK_EQ_STR(kPythonRel, "engine/_internal/python/bin/python3");
+#endif
   const fs::path exe = NewExe("pypath", false);
+#if defined(_WIN32)
   const fs::path flow_shaped = exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe";
+#else
+  const fs::path flow_shaped = exe / "doa2u" / "engine" / "_internal" / "python" / "bin" / "python3";
+#endif
   CHECK((exe / kFolder / doa4::PathFromUtf8(kPythonRel)).lexically_normal() == flow_shaped.lexically_normal());
   CHECK(WriteFile(flow_shaped, "py"));
   CHECK(Decide(exe, std::nullopt) == Need::kUse);

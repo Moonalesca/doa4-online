@@ -45,8 +45,18 @@
 
 namespace doa4::colour_costumes {
 
-enum class Slot : uint8_t { kAlphaRed, kAlphaBlue, kAlphaLilac, kSpartanH3Pink, kSpartanH3Orchid, kSpartanH2Orange, kSpartanH2Cyan };
-inline constexpr size_t kSlotCount = 7;
+enum class Slot : uint8_t {
+  kAlphaRed,
+  kAlphaBlue,
+  kAlphaLilac,
+  kSpartanH3Pink,
+  kSpartanH3Orchid,
+  kSpartanH2Orange,
+  kSpartanH2Cyan,
+  kAlphaLightBlue,
+  kAlphaFallenAngel,
+};
+inline constexpr size_t kSlotCount = 9;
 inline constexpr uint64_t kManifestLimit = 64 * 1024;
 
 struct SlotDef {

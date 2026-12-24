@@ -7,9 +7,9 @@
 // {name, side, type, hex, fields (compact JSON, the file's key order), extra (compact JSON or empty)}
 static const MessageVector kMessageVectors[] = {
     {"hello", "tcp", 1,
-        "4434524f02000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
+        "4434524f03000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
         "5a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
-        "{\"proto\":2,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
+        "{\"proto\":3,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
         "55565758595a5b5c5d5e5f\",\"client_nonce\":\"808182838485868788898a8b8c8d8e8f\"}",
         ""},
     {"challenge", "tcp", 2,
@@ -108,6 +108,11 @@ static const MessageVector kMessageVectors[] = {
         "0c00a1a2a3a4a5a6a7a8a9aaabac",
         "{\"catalog\":\"a1a2a3a4a5a6a7a8a9aaabac\"}",
         ""},
+    {"room_claim", "tcp", 22,
+        "22232425262728290402180015161718191a1b1c1d1e1f202122232425262728292a2b2c0800e1e2e3e4e5e6e7e8",
+        "{\"sid\":\"2223242526272829\",\"public_slots\":4,\"private_slots\":2,\"record\":\"15161718191a1b1c1d1e1f202"
+        "122232425262728292a2b2c\",\"qos\":\"e1e2e3e4e5e6e7e8\"}",
+        ""},
     {"stats_write", "tcp", 30,
         "12131415161718191a1b1c1d1e1f202102cdab0000000900024433221102020101031011121314151617040300022021"
         "222324252627ccbbaa9900",
@@ -155,6 +160,14 @@ static const MessageVector kMessageVectors[] = {
         "mber\":66218,\"xuid\":2533274790462122,\"name\":\"Host\",\"flags\":1,\"ip\":\"c000020a\",\"port\":50000},{\"numb"
         "er\":132027,\"xuid\":2533274790527931,\"name\":\"Guest\",\"flags\":0,\"ip\":\"c6336414\",\"port\":50001}]}",
         ""},
+    {"members_conn_flags", "tcp", 50,
+        "95969798999a9b9cf5f6f7f8f9fafbfcfdfeff00010203040102cc020100cc0201000000090008486f73745769666905"
+        "c000021e60c3dd030200dd030200000009000a4775657374576972656402c633642861c3",
+        "{\"sid\":\"95969798999a9b9c\",\"token\":\"f5f6f7f8f9fafbfcfdfeff0001020304\",\"verdict\":1,\"members\":[{\"nu"
+        "mber\":66252,\"xuid\":2533274790462156,\"name\":\"HostWifi\",\"flags\":5,\"ip\":\"c000021e\",\"port\":50016},{\""
+        "number\":132061,\"xuid\":2533274790527965,\"name\":\"GuestWired\",\"flags\":2,\"ip\":\"c6336428\",\"port\":5001"
+        "7}]}",
+        ""},
     {"room_gone", "tcp", 51,
         "a1a2a3a4a5a6a7a802",
         "{\"sid\":\"a1a2a3a4a5a6a7a8\",\"reason\":2}",
@@ -166,6 +179,167 @@ static const MessageVector kMessageVectors[] = {
     {"member_catalog", "tcp", 53,
         "b1b2b3b4b5b6b7b8aa0201000e00c1c2c3c4c5c6c7c8c9cacbcccdce",
         "{\"sid\":\"b1b2b3b4b5b6b7b8\",\"number\":66218,\"catalog\":\"c1c2c3c4c5c6c7c8c9cacbcccdce\"}",
+        ""},
+    {"promo_list", "tcp", 60,
+        "",
+        "{}",
+        ""},
+    {"promos", "tcp", 61,
+        "9600010c686f6c696461792d323032360710270000072c00486170707920486f6c696461797321202b31302c30303020"
+        "5a61636b204361736820e2809420656e6a6f79211d0057656c636f6d6520746f2074686520486f6c69646179204c6f62"
+        "6279211700486f6c69646179204c6f6262792073656c65637465642e",
+        "{\"zack_cash_pct\":150,\"items\":[{\"id\":\"holiday-2026\",\"flags\":7,\"zack_cash\":10000,\"lobby_id\":7,\"pop"
+        "up_text\":\"Happy Holidays! +10,000 Zack Cash \\u2014 enjoy!\",\"nikki_grant_text\":\"Welcome to the Ho"
+        "liday Lobby!\",\"nikki_pick_text\":\"Holiday Lobby selected.\"}]}",
+        ""},
+    {"promo_claim", "tcp", 62,
+        "0c686f6c696461792d323032360207",
+        "{\"id\":\"holiday-2026\",\"stage\":2,\"lobby_id\":7}",
+        ""},
+    {"match_start", "tcp", 70,
+        "c1c2c3c4c5c6c7c8040302010101030203020100000009000605040000000900010908070000000900",
+        "{\"sid\":\"c1c2c3c4c5c6c7c8\",\"match_seq\":16909060,\"track\":1,\"mode\":1,\"rounds\":3,\"team_a\":[253327479"
+        "0461955,2533274790659334],\"team_b\":[2533274790856713]}",
+        ""},
+    {"match_result", "tcp", 71,
+        "c2c3c4c5c6c7c8c90807060504",
+        "{\"sid\":\"c2c3c4c5c6c7c8c9\",\"match_seq\":84281096,\"outcome\":4}",
+        ""},
+    {"match_settled", "tcp", 72,
+        "c3c4c5c6c7c8c9ca0c0b0a0901007a260000000000006affffffffffffff38630000000000009001000000000000",
+        "{\"sid\":\"c3c4c5c6c7c8c9ca\",\"match_seq\":151653132,\"track\":1,\"status\":0,\"new_gp\":9850,\"gp_delta\":-1"
+        "50,\"new_cash\":25400,\"cash_delta\":400}",
+        ""},
+    {"room_bonus_claim", "tcp", 73,
+        "c4c5c6c7c8c9cacb010103",
+        "{\"sid\":\"c4c5c6c7c8c9cacb\",\"track\":1,\"mode\":1,\"rounds\":3}",
+        ""},
+    {"economy_get", "tcp", 74,
+        "",
+        "{}",
+        ""},
+    {"economy_state", "tcp", 75,
+        "4433221105020000007a26000000000000d43000000000000031d4000000000000201c000000000000100e0000000000"
+        "001000d1d2d3d4d5d6d7d8d9dadbdcdddedfe00c00e1e2e3e4e5e6e7e8e9eaebec",
+        "{\"req\":287454020,\"flags\":5,\"reset_epoch\":2,\"gp_0e\":9850,\"gp_0f\":12500,\"zack_cash\":54321,\"playtim"
+        "e_sec\":7200,\"milestone_sec\":3600,\"owned_z\":\"d1d2d3d4d5d6d7d8d9dadbdcdddedfe0\",\"equip_z\":\"e1e2e3e"
+        "4e5e6e7e8e9eaebec\"}",
+        ""},
+    {"economy_migrate", "tcp", 76,
+        "c8af0000000000002823000000000000100e0000000000000e00b1b2b3b4b5b6b7b8b9babbbcbdbe0a00c1c2c3c4c5c6"
+        "c7c8c9ca",
+        "{\"zack_cash\":45000,\"playtime_sec\":9000,\"milestone_sec\":3600,\"owned_z\":\"b1b2b3b4b5b6b7b8b9babbbcb"
+        "dbe\",\"equip_z\":\"c1c2c3c4c5c6c7c8c9ca\"}",
+        ""},
+    {"economy_buy", "tcp", 77,
+        "8813000000000000011200a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2",
+        "{\"cost\":5000,\"is_free_starter\":1,\"owned_z\":\"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2\"}",
+        ""},
+    {"economy_milestone", "tcp", 78,
+        "14009192939495969798999a9b9c9d9e9fa0a1a2a3a4",
+        "{\"owned_z\":\"9192939495969798999a9b9c9d9e9fa0a1a2a3a4\"}",
+        ""},
+    {"economy_equip", "tcp", 79,
+        "16008182838485868788898a8b8c8d8e8f90919293949596",
+        "{\"equip_z\":\"8182838485868788898a8b8c8d8e8f90919293949596\"}",
+        ""},
+    {"friends_sync", "tcp", 80,
+        "",
+        "{}",
+        ""},
+    {"friends_state", "tcp", 81,
+        "242322210302010101000101010000000900064b6173756d692b09d1d2d3d4d5d6d7d804020201060202020002020200"
+        "00000900035279750901000000000000000000000000000103030300054179616e6501040404000648617961746501d1"
+        "d2d3d4d5d6d7d801010100064b6173756d6904020201062701",
+        "{\"req\":555885348,\"privacy_flags\":3,\"friends\":[{\"number\":65793,\"xuid\":2533274790461697,\"name\":\"Ka"
+        "sumi\",\"flags\":43,\"activity\":9,\"sid\":\"d1d2d3d4d5d6d7d8\",\"pub_slots\":4,\"priv_slots\":2,\"filled_pub\""
+        ":2,\"filled_priv\":1,\"effective_cap\":6},{\"number\":131586,\"xuid\":2533274790527490,\"name\":\"Ryu\",\"fla"
+        "gs\":9,\"activity\":1,\"sid\":\"0000000000000000\",\"pub_slots\":0,\"priv_slots\":0,\"filled_pub\":0,\"filled_"
+        "priv\":0,\"effective_cap\":0}],\"incoming\":[{\"number\":197379,\"name\":\"Ayane\"}],\"outgoing\":[{\"number\":"
+        "263172,\"name\":\"Hayate\"}],\"invites\":[{\"sid\":\"d1d2d3d4d5d6d7d8\",\"inviter_number\":65793,\"inviter_na"
+        "me\":\"Kasumi\",\"pub_slots\":4,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":1,\"effective_cap\":6,\"expi"
+        "res_s\":295}]}",
+        ""},
+    {"friend_search", "tcp", 82,
+        "034b6173",
+        "{\"prefix\":\"Kas\"}",
+        ""},
+    {"friend_search_result", "tcp", 83,
+        "353332310201010100064b6173756d690105050500074b6173756d693200",
+        "{\"req\":825373493,\"hits\":[{\"number\":65793,\"name\":\"Kasumi\",\"relation\":1},{\"number\":328965,\"name\":\""
+        "Kasumi2\",\"relation\":0}]}",
+        ""},
+    {"friend_action", "tcp", 84,
+        "0105050500064b6173756d69",
+        "{\"op\":1,\"target_number\":328965,\"target_name\":\"Kasumi\"}",
+        ""},
+    {"friend_action_result", "tcp", 85,
+        "454342410105050500064b6173756d69",
+        "{\"req\":1094861637,\"status\":1,\"target_number\":328965,\"target_name\":\"Kasumi\"}",
+        ""},
+    {"presence_set", "tcp", 86,
+        "0906",
+        "{\"activity\":9,\"privacy_flags\":6}",
+        ""},
+    {"friend_invite", "tcp", 87,
+        "d2d3d4d5d6d7d8d902020200",
+        "{\"sid\":\"d2d3d4d5d6d7d8d9\",\"target_number\":131586}",
+        ""},
+    {"friend_invite_result", "tcp", 88,
+        "555352510003",
+        "{\"req\":1364349781,\"status\":0,\"sent_count\":3}",
+        ""},
+    {"room_lookup", "tcp", 89,
+        "d3d4d5d6d7d8d9da",
+        "{\"sid\":\"d3d4d5d6d7d8d9da\"}",
+        ""},
+    {"room_lookup_result", "tcp", 90,
+        "6563626100030202020104d3d4d5d6d7d8d9da0101010003042a000108004142434445464748040051525354",
+        "{\"req\":1633837925,\"status\":0,\"flags\":3,\"pub_slots\":2,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\""
+        ":1,\"effective_cap\":4,\"room\":{\"sid\":\"d3d4d5d6d7d8d9da\",\"host_number\":65793,\"filled\":3,\"total\":4,\""
+        "host_rtt_ms\":42,\"verdict\":1,\"record\":\"4142434445464748\",\"qos\":\"51525354\"}}",
+        ""},
+    {"room_lookup_result_no_room", "tcp", 90,
+        "6663626103040400020004",
+        "{\"req\":1633837926,\"status\":3,\"flags\":4,\"pub_slots\":4,\"priv_slots\":0,\"filled_pub\":2,\"filled_priv\""
+        ":0,\"effective_cap\":4,\"room\":null}",
+        ""},
+    {"friend_presence_push", "tcp", 91,
+        "010101000101010000000900064b6173756d691f0ad4d5d6d7d8d9dadb0202020104",
+        "{\"entry\":{\"number\":65793,\"xuid\":2533274790461697,\"name\":\"Kasumi\",\"flags\":31,\"activity\":10,\"sid\":"
+        "\"d4d5d6d7d8d9dadb\",\"pub_slots\":2,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":1,\"effective_cap\":4"
+        "}}",
+        ""},
+    {"friend_event_push", "tcp", 92,
+        "0103030300054179616e65",
+        "{\"event\":1,\"number\":197379,\"name\":\"Ayane\"}",
+        ""},
+    {"friend_invite_push", "tcp", 93,
+        "d5d6d7d8d9dadbdc01010100064b6173756d6902020200042c01",
+        "{\"invite\":{\"sid\":\"d5d6d7d8d9dadbdc\",\"inviter_number\":65793,\"inviter_name\":\"Kasumi\",\"pub_slots\":2"
+        ",\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":0,\"effective_cap\":4,\"expires_s\":300}}",
+        ""},
+    {"conn_type_set", "tcp", 94,
+        "02",
+        "{\"conn_type\":2}",
+        ""},
+    {"room_probe_req", "tcp", 96,
+        "e1e2e3e4e5e6e7e8",
+        "{\"sid\":\"e1e2e3e4e5e6e7e8\"}",
+        ""},
+    {"room_probe_grant", "tcp", 97,
+        "747372710c960003020100cb00710a40d4e2e3e4e5e6e7e8e9eaebecedeeeff0f1",
+        "{\"req\":1903326068,\"status\":12,\"max_ping_ms\":150,\"host_number\":66051,\"host_ip\":\"cb00710a\",\"host_p"
+        "ort\":54336,\"probe_token\":\"e2e3e4e5e6e7e8e9eaebecedeeeff0f1\"}",
+        ""},
+    {"room_join_ping", "tcp", 98,
+        "e3e4e5e6e7e8e9eae4e5e6e7e8e9eaebecedeeeff0f1f2f3540002",
+        "{\"sid\":\"e3e4e5e6e7e8e9ea\",\"probe_token\":\"e4e5e6e7e8e9eaebecedeeeff0f1f2f3\",\"measured_rtt_ms\":84,"
+        "\"path\":2}",
+        ""},
+    {"room_rejoin", "tcp", 99,
+        "e5e6e7e8e9eaebece6e7e8e9eaebecedeeeff0f1f2f3f4f5",
+        "{\"sid\":\"e5e6e7e8e9eaebec\",\"token\":\"e6e7e8e9eaebecedeeeff0f1f2f3f4f5\"}",
         ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -210,19 +384,28 @@ static const MessageVector kMessageVectors[] = {
         "{\"token\":\"434445464748494a4b4c4d4e4f505152\",\"from\":772,\"to\":1029,\"chan\":1,\"payload\":\"11121314151"
         "61718\"}",
         ""},
+    {"udp_pre_probe", "udp", 9,
+        "4434524d0109535455565758595a5b5c5d5e5f60616201050000020600000700000050e20100c633643744c4",
+        "{\"probe_token\":\"535455565758595a5b5c5d5e5f606162\",\"from\":1281,\"to\":1538,\"id\":7,\"t_ms\":123472,\"pe"
+        "er_ip\":\"c6336437\",\"peer_port\":50244}",
+        ""},
+    {"udp_pre_pong", "udp", 10,
+        "4434524d010a636465666768696a6b6c6d6e6f70717202060000010500000700000051e20100",
+        "{\"probe_token\":\"636465666768696a6b6c6d6e6f707172\",\"from\":1538,\"to\":1281,\"id\":7,\"t_ms\":123473}",
+        ""},
 };
 
 // {name, dir, seq, type, key hex (empty: the zero mac), body hex, frame hex}
 static const FrameVector kFrameVectors[] = {
     {"handshake.ping_frame", 0x43, 1, 41,
-        "fb445633f1455a546a2d354581f94e5f67b9a5197995e09a301add71aecc1de1",
+        "319c0e16e0b8e7900d717694fbe8ad95ec2c406c04ea5b4ed917b75057e44fad",
         "",
-        "150000002901000000585125b3b036fbedb55b931e39091ef1"},
+        "1500000029010000008b3274dfe89a5c1083b40828aa50caf1"},
     {"handshake.hello_frame", 0x43, 1, 1,
         "",
-        "4434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
+        "4434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
         "381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
-        "6000000001010000004434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
+        "6000000001010000004434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
         "b43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000000000000000000000"
         "00000000"},
 };

@@ -65,7 +65,7 @@ using Outcome = UnpackResult::Outcome;
 static const std::string kId(64, 'a');
 static const std::string kOtherId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static const std::string kMarkerEntry = "doa2u/importer.json";
-static const std::string kPythonEntry = "doa2u/engine/_internal/python/python.exe";
+static const std::string kPythonEntry = std::string("doa2u/") + kPythonRel;
 
 // "D<o-umlaut>a4 <U+65E5><U+672C>" (Review Focus 1), built from its UTF-8 bytes so no escape passes through an
 // editor and this file stays ASCII.
@@ -975,6 +975,9 @@ static std::map<std::string, std::string> ReadPinFile(const fs::path& p) {
   return kv;
 }
 static void TestUnpackAssetToolZip() {
+#if !defined(_WIN32)
+  return;  // fixtures/doa2u_asset_small.zip is a Windows fixture containing python.exe
+#endif
   Row("unpack_asset_tool_zip");
   fs::path here = fs::path(__FILE__);
   if (here.is_relative()) here = fs::current_path() / here;

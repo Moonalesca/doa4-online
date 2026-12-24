@@ -42,6 +42,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -106,6 +107,37 @@ std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, std::span<const uint
 // the stand-in's QoS lines under online, so a run can tell whether the host's QoS data changed between its listens and
 // which data a lookup handed out. Not a check of anything: a log fingerprint only.
 uint32_t DataHash(std::span<const uint8_t> bytes);
+
+// Live in-place RTT refresh for XNQOS blocks handed out by NetDll_XNetQosLookup until NetDll_XNetQosRelease.
+// Because DOA4 issues XNetQosLookup at T~0ms on lobby entry (before Carrier finishes probing / P2P hole-punching)
+// and re-reads XNQOSINFO.wRttMedInMsecs (+14) every frame without calling XNetQosLookup again until after a match,
+// tracking active blocks and refreshing wRttMinInMsecs (+12) / wRttMedInMsecs (+14) in place keeps the lobby
+// connection speed bars accurate as soon as real RTT measurements arrive.
+struct LiveQosEntry {
+  uint32_t info_offset = 0;  // kQosHeaderSize + i * kQosInfoSize
+  uint32_t player_number = 0;
+  uint16_t last_ms = 0;
+};
+struct LiveQosUpdate {
+  uint32_t guest_addr = 0;  // block_addr + info_offset + 12 (wRttMinInMsecs; +14 is wRttMedInMsecs)
+  uint16_t rtt_ms = 0;
+};
+class LiveQosTracker {
+ public:
+  static constexpr size_t kMaxBlocks = 256u;
+  void Track(uint32_t block_addr, std::vector<LiveQosEntry> entries);
+  bool Release(uint32_t block_addr);
+  void Clear();
+  size_t Count() const { return blocks_.size(); }
+  std::vector<LiveQosUpdate> CollectUpdates(const std::function<std::optional<uint32_t>(uint32_t)>& ping_fn);
+
+ private:
+  struct Block {
+    uint32_t addr = 0;
+    std::vector<LiveQosEntry> entries;
+  };
+  std::vector<Block> blocks_;
+};
 
 // ---- XNetXnAddrToInAddr ----
 // The in_addr (4 bytes, network order) for an XNADDR that is copy 1's or copy 2's address record; else no value.

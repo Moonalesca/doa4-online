@@ -717,6 +717,23 @@ static void TestMtSeeds() {
   std::sort(want.begin(), want.end());
   CHECK(all.size() == size_t(kThreads * kEach));
   CHECK(all == want);
+
+  // SeedSeries::Snapshot / Restore (rollback M1): deterministic sorted snapshot restores exact sequence.
+  SeedSeries snap_s;
+  const uint32_t s1 = snap_s.Next(42, 0x833F7600);
+  const uint32_t s2 = snap_s.Next(42, 0x833F7800);
+  const auto snap = snap_s.Snapshot();
+  CHECK(snap.size() == 2 && snap[0].first == 0x833F7600 && snap[0].second == 1 &&
+        snap[1].first == 0x833F7800 && snap[1].second == 1);
+  const uint32_t a1 = snap_s.Next(42, 0x833F7600);
+  const uint32_t a2 = snap_s.Next(42, 0x833F7A00);
+  const uint32_t a3 = snap_s.Next(42, 0x833F7800);
+  snap_s.Restore(snap);
+  CHECK(snap_s.Next(42, 0x833F7600) == a1);
+  CHECK(snap_s.Next(42, 0x833F7A00) == a2);
+  CHECK(snap_s.Next(42, 0x833F7800) == a3);
+  (void)s1;
+  (void)s2;
 }
 
 // Task 11c. The fix set the t11 builds logged and wrote into every recording's meta (np_runs/t11single_rec:
@@ -785,6 +802,28 @@ static void TestPort1000LeftOpen() {
   CHECK(Port1000LeftOpen(0x1F, 0xF8000004u));
   CHECK(Port1000LeftOpen(0x271D, 0x00000001u));  // any error value, any handle value
   CHECK(!Port1000LeftOpen(0, kNoGuestSocket));
+}
+
+// Native Linux + DOA4_RP=online regression: when the stand-in remaps NetDll_bind off port 1000 (to 127.0.0.1:0 under
+// online or 127.0.0.1:7300+k under on), POSIX must run sub_82445178 rather than taking the failed-socket path;
+// otherwise manager->socket stays -1 and sub_82449EA8 never pumps NetDll_recvfrom.
+static void TestPort1000Decide() {
+  // Netplay session with kPort1000 on always skips, regardless of OS or bind_remapped.
+  CHECK(Port1000Decide(true, true, true, false) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, true, true) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, false, false) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, false, true) == Port1000Action::kSkipSession);
+  // POSIX outside a session: skip only when NetDll_bind is NOT remapped; run when DOA4_RP remaps it.
+  CHECK(Port1000Decide(false, true, false, false) == Port1000Action::kSkipPosixRoot);
+  CHECK(Port1000Decide(false, false, false, false) == Port1000Action::kSkipPosixRoot);
+  CHECK(Port1000Decide(false, true, false, true) == Port1000Action::kRun);
+  CHECK(Port1000Decide(false, false, false, true) == Port1000Action::kRun);
+  // Windows outside a session (or session with fix off): always run.
+  CHECK(Port1000Decide(false, true, true, false) == Port1000Action::kRun);
+  CHECK(Port1000Decide(false, true, true, true) == Port1000Action::kRun);
+  CHECK(Port1000Decide(true, false, true, false) == Port1000Action::kRun);
+  // POSIX session with fix off and no bind remap: still takes POSIX root skip.
+  CHECK(Port1000Decide(true, false, false, false) == Port1000Action::kSkipPosixRoot);
 }
 
 // fix-filetimes: the fixed file times are for an online session (two installs) and for a replay of an online
@@ -1468,6 +1507,7 @@ int main() {
   TestMtSeeds();
   TestFixSets();
   TestPort1000LeftOpen();
+  TestPort1000Decide();
   TestSessionFixes();
   TestMetaFixSet();
   TestKeepAlive();

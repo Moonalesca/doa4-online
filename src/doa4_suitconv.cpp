@@ -317,15 +317,17 @@ void RunConvert(Job& job) {
     parts.insert(parts.end(), ap.begin(), ap.end());
   }
   // X040 Task 7b, rule H2 (convert.py:1672-1704, `if a.head_fit:`): after rule A1, so head accessories (Kasumi COS. 9's
-  // ears) move too, and before build_objects. Only at kX040 on the fix table's two head_fit suits (vks_cs_a, vcr_cs_g). An
-  // untraced step: the moved positions show in the state lines after "S objects".
+  // ears, Kokoro's vco_cs_i ears) move too, and before build_objects. Only at kX040 on the fix table's head_fit suits
+  // (vks_cs_a, vcr_cs_g, vco_cs_i). An untraced step: the moved positions show in the state lines after "S objects".
   if (job.level == Level::kX040 && FixFor(sr).head_fit != HeadFit::kNone) {
     step("head_fit");
     if (!in.head_fit_doax2_tpr) throw ConvertError("input missing: the head fit's DOAX2 head .tpr");
     if (!in.head_fit_doa4_tpr) throw ConvertError("input missing: the head fit's DOA4 head .tpr");
     const c::Model h2m = c::LoadModel("head_fit_doax2", Need(in.head_fit_doax2_tpr, "head fit DOAX2 head .tpr"), nullptr);
     const c::Model h4m = c::LoadModel("head_fit_doa4", Need(in.head_fit_doa4_tpr, "head fit DOA4 head .tpr"), nullptr);
-    const auto box2 = chains::HeadBox(h2m, body.joint.At(1));
+    // vcoAA.tpr stores left/right eyes in geo[0..1] and the head/face mesh in geo[2].
+    const size_t h2_obj = FixFor(sr).head_fit == HeadFit::kVco ? size_t{2} : size_t{0};
+    const auto box2 = chains::HeadBox(h2m, body.joint.At(1), h2_obj);
     const auto box4 = chains::HeadBox(h4m, ref.joint.At(chan2id.At(0x9101)));
     chains::ApplyHeadFit(parts, suit, chains::HeadTranslation(box2, box4));
   }
@@ -785,18 +787,22 @@ SuitInputs ReadSuitInputs(InputSet& set, const SuitRecipe& suit, const GirlRecip
       throw ConvertError("FixGameEntries(): the neck head entry is not chrthree 104 / 138");
     in.neck_head_tpr = set.Read(e);
   }
-  // X040 Task 7b: rule H2's heads (kVks: chr 22 vksAA + chrthree 104 kasAA; kVcr: chr 72 vcrAA + chrthree 152 criAA)
+  // X040 Task 7b: rule H2's heads (kVks: chr 22 vksAA + chrthree 104 kasAA; kVcr: chr 72 vcrAA + chrthree 152 criAA;
+  // kVco: chr 46 vcoAA + chrthree 164 hakAA)
   const HeadFit hf = FixFor(suit).head_fit;
   if (hf != HeadFit::kNone) {
-    const bool vks = hf == HeadFit::kVks;
     const auto de = FixDiscEntries();
     const auto ge = FixGameEntries();
-    const EntryRef& d = de[vks ? 0 : 1];
-    const EntryRef& g = ge[vks ? 0 : 2];
-    if (d.arc != ArcId::kChr || d.index != (vks ? 22u : 72u))
-      throw ConvertError("FixDiscEntries(): the head fit's DOAX2 head entry is not chr 22 / 72");
-    if (g.arc != ArcId::kChrthree || g.index != (vks ? 104u : 152u))
-      throw ConvertError("FixGameEntries(): the head fit's DOA4 head entry is not chrthree 104 / 152");
+    const size_t di = hf == HeadFit::kVks ? 0u : hf == HeadFit::kVcr ? 1u : 3u;
+    const size_t gi = hf == HeadFit::kVks ? 0u : hf == HeadFit::kVcr ? 2u : 3u;
+    const uint32_t want_d = hf == HeadFit::kVks ? 22u : hf == HeadFit::kVcr ? 72u : 46u;
+    const uint32_t want_g = hf == HeadFit::kVks ? 104u : hf == HeadFit::kVcr ? 152u : 164u;
+    const EntryRef& d = de[di];
+    const EntryRef& g = ge[gi];
+    if (d.arc != ArcId::kChr || d.index != want_d)
+      throw ConvertError("FixDiscEntries(): the head fit's DOAX2 head entry is not chr 22 / 72 / 46");
+    if (g.arc != ArcId::kChrthree || g.index != want_g)
+      throw ConvertError("FixGameEntries(): the head fit's DOA4 head entry is not chrthree 104 / 152 / 164");
     in.head_fit_doax2_tpr = set.Read(d);
     in.head_fit_doa4_tpr = set.Read(g);
   }

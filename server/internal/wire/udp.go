@@ -11,8 +11,10 @@ const (
 	KindHelloOk uint8 = 4
 	KindPing    uint8 = 5
 	KindPong    uint8 = 6
-	KindRelay   uint8 = 7
-	KindDirect  uint8 = 8
+	KindRelay    uint8 = 7
+	KindDirect   uint8 = 8
+	KindPreProbe uint8 = 9
+	KindPrePong  uint8 = 10
 
 	UdpVersion   = 1
 	UdpHeader    = 6    // magic, ver, kind
@@ -290,4 +292,74 @@ func UnmarshalRelay(b []byte) (Relay, error) {
 
 func UnmarshalDirect(b []byte) (Direct, error) {
 	return decodeWith(b, func(r *rd) Direct { return Direct(readRelayBody(r, KindDirect)) })
+}
+
+// PreProbe is PRE_PROBE (kind 9): exact 44-byte datagram.
+type PreProbe struct {
+	ProbeToken [16]byte `wire:"probe_token"`
+	From       uint32   `wire:"from"`
+	To         uint32   `wire:"to"`
+	Id         uint32   `wire:"id"`
+	TMs        uint32   `wire:"t_ms"`
+	PeerIp     [4]byte  `wire:"peer_ip"`
+	PeerPort   uint16   `wire:"peer_port"`
+}
+
+func (m PreProbe) encode(w *wr) {
+	writeUdpHeader(w, KindPreProbe)
+	w.raw(m.ProbeToken[:])
+	w.u32(m.From)
+	w.u32(m.To)
+	w.u32(m.Id)
+	w.u32(m.TMs)
+	w.raw(m.PeerIp[:])
+	w.u16(m.PeerPort)
+}
+
+func (m PreProbe) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPreProbe(b []byte) (PreProbe, error) {
+	return decodeWith(b, func(r *rd) (m PreProbe) {
+		readUdpHeader(r, KindPreProbe)
+		r.fixed(m.ProbeToken[:])
+		m.From = r.u32()
+		m.To = r.u32()
+		m.Id = r.u32()
+		m.TMs = r.u32()
+		r.fixed(m.PeerIp[:])
+		m.PeerPort = r.u16()
+		return
+	})
+}
+
+// PrePong is PRE_PONG (kind 10): exact 38-byte datagram.
+type PrePong struct {
+	ProbeToken [16]byte `wire:"probe_token"`
+	From       uint32   `wire:"from"`
+	To         uint32   `wire:"to"`
+	Id         uint32   `wire:"id"`
+	TMs        uint32   `wire:"t_ms"`
+}
+
+func (m PrePong) encode(w *wr) {
+	writeUdpHeader(w, KindPrePong)
+	w.raw(m.ProbeToken[:])
+	w.u32(m.From)
+	w.u32(m.To)
+	w.u32(m.Id)
+	w.u32(m.TMs)
+}
+
+func (m PrePong) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPrePong(b []byte) (PrePong, error) {
+	return decodeWith(b, func(r *rd) (m PrePong) {
+		readUdpHeader(r, KindPrePong)
+		r.fixed(m.ProbeToken[:])
+		m.From = r.u32()
+		m.To = r.u32()
+		m.Id = r.u32()
+		m.TMs = r.u32()
+		return
+	})
 }

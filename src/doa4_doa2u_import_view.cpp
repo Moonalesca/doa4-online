@@ -37,6 +37,9 @@ void Section(Flow& flow, const DrawHooks& hooks) {
   ImGui::BeginDisabled(!hooks.enabled);
   if (ImGui::Button("Choose disc image (.iso)...##doa2u")) hooks.defer([&flow] { flow.ChooseImage(); });
   ImGui::SameLine();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("or");
+  ImGui::SameLine();
   if (ImGui::Button("Choose DOA2U folder...##doa2u")) hooks.defer([&flow] { flow.ChooseFolder(); });
   ImGui::EndDisabled();
   DrawDoa2uChosenLine(flow);

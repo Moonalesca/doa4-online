@@ -53,6 +53,24 @@ void Gekko::GameSession::SetRunahead(u8 runahead)
     _runahead_frames = runahead;
 }
 
+void Gekko::GameSession::SetRemotePredictionWindow(u8 window)
+{
+    const u8 clamped = std::min(window, _config.input_prediction_window);
+    for (u32 i = 0; i < _msg.remotes.size(); i++) {
+        _sync.SetInputPredictionWindow(_msg.remotes[i]->handle, clamped);
+    }
+}
+
+i32 Gekko::GameSession::RemoteReceivedFrame(i32 player)
+{
+    for (u32 i = 0; i < _msg.remotes.size(); i++) {
+        if (_msg.remotes[i]->handle == player) {
+            return _sync.GetLastReceivedFrom(player);
+        }
+    }
+    return GameInput::NULL_FRAME;
+}
+
 void Gekko::GameSession::SetLocalDelay(i32 player, u8 delay)
 {
     for (u32 i = 0; i < _msg.locals.size(); i++) {
@@ -369,7 +387,16 @@ void Gekko::GameSession::SendSessionHealthCheck()
     }
 
     const Frame current = _sync.GetCurrentFrame();
-    const Frame confirmed = (current - _config.input_prediction_window) - 1;
+    // Exclude any frame whose SaveEvent was just queued on this tick (HandleRollback / HandleSavingConfirmedFrame)
+    // and therefore has not yet had its checksum filled by the caller.
+    Frame max_filled = current - 1;
+    for (int i = 0; i < _game_events.Count(); ++i) {
+        const GekkoGameEvent* ev = _game_events.Data()[i];
+        if (ev && ev->type == GekkoSaveEvent && ev->data.save.frame >= 0) {
+            max_filled = std::min(max_filled, ev->data.save.frame - 1);
+        }
+    }
+    const Frame confirmed = std::min(max_filled, GetConfirmedFrame());
 
     if (confirmed <= GameInput::NULL_FRAME) {
         return;
@@ -379,15 +406,16 @@ void Gekko::GameSession::SendSessionHealthCheck()
         return;
     }
 
-    auto sav = _storage.GetState(confirmed);
-
-    assert(sav->frame == confirmed);
-
-    _last_sent_healthcheck = confirmed;
-
-    _msg.local_health[confirmed] = sav->checksum;
-
-    _msg.SendSessionHealth(confirmed, sav->checksum);
+    const Frame first = std::max<Frame>(0, _last_sent_healthcheck + 1);
+    for (Frame cf = first; cf <= confirmed; ++cf) {
+        auto sav = _storage.GetState(cf);
+        if (!sav || sav->frame != cf) {
+            continue;
+        }
+        _last_sent_healthcheck = cf;
+        _msg.local_health[cf] = sav->checksum;
+        _msg.SendSessionHealth(cf, sav->checksum);
+    }
 
     for (auto iter = _msg.local_health.begin();
         iter != _msg.local_health.end(); ) {

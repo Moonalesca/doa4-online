@@ -151,13 +151,13 @@ static void OnlineChecks(const std::string& missing) {
   std::fflush(stdout);  // a crash below still shows which exe ran
   {  // release plan Task 1: rpo_config.h's build id and built-in server per build. The release build's id is
      // DOA4_RPO_BUILD_ID (CMake passes DOA4_NETPLAY_VERSION; the runner any string) and its host the droplet's DNS name
-     // (the key is pinned below with the test build's); every other build has "m1-dev3", the default an empty host.
+     // (the key is pinned below with the test build's); every other build has "m1-dev5", the default an empty host.
 #ifdef DOA4_RPO_RELEASE
     CHECK(doa4::rpo::kBuildId == DOA4_RPO_BUILD_ID);
     CHECK(doa4::rpo::kServerHost == "doa4online.duckdns.org");
     CHECK(std::string_view(doa4::rpo::kReleaseMarker).size() > 32);
 #else
-    CHECK(doa4::rpo::kBuildId == "m1-dev3");
+    CHECK(doa4::rpo::kBuildId == "m1-dev5");
 #endif
 #if !defined(DOA4_RPO_TEST_BUILD) && !defined(DOA4_RPO_RELEASE)
     CHECK(doa4::rpo::kServerHost.empty());

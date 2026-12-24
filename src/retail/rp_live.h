@@ -205,6 +205,9 @@ void GapCounts();
 // The diagnostics' switch and an entry line "diag enter <function> r3=@.. r4=@.. lr=.." (rp_live.cpp).
 bool DiagOn();
 void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr);
+// True when the stand-in's address hook currently remaps NetDll_bind off privileged port 1000 (DOA4_RP=on or
+// DOA4_RP=online with an answering start), so POSIX does not need root to bind the game's socket (np_det_online.cpp).
+bool BindRemapped();
 
 // ---- M1 B3 (R314): the ranking boards' holds (rp_live.cpp owns the hold list, rpo_board_hold.h decides) ----
 // Under online, a board create (StatsEnum) that BoardFor gives no page for is MARKED on a hold list (rpo_board_hold.h

@@ -23,6 +23,8 @@ void InstallGuards(const costumes::GuardState& state);
 // characters), read back from the state the hook uses: the start-up log line reports this, so a
 // state that was never installed shows as 0.
 uint32_t InstalledEmptySlots();
+// The installed guard state (null before InstallGuards runs), for read-only consumers such as CPU random costume picking.
+const costumes::GuardState* InstalledGuardState();
 
 // How many shell-pass ("fur") draws were skipped because the costume's .cat had no type-6 block.
 uint64_t FurPassesSkipped();
@@ -36,7 +38,7 @@ void InstallLabelTable(uint32_t table, uint32_t records);
 // The installed table (0 = none), read back for the start-up log.
 uint32_t InstalledLabelTable();
 
-// The costume list as a 15-row window (costume limit plan Task 13, ruling C112; doa4_select_window.h): from this call
+// The costume list as a 13-row window (costume limit plan Task 13, ruling C112; doa4_select_window.h): from this call
 // on, the hook on sub_82528190 draws every list with our copy of the drawer (doa4_select_drawer.cpp) instead of the
 // original. A LOBBY process only, called from SetUpLabels before any guest code runs; never called (a match process),
 // the hook runs the 0.3.8 path. `ink`: the digit cells' ink extents when they were composed and installed, else null.

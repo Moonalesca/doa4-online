@@ -51,13 +51,14 @@
 #include <thread>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
-#include "../net/np_rules.h"  // RoomAutoDelay (the delay rule's A)
+#include "../doa4_sdk.h"
+#include "../doa4_unlocked_fps.h"
+
+#include "../net/np_rules.h"  // RoomAutoDelay / RollbackDelayFromRtt (the delay rule's A)
 #include "rp_hash.h"
 #include "rp_net.h"
 #include "rpo_addr.h"   // NumberOfXuid
@@ -65,11 +66,9 @@
 #include "rpo_live.h"
 #include "rpo_match.h"  // kNmIds, kNmMaxIds: the netmatch ids
 
-extern "C" {
 REX_EXTERN(__imp__sub_82430730);  // the ready message's send (recomp.11.cpp:20899), r3 = its object
 REX_EXTERN(__imp__sub_824302F8);  // the lead's max (r4 == 0) / the joiner's start handler (r4 != 0) (recomp.11.cpp:20307)
 REX_EXTERN(__imp__sub_824308A0);  // the ready message's receive (recomp.11.cpp:21102)
-}
 
 namespace {
 namespace delay = doa4::rpo::delay;
@@ -135,12 +134,35 @@ std::optional<int> AutoPick(uint8_t* base, uint32_t participants) {
     const auto it = std::find_if(pings->begin(), pings->end(),
                                  [number](const doa4::rpo::live::RoomPing& p) { return p.number == number; });
     if (it == pings->end()) return std::nullopt;
-    return it->ms;
+    return it->delay_ms ? it->delay_ms : it->ms;
+  };
+  const auto median_ping_of = [&pings](uint32_t number) -> std::optional<uint32_t> {
+    if (!pings) pings = doa4::rpo::live::RoomPings();
+    const auto it = std::find_if(pings->begin(), pings->end(),
+                                 [number](const doa4::rpo::live::RoomPing& p) { return p.number == number; });
+    if (it == pings->end()) return std::nullopt;
+    return it->ms ? it->ms : it->delay_ms;
   };
   const std::optional<uint32_t> largest =
       delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, ping_of);
   if (!largest) return std::nullopt;
-  return doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));  // ms is at most live::kMaxPingMs (65535)
+  const std::optional<uint32_t> largest_median =
+      delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, median_ping_of);
+  const bool fight_scene = base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight;
+  bool all_rollback = doa4::rpo::live::LocalRollbackWindow() > 0u;
+  if (all_rollback && fight_scene) {
+    const uint32_t n = std::min<uint32_t>(participants, doa4::rpo::match::kNmMaxIds);
+    for (uint32_t i = 1; i < n; ++i) {
+      const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(ids[i]);
+      if (!num || doa4::rpo::live::PeerRollbackWindow(*num) == 0u) {
+        all_rollback = false;
+        break;
+      }
+    }
+  }
+  const int room_auto = doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));
+  const int rb_auto = doa4::np::rules::RollbackDelayFromRtt(static_cast<int>(largest_median.value_or(*largest)));
+  return delay::PickAutoDelay(fight_scene, all_rollback, room_auto, rb_auto);
 }
 
 // A new ready phase starts after each sub_824302F8 return.
@@ -167,6 +189,9 @@ REX_HOOK_RAW(sub_82430730) {
   if (g_ready_key.exchange(key, std::memory_order_relaxed) != key || first)
     Log(delay::ReadyLine(host, manual, saved, sent));
   __imp__sub_82430730(ctx, base);
+  const uint32_t resend = Load(base, delay::kReadyResendAt);
+  const uint32_t clamped = delay::ClampReadyResend(resend);
+  if (clamped != resend) Store(base, delay::kReadyResendAt, clamped);
   if (sent) {
     const uint32_t now = Load(base, kNetmatch + delay::kWishAt);
     Store(base, kNetmatch + delay::kWishAt, delay::RestoreAfter(saved, *sent, now));

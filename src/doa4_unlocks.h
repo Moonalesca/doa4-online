@@ -81,7 +81,7 @@ bool RaiseCostumes(const GuestBytes& guest, uint32_t profile, uint8_t char_id);
 // ApplyUnlock and IsUnlocked for CostumeMax::kTable instead (see there).
 void SetSuitCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
 
-// "Earn extra costumes" (cvar doa4_earned_extra_costumes, Extras tab): the imported costumes (DOAX2 suits, DOA2U) and the
+// "Earn extra costumes" (cvar doa4_earned_extra_costumes, Extras tab): the imported costumes (DOAX2 suits, DOA2U, DOA3) and the
 // extra-costume tweaks (Helena's opera dress, Kokoro's kimonos, Christie's costume) are earned as the game's own are, one
 // per Story clear or Time Attack award, in list order. On: CostumesComplete compares with the table's whole maximum (the
 // game's own rule) less the colour costumes (SetColourCostumes), the select screen's count copy is raised only for the

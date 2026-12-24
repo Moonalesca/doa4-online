@@ -373,6 +373,18 @@ static void next_tab_wraps() {
   CHECK(NextTab(0, 1, -1) == 0);
 }
 
+static void next_tab_seven_tabs() {
+  // 7 Esc menu tabs: Game 0, Controls 1, Photo 2, Extras 3, Online 4, Friends 5, Achievements 6.
+  CHECK(NextTab(4, 7, 1) == 5);   // Online -> Friends
+  CHECK(NextTab(5, 7, 1) == 6);   // Friends -> Achievements
+  CHECK(NextTab(6, 7, 1) == 0);   // Achievements wraps to Game
+  CHECK(NextTab(0, 7, -1) == 6);  // Game wraps back to Achievements
+  CHECK(NextTab(6, 7, -1) == 5);  // Achievements -> Friends
+  CHECK(NextTab(5, 7, -1) == 4);  // Friends -> Online
+  CHECK(NextTab(0, 7, -8) == 6);
+  CHECK(NextTab(5, 7, 9) == 0);
+}
+
 static void next_tab_out_of_range_current() {
   CHECK(NextTab(7, 3, 0) == 1);
   CHECK(NextTab(-1, 3, 0) == 2);
@@ -1034,6 +1046,7 @@ int main() {
   nav_stop_then_step_with_held_key_feeds_down_again();
   tab_step_edges();
   next_tab_wraps();
+  next_tab_seven_tabs();
   next_tab_out_of_range_current();
   next_tab_empty_count();
   any_nav_key_down_hk45();

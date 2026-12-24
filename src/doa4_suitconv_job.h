@@ -129,7 +129,7 @@ struct Hooks {
                                           ConvertFailure*)>
       convert;
   // The tables: the 58 suits in picks order (reference sizes and SHA-1s), the girls (budgets), the entries the two
-  // checks verify (the recipe entries plus the 0.4.0 fixes' entries: 137 disc, 24 game).
+  // checks verify (the recipe entries plus the 0.4.0 fixes' entries: 138 disc, 25 game).
   std::span<const SuitRecipe> suits = Suits();
   std::span<const GirlRecipe> girls = Girls();
   std::span<const EntryRef> disc = CheckedDiscEntries();

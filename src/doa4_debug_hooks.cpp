@@ -5,9 +5,11 @@
 // traces, etc.  Anything in here can be deleted without changing game
 // behaviour.
 
-#include <atomic>
-#include <cstdint>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -15,15 +17,15 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/exception_handler.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/platform/exception_handler.h>
 #include <rex/ppc/context.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/xmemory.h>  // rex::system::Memory (kernel_state()->memory())
+#include <rex/ppc/hook.h>
+
+#include "doa4_sdk.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -34,8 +36,7 @@
 namespace {
 
 uint32_t Tid() {
-  auto* ts = rex::runtime::ThreadState::Get();
-  return ts ? ts->thread_id() : 0;
+  return doa4::sdk::CurrentThreadId();
 }
 
 }  // namespace
@@ -162,11 +163,9 @@ uint64_t MixFnv1a64(const void* data, size_t n) {
 const float* ResolveMixHost() {
   const float* p = g_mix_host.load(std::memory_order_relaxed);
   if (p) return p;
-  if (auto* ks = rex::system::kernel_state()) {
-    if (auto* mem = ks->memory()) {
-      p = mem->TranslateVirtual<float*>(kMixBufGuestAddr);
-      g_mix_host.store(p, std::memory_order_relaxed);
-    }
+  if (auto* mem = doa4::sdk::GuestSpace()) {
+    p = mem->TranslateVirtual<float*>(kMixBufGuestAddr);
+    g_mix_host.store(p, std::memory_order_relaxed);
   }
   return p;
 }
@@ -608,12 +607,12 @@ DOA4_SSM_CALLER_HOOK(sub_8290FF48)
 // ---------------------------------------------------------------------------
 namespace {
 
-bool DoaAvHandler(rex::arch::Exception* ex, void* /*data*/) {
-  if (ex->code() != rex::arch::Exception::Code::kAccessViolation) {
+bool DoaAvHandler(rex::platform::Exception* ex, void* /*data*/) {
+  if (ex->GetCode() != rex::platform::Exception::Code::kAccessViolation) {
     return false;
   }
-  uint64_t pc = ex->pc();
-  uint64_t fault = ex->fault_address();
+  uint64_t pc = ex->GetPC();
+  uint64_t fault = ex->GetFaultAddress();
 
   // Skip faults inside the guest memory mapping entirely. Those are handled
   // by the SDK's MMIO/write-watch path (which sits behind us in the VEH chain
@@ -627,11 +626,9 @@ bool DoaAvHandler(rex::arch::Exception* ex, void* /*data*/) {
   static std::atomic<uint64_t> s_mapping_base{0};
   uint64_t mapping_base = s_mapping_base.load(std::memory_order_relaxed);
   if (mapping_base == 0) {
-    if (auto* ks = rex::system::kernel_state()) {
-      if (auto* mem = ks->memory()) {
-        mapping_base = reinterpret_cast<uint64_t>(mem->virtual_membase());
-        s_mapping_base.store(mapping_base, std::memory_order_relaxed);
-      }
+    if (uint8_t* base = doa4::sdk::GuestBase()) {
+      mapping_base = reinterpret_cast<uint64_t>(base);
+      s_mapping_base.store(mapping_base, std::memory_order_relaxed);
     }
   }
   if (mapping_base != 0 && fault >= mapping_base &&
@@ -671,7 +668,7 @@ bool DoaAvHandler(rex::arch::Exception* ex, void* /*data*/) {
   }
 
   uint32_t tid = Tid();
-  auto* tc = ex->thread_context();
+  auto* tc = ex->GetThreadContext();
   REXLOG_ERROR("[doa4][AV] ACCESS VIOLATION tid={} host_pc={:#x} fault={:#x} (total={} unique={})",
                tid, pc, fault, total, s_unique.load(std::memory_order_relaxed));
 #if defined(_M_X64) || defined(__x86_64__)
@@ -684,9 +681,9 @@ bool DoaAvHandler(rex::arch::Exception* ex, void* /*data*/) {
   REXLOG_ERROR("[doa4][AV]   r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
                tc->r12, tc->r13, tc->r14, tc->r15);
 #endif
-  auto* ts = rex::runtime::ThreadState::Get();
-  if (ts && ts->context()) {
-    auto* pctx = ts->context();
+  auto* ts = rex::kernel::ThreadState::Get();
+  if (ts && ts->GetContext()) {
+    auto* pctx = ts->GetContext();
     REXLOG_ERROR("[doa4][AV]   guest lr={:#x} r1={:#x} r3={:#x} r4={:#x} r11={:#x} r31={:#x}",
                  (uint32_t)pctx->lr, (uint32_t)pctx->r1.u64,
                  (uint32_t)pctx->r3.u64, (uint32_t)pctx->r4.u64,
@@ -719,7 +716,7 @@ void EnsureAvHandlerInstalled() {
   static std::atomic<bool> s_installed{false};
   bool expected = false;
   if (s_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    rex::arch::ExceptionHandler::Install(DoaAvHandler, nullptr);
+    rex::platform::ExceptionHandler::Install(DoaAvHandler, nullptr);
     REXLOG_INFO("[doa4][AV] handler installed");
   }
 }
@@ -798,9 +795,9 @@ LONG CALLBACK DoaFpVeh(PEXCEPTION_POINTERS ex_info) {
     uint32_t mxcsr = ex_info->ContextRecord->MxCsr;
     REXLOG_ERROR("[doa4][FP] {} tid={} host_pc={:#x} off=+{:#x} mxcsr={:#x} (#{} unique)",
                  name, Tid(), pc, off, mxcsr, total);
-    auto* ts = rex::runtime::ThreadState::Get();
-    if (ts && ts->context()) {
-      auto* pctx = ts->context();
+    auto* ts = rex::kernel::ThreadState::Get();
+    if (ts && ts->GetContext()) {
+      auto* pctx = ts->GetContext();
       REXLOG_ERROR("[doa4][FP]   guest lr={:#x} r1={:#x} r3={:#x} r4={:#x} r31={:#x}",
                    (uint32_t)pctx->lr, (uint32_t)pctx->r1.u64,
                    (uint32_t)pctx->r3.u64, (uint32_t)pctx->r4.u64,
@@ -823,8 +820,8 @@ LONG CALLBACK DoaFpVeh(PEXCEPTION_POINTERS ex_info) {
     // setcsr calls keep exceptions masked -> the storm self-corrects after ~one
     // fault per thread. Preserve the guest's flush(FZ/DAZ)/round bits.
     constexpr uint32_t kFpExcMask = 0x1F80;  // IM DM ZM OM UM PM
-    if (auto* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) {
-      ts->context()->fpscr.csr |= kFpExcMask;
+    if (auto* ts = rex::kernel::ThreadState::Get(); ts && ts->GetContext()) {
+      ts->GetContext()->fpscr.csr |= kFpExcMask;
     }
     ex_info->ContextRecord->MxCsr =
         (ex_info->ContextRecord->MxCsr | kFpExcMask) & ~0x3Fu;  // mask + clear sticky flags
@@ -869,8 +866,8 @@ LONG WINAPI DoaUnhandledFilter(PEXCEPTION_POINTERS ex_info) {
     REXLOG_CRITICAL("[doa4][CRASH]   AV {} fault_addr={:#x}", op,
                     (uint64_t)er->ExceptionInformation[1]);
   }
-  if (auto* ts = rex::runtime::ThreadState::Get(); ts && ts->context()) {
-    auto* p = ts->context();
+  if (auto* ts = rex::kernel::ThreadState::Get(); ts && ts->GetContext()) {
+    auto* p = ts->GetContext();
     REXLOG_CRITICAL("[doa4][CRASH]   guest lr={:#x} r1={:#x} r3={:#x} r4={:#x} r11={:#x} r31={:#x}",
                     (uint32_t)p->lr, (uint32_t)p->r1.u64, (uint32_t)p->r3.u64,
                     (uint32_t)p->r4.u64, (uint32_t)p->r11.u64, (uint32_t)p->r31.u64);
@@ -881,7 +878,7 @@ LONG WINAPI DoaUnhandledFilter(PEXCEPTION_POINTERS ex_info) {
     REXLOG_CRITICAL("[doa4][CRASH]   stack[{}] off=+{:#x}", i,
                     (uint64_t)frames[i] - (uint64_t)main_mod);
   }
-  if (auto* l = ::rex::GetLoggerRaw(::rex::log::core())) l->flush();
+  ::rex::log::Flush();
   return EXCEPTION_EXECUTE_HANDLER;  // let it terminate
 }
 
