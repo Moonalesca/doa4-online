@@ -3,8 +3,8 @@
 //
 // The rules (task-8-build-brief.md part A, rules 1 to 10; the file's shape: rp-fight-hash-format.md section 1):
 //  1 the file is created at its first line, `regions side0 side1 gen` first, LF only, each line whole in one write;
-//  2 three regions hashed on their own (XXH3_64bits of the plain bytes, 16 lowercase hex), <total> over the three hashes
-//    as 8 big-endian bytes each;
+//  2 three regions hashed on their own (XXH3_64bits of the plain bytes, a side record's wall contact word as 0 or 1;
+//    16 lowercase hex), <total> over the three hashes as 8 big-endian bytes each;
 //  3 an h line from OnReseed only for generator 0x833F7600 and return address 0x82403F4C with the retail switch on and
 //    the equality control off, hashed before the original function; keys nm0, g1, g2, and on a match's first h line
 //    mode and seed;
@@ -148,8 +148,15 @@ std::string TotalOf(const std::vector<uint8_t>& s0, const std::vector<uint8_t>& 
   return Hex16(XXH3_64bits(buf, 24));
 }
 // The h line the test expects for the memory as it is now (no keys).
+// A side record's bytes as they are hashed: the word at +0x74 is 1 for any address, 0 for none.
+std::vector<uint8_t> SideBytes(const FakeMemory& m, uint32_t side) {
+  std::vector<uint8_t> v = m.Range(side, 0x78);
+  const bool wall = v[0x74] != 0 || v[0x75] != 0 || v[0x76] != 0 || v[0x77] != 0;
+  v[0x74] = v[0x75] = v[0x76] = 0, v[0x77] = wall;
+  return v;
+}
 std::string HHead(const FakeMemory& m, uint32_t match, uint32_t frame) {
-  const auto s0 = m.Range(kS0, 0x78), s1 = m.Range(kS1, 0x78), g = m.Range(kGen, 2504);
+  const auto s0 = SideBytes(m, kS0), s1 = SideBytes(m, kS1), g = m.Range(kGen, 2504);
   return "h " + std::to_string(match) + " " + std::to_string(frame) + " " + TotalOf(s0, s1, g) + " " + HashOf(s0) + " " +
          HashOf(s1) + " " + HashOf(g);
 }
@@ -490,14 +497,14 @@ void TestPoke() {
   h::Config c = Retail();
   c.poke_frame = 12;
   h::Writer w(c, &s);
-  const auto unpoked = m.Range(kS0, 0x78);
+  const auto unpoked = SideBytes(m, kS0);
   for (uint32_t f = 10; f <= 14; ++f) Frame(w, m, f);
   const Lines hl = Kind(s, "h");
   CHECK(hl.size() == 5);
   if (hl.size() == 5) {
     CHECK(Tok(hl[1], 4) == HashOf(unpoked) && Tok(hl[2], 4) == HashOf(unpoked));  // frame 12: the unpoked bytes
     CHECK(Tok(hl[3], 4) != HashOf(unpoked));                                         // frame 13 differs
-    CHECK(Tok(hl[3], 4) == HashOf(m.Range(kS0, 0x78)));
+    CHECK(Tok(hl[3], 4) == HashOf(SideBytes(m, kS0)));
     CHECK(Tok(hl[3], 5) == Tok(hl[2], 5));  // side1 untouched
   }
   CHECK(m.writes == 1 && m.written.size() == 1 && m.written[0].first == kS0 + 0x24 &&
@@ -931,6 +938,7 @@ constexpr uint32_t kFs = 0x830ACF85;  // the fight state byte (u8), from the for
 RefOut RefScript(bool diag) {
   FakeMemory m;
   SetFight(m, 0);
+  m.U32(kS0 + 0x74, 0), m.U32(kS1 + 0x74, 0);  // no wall contact
   m.U32(kNm, 0);
   m.U8(kFs, 1);
   FakeSink s;
@@ -995,15 +1003,15 @@ std::string Digest(const Lines& v) {
   return Hex16(XXH3_64bits(t.data(), t.size()));
 }
 void TestReference() {
-  // Taken from the unchanged code (port 0349c55, hash_2.log in np_runs/rp/t11/diag): line count, XXH3 of the file's lines
-  // and of the log lines as given (each followed by 0x1f), and the reads with diag off.
+  // Taken from the code before the wall contact rule (72b9a903): line count, XXH3 of the file's lines and of the log lines as
+  // given (each followed by 0x1f), and the reads with diag off. No wall contact here, so both rules hash the same bytes.
   struct Want {
     size_t lines;
     const char* file;
     const char* logs;
     int reads;
   };
-  const Want want[2] = {{41, "71fc08075dc546e4", "ea10ccd384a71611", 423}, {75, "445a0d02bd833967", "ea10ccd384a71611", 0}};
+  const Want want[2] = {{41, "80ff4e83b0c07b6c", "ea10ccd384a71611", 423}, {75, "0a8f3c9288a2258d", "ea10ccd384a71611", 0}};
   for (int diag = 0; diag < 2; ++diag) {
     const RefOut r = RefScript(diag != 0);
     CHECK(r.file.size() == want[diag].lines && Digest(r.file) == want[diag].file && Digest(r.logs) == want[diag].logs);
@@ -1573,9 +1581,9 @@ void TestOnline() {
 }
 
 // DOA ONLINE custom costumes (Task 7): when mask_model is true (mixed custom-costume match where peers legitimately
-// hold different local model indices at side0[2]/side1[2]), byte +2 is masked to 0 before hashing while all other 119
-// gameplay bytes remain hashed and raw diag dumps keep the unmasked bytes. When mask_model is false (retail-only),
-// byte +2 IS hashed as before.
+// hold different local model indices at +0x02 or local 4-slot cache indices at +0x21/+0x22), those three bytes are
+// masked to 0 before hashing while all other 117 gameplay bytes remain hashed and raw diag dumps keep the unmasked
+// bytes. When mask_model is false (retail-only), those bytes ARE hashed on the h line as before (rows always mask them).
 void TestMaskModel() {
   h::Config cfg;
   cfg.retail = true;
@@ -1589,18 +1597,30 @@ void TestMaskModel() {
   }
   m1.U32(kNm + 64, 10);
   m2.U32(kNm + 64, 10);
-  // Peers differ ONLY at byte +2 (local model index) on side1:
+  // Peers differ ONLY at byte +2 (local model index) and +0x21/+0x22 (local 4-slot model/motion cache indices):
   m1.bytes[kS1 + h::kModelOffset] = 19;
   m2.bytes[kS1 + h::kModelOffset] = 0;
+  m1.bytes[kS0 + h::kModelSlotOffset] = 3;
+  m2.bytes[kS0 + h::kModelSlotOffset] = 0;
+  m1.bytes[kS0 + h::kMotionSlotOffset] = 2;
+  m2.bytes[kS0 + h::kMotionSlotOffset] = 1;
+  m1.bytes[kS1 + h::kModelSlotOffset] = 0;
+  m2.bytes[kS1 + h::kModelSlotOffset] = 1;
+  m1.bytes[kS1 + h::kMotionSlotOffset] = 1;
+  m2.bytes[kS1 + h::kMotionSlotOffset] = 3;
 
-  // Unmasked (retail-only): hashes MUST differ on side1 and total.
+  // Unmasked (retail-only): h-lines MUST differ, while desync rows MUST match.
   {
     FakeSink s1, s2;
     h::Writer w1(cfg, &s1), w2(cfg, &s2);
+    std::vector<h::Row> r1, r2;
+    w1.SetRowSink([&](const h::Row& r) { r1.push_back(r); });
+    w2.SetRowSink([&](const h::Row& r) { r2.push_back(r); });
     w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, false);
     w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, false);
     CHECK(s1.file.size() >= 3 && s2.file.size() >= 3);
     CHECK(s1.file[1] != s2.file[1]);
+    CHECK(r1.size() == 1 && r2.size() == 1 && r1[0].side0 == r2[0].side0 && r1[0].side1 == r2[0].side1);
   }
   // Masked (custom_sync): h-lines MUST match identically, while raw diag lines still preserve unmasked bytes.
   {
@@ -1612,14 +1632,72 @@ void TestMaskModel() {
     CHECK_EQ_STR(s1.file[1], s2.file[1]);
     CHECK(s1.file[2] != s2.file[2]);  // raw line still records unmasked local bytes
   }
-  // Masked, but a gameplay byte (+0x24 life) differs: h-lines MUST still detect the divergence!
-  {
-    m2.bytes[kS1 + h::kLifeOffset] ^= 1u;
-    FakeSink s1, s2;
-    h::Writer w1(cfg, &s1), w2(cfg, &s2);
+  // Adjacent gameplay bytes (+0x20 active, +0x23 movedFlag, +0x24 life) MUST still detect divergence!
+  for (const uint32_t off : {0x20u, 0x23u, h::kLifeOffset}) {
+    FakeMemory m3 = m2;
+    m3.bytes[kS1 + off] ^= 1u;
+    FakeSink s1, s3;
+    h::Writer w1(cfg, &s1), w3(cfg, &s3);
     w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, true);
-    w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, true);
-    CHECK(s1.file[1] != s2.file[1]);
+    w3.OnReseed(kGen, 0x1111, kFight, m3, 0, 0, true);
+    CHECK(s1.file[1] != s3.file[1]);
+  }
+}
+
+// The wall contact word (+0x74) is an address inside the loaded stage file, and two copies of one fight can hold that file at
+// different addresses (Windows against Linux on 2026-12-25: 0x124946FC and 0x11D946FC, everything else equal). The hashes say
+// only whether there is a contact; the raw line keeps the address.
+void TestWallContact() {
+  h::Config cfg;
+  cfg.retail = true;
+  cfg.diag = true;
+  struct Out {
+    std::string h, raw;
+    std::vector<h::Row> rows;
+  };
+  const auto run = [&cfg](uint32_t side, uint32_t wall, int flip, bool mask_model) {
+    FakeMemory m;
+    for (uint32_t i = 0; i < h::kSideLength; ++i) {
+      m.bytes[kS0 + i] = uint8_t(i + 10);
+      m.bytes[kS1 + i] = uint8_t(i + 80);
+    }
+    m.U32(kS0 + h::kWallContactOffset, 0);
+    m.U32(kS1 + h::kWallContactOffset, 0);
+    m.U32(side + h::kWallContactOffset, wall);
+    if (flip >= 0) m.bytes[side + uint32_t(flip)] ^= 1u;
+    m.U32(kNm + 64, 10);
+    FakeSink s;
+    Out o;
+    h::Writer w(cfg, &s);
+    w.SetRowSink([&o](const h::Row& r) { o.rows.push_back(r); });
+    w.OnReseed(kGen, 0x1111, kFight, m, 0, 0, mask_model);
+    CHECK(s.file.size() >= 3 && o.rows.size() == 1);
+    if (s.file.size() >= 3) o.h = s.file[1], o.raw = s.file[2];
+    if (o.rows.empty()) o.rows.emplace_back();
+    return o;
+  };
+  const auto same_row = [](const Out& a, const Out& b) {
+    return a.rows[0].side0 == b.rows[0].side0 && a.rows[0].side1 == b.rows[0].side1;
+  };
+  for (const uint32_t side : {kS0, kS1}) {
+    for (const bool mask_model : {false, true}) {
+      const Out a = run(side, 0x124946FC, -1, mask_model), b = run(side, 0x11D946FC, -1, mask_model);
+      CHECK_EQ_STR(a.h, b.h);
+      CHECK(same_row(a, b));
+      CHECK(a.raw != b.raw);  // the address stays readable in the diagnostics
+      // a contact against none is a difference, also when the address ends in a zero byte
+      for (const uint32_t wall : {0x124946FCu, 0x11D94600u, 0x12000000u}) {
+        const Out set = run(side, wall, -1, mask_model), none = run(side, 0, -1, mask_model);
+        CHECK(set.h != none.h);
+        CHECK(!same_row(set, none));
+      }
+      // the wall's kind (+0x6C) and angle (+0x70) are compared as they are, up to the byte before the address
+      for (const int byte : {0x6F, 0x70, 0x73}) {
+        const Out other = run(side, 0x11D946FC, byte, mask_model);
+        CHECK(a.h != other.h);
+        CHECK(!same_row(a, other));
+      }
+    }
   }
 }
 
@@ -1684,6 +1762,139 @@ void TestRollbackBuffering() {
   CHECK(!s.file.empty() && s.file.back().rfind("match-end ", 0) == 0);
 }
 
+// ---- the rows of the desync check (SetRowSink) ----
+void SetMatchId(FakeMemory& m, uint32_t hi, uint32_t lo) { m.U32(kNm + 8, hi), m.U32(kNm + 12, lo); }
+// The row this memory gives, from the test's own ranges and hash: the sides without bytes +0x02, +0x21, +0x22.
+bool IsRowOf(const h::Row& r, const FakeMemory& m, uint64_t id, uint32_t frame) {
+  auto s0 = SideBytes(m, kS0), s1 = SideBytes(m, kS1);
+  const auto g = m.Range(kGen, 2504);
+  s0[2] = s1[2] = 0;
+  s0[0x21] = s1[0x21] = 0;
+  s0[0x22] = s1[0x22] = 0;
+  return r.match_id == id && r.frame == frame && r.side0 == XXH3_64bits(s0.data(), s0.size()) &&
+         r.side1 == XXH3_64bits(s1.data(), s1.size()) && r.gen == XXH3_64bits(g.data(), g.size());
+}
+
+void TestRowsWithoutRollback() {
+  FakeMemory m;
+  SetFight(m, 10);
+  SetMatchId(m, 0x01020304, 0xA0B0C0D0);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  std::vector<h::Row> rows;
+  bool line_first = true;
+  w.SetRowSink([&](const h::Row& r) {
+    line_first = line_first && Kind(s, "h").size() == rows.size() + 1;
+    w.FlushConfirmed(0);  // the lock is let go: a sink may call the Writer
+    rows.push_back(r);
+  });
+  Frame(w, m, 10);
+  CHECK(rows.size() == 1 && IsRowOf(rows[0], m, 0x01020304A0B0C0D0ull, 10));
+  m.U16(kS1 + h::kLifeOffset, 77);
+  Frame(w, m, 11);
+  CHECK(rows.size() == 2 && IsRowOf(rows[1], m, 0x01020304A0B0C0D0ull, 11));
+  Frame(w, m, 11);  // no h line: no row
+  CHECK(rows.size() == 2 && line_first);
+  // the model index (+0x02) and local 4-slot model/motion cache indices (+0x21, +0x22): the h line (unmasked here)
+  // sees them, the row does not; any other byte is seen
+  if (rows.size() == 2) {
+    m.U8(kS0 + h::kModelOffset, 99);
+    m.U8(kS1 + h::kModelOffset, 98);
+    m.U8(kS0 + h::kModelSlotOffset, 3);
+    m.U8(kS1 + h::kModelSlotOffset, 2);
+    m.U8(kS0 + h::kMotionSlotOffset, 1);
+    m.U8(kS1 + h::kMotionSlotOffset, 0);
+    Frame(w, m, 12);
+    CHECK(rows.size() == 3 && rows[2].side0 == rows[1].side0 && rows[2].side1 == rows[1].side1);
+    const Lines hl = Kind(s, "h");
+    CHECK(hl.size() == 3 && Tok(hl[2], 4) != Tok(hl[1], 4) && Tok(hl[2], 5) != Tok(hl[1], 5));
+    m.U8(kS0 + 1, 99);
+    Frame(w, m, 13);
+    CHECK(rows.size() == 4 && rows[3].side0 != rows[2].side0 && rows[3].side1 == rows[2].side1);
+  }
+}
+
+// Under rollback a row comes only once its frame is confirmed, with the corrected state; what the buffer still holds when
+// it is emptied (the match's end, buffering off) gets its h line but is no row.
+void TestRowsUnderRollback() {
+  FakeMemory m;
+  SetFight(m, 10);
+  SetMatchId(m, 0, 7);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  std::vector<h::Row> rows;
+  w.SetRowSink([&](const h::Row& r) { rows.push_back(r); });
+  w.SetRollbackBuffering(true);
+  Frame(w, m, 10);
+  Frame(w, m, 11);
+  Frame(w, m, 12);
+  CHECK(rows.empty());
+  w.DiscardAfter(10);
+  m.U16(kS0 + h::kLifeOffset, 220);
+  Frame(w, m, 11);
+  const FakeMemory at11 = m;
+  m.U16(kS0 + h::kLifeOffset, 180);
+  Frame(w, m, 12);
+  SetMatchId(m, 0, 8);  // the id belongs to the frame, not to the moment it is written
+  w.FlushConfirmed(11);
+  CHECK(rows.size() == 2 && rows[0].frame == 10 && rows[0].match_id == 7 && IsRowOf(rows[1], at11, 7, 11));
+  w.FlushConfirmed(11);
+  CHECK(rows.size() == 2);
+  SetMatchId(m, 0, 7);
+  EndMatch(w, m);  // frame 12 was never confirmed
+  CHECK(Kind(s, "h").size() == 3 && rows.size() == 2);
+
+  m.U32(kNm, 1);
+  Frame(w, m, 5);
+  w.SetRollbackBuffering(false);
+  CHECK(Kind(s, "h").size() == 4 && rows.size() == 2);
+  Frame(w, m, 6);  // and without rollback every frame is confirmed again
+  CHECK(rows.size() == 3 && rows[2].frame == 6);
+}
+
+// DOA4_RPO_SIM_DESYNC: after the hash of that frame, each time it is played (a rollback plays it again), in every match.
+void TestSimDesync() {
+  Switch sw;
+  sw.mode = doa4::rp::Mode::kOnline;
+  CHECK(h::ConfigFrom(sw, true).desync_frame == 0);
+  sw.rpo_sim_desync = 11;
+  CHECK(h::ConfigFrom(sw, true).desync_frame == 11 && h::ConfigFrom(sw, false).desync_frame == 0);
+  for (const bool rollback : {false, true}) {
+    FakeMemory m;
+    SetFight(m, 10);
+    FakeSink s;
+    h::Writer w(h::ConfigFrom(sw, true), &s);
+    std::vector<h::Row> rows;
+    w.SetRowSink([&](const h::Row& r) { rows.push_back(r); });
+    w.SetRollbackBuffering(rollback);
+    const FakeMemory before = m;
+    Frame(w, m, 10);
+    CHECK(m.writes == 0);
+    Frame(w, m, 11);
+    CHECK(m.writes == 1 && m.Range(kS0 + h::kLifeOffset, 2) == std::vector<uint8_t>({501 >> 8, (501 & 0xFF) ^ 1}));
+    CHECK(m.Range(kS0, h::kLifeOffset) == before.Range(kS0, h::kLifeOffset) && m.Range(kS1, 0x78) == before.Range(kS1, 0x78));
+    Frame(w, m, 12);
+    CHECK(m.writes == 1);
+    if (rollback) {  // back to the state before frame 11: played again, changed again
+      w.DiscardAfter(10);
+      m.U16(kS0 + h::kLifeOffset, 501);
+      Frame(w, m, 11);
+      CHECK(m.writes == 2);
+      Frame(w, m, 12);
+      w.FlushConfirmed(12);
+    }
+    CHECK(rows.size() == 3 && rows[1].side0 == rows[0].side0 && rows[2].side0 != rows[1].side0);
+    CHECK(rows.size() == 3 && rows[2].side1 == rows[1].side1 && rows[2].gen == rows[1].gen);
+    const std::string changed = "[doa4][RP] test: side 0's life changed at frame 11";
+    CHECK(std::count(s.logs.begin(), s.logs.end(), changed) == (rollback ? 2 : 1));
+    EndMatch(w, m);
+    m.U32(kNm, 1);
+    const int writes = m.writes;
+    Frame(w, m, 11);
+    CHECK(m.writes == writes + 1);
+  }
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -1718,7 +1929,11 @@ int main(int argc, char** argv) {
   TestBetweenClock();
   TestOnline();
   TestMaskModel();
+  TestWallContact();
   TestRollbackBuffering();
+  TestRowsWithoutRollback();
+  TestRowsUnderRollback();
+  TestSimDesync();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {

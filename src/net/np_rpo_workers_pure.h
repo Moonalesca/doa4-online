@@ -47,6 +47,15 @@ inline int LaneOfWorker(int w) {
   return -1;
 }
 
+inline int NextInLane(int w) {
+  for (int l = 0; l < lanes::kLanes; ++l) {
+    for (int k = 0; k + 1 < lanes::kLaneLen[l]; ++k) {
+      if (lanes::kLane[l][k] == w) return lanes::kLane[l][k + 1];
+    }
+  }
+  return -1;
+}
+
 class Controller {
  public:
   // Boot-time registration of a job worker thread (creation order = rank 0..24).
@@ -121,9 +130,12 @@ class Controller {
     std::unique_lock lk(mu_);
     if (!round_active_ || stopped_) return true;
     turns_.MainWaiting(true);
+    main_waiting_ = true;
+    main_waiting_second_ = false;
     const bool ok = main_cv_.wait_for(lk, timeout, [this] {
       return !round_active_ || stopped_ || turns_.FirstWaitReady();
     });
+    main_waiting_ = false;
     turns_.MainWaiting(false);
     if (!ok && round_active_ && !stopped_) {
       AbortRoundLocked();
@@ -148,9 +160,12 @@ class Controller {
     std::unique_lock lk(mu_);
     if (!round_active_ || stopped_) return true;
     turns_.MainWaiting(true);
+    main_waiting_ = true;
+    main_waiting_second_ = true;
     const bool ok = main_cv_.wait_for(lk, timeout, [this] {
       return !round_active_ || stopped_ || turns_.SecondWaitReady();
     });
+    main_waiting_ = false;
     turns_.MainWaiting(false);
     if (!ok && round_active_ && !stopped_) {
       AbortRoundLocked();
@@ -191,10 +206,12 @@ class Controller {
     std::unique_lock lk(mu_);
     if (!round_active_ || stopped_) return false;
     const int lane = LaneOfWorker(rank);
-    if (lane >= 0) {
-      const bool ok = lane_cv_[lane].wait_for(lk, timeout, [this, rank] {
+    if (lane >= 0 && !turns_.MayRun(rank)) {
+      worker_waiting_[rank] = true;
+      const bool ok = worker_cv_[rank].wait_for(lk, timeout, [this, rank] {
         return !round_active_ || stopped_ || turns_.MayRun(rank);
       });
+      worker_waiting_[rank] = false;
       if (!round_active_ || stopped_) return false;
       if (!ok) {
         AbortRoundLocked();
@@ -210,10 +227,14 @@ class Controller {
   // Worker right before WaitForSingleObject(pool+60).
   void WorkerMidWaitBegin(int rank, uint64_t active_round) {
     if (rank < 0 || rank >= lanes::kWorkers || active_round == 0) return;
-    std::lock_guard lk(mu_);
-    if (!round_active_ || active_round != round_id_) return;
-    turns_.MidWaitBegin(rank);
-    if (turns_.FirstWaitReady()) main_cv_.notify_one();
+    bool wake_main = false;
+    {
+      std::lock_guard lk(mu_);
+      if (!round_active_ || active_round != round_id_) return;
+      turns_.MidWaitBegin(rank);
+      wake_main = main_waiting_ && !main_waiting_second_ && turns_.FirstWaitReady();
+    }
+    if (wake_main) main_cv_.notify_one();
   }
 
   // Worker right after WaitForSingleObject(pool+60).
@@ -227,11 +248,18 @@ class Controller {
   // Worker right before its next SignalObjectAndWait.
   void WorkerEnd(int rank, uint64_t active_round) {
     if (rank < 0 || rank >= lanes::kWorkers || active_round == 0) return;
-    std::lock_guard lk(mu_);
-    if (!round_active_ || active_round != round_id_) return;
-    turns_.End(rank);
-    for (int l = 0; l < lanes::kLanes; ++l) lane_cv_[l].notify_all();
-    if (turns_.FirstWaitReady() || turns_.SecondWaitReady()) main_cv_.notify_one();
+    int wake_next = -1;
+    bool wake_main = false;
+    {
+      std::lock_guard lk(mu_);
+      if (!round_active_ || active_round != round_id_) return;
+      turns_.End(rank);
+      const int next = NextInLane(rank);
+      if (next >= 0 && worker_waiting_[next]) wake_next = next;
+      wake_main = main_waiting_ && (main_waiting_second_ ? turns_.SecondWaitReady() : turns_.FirstWaitReady());
+    }
+    if (wake_next >= 0) worker_cv_[wake_next].notify_one();
+    if (wake_main) main_cv_.notify_one();
   }
 
   // Shutdown: wakes all waiters cleanly.
@@ -273,13 +301,18 @@ class Controller {
  private:
   void AbortRoundLocked() {
     round_active_ = false;
-    for (int l = 0; l < lanes::kLanes; ++l) lane_cv_[l].notify_all();
+    for (int w = 0; w < lanes::kWorkers; ++w) {
+      if (worker_waiting_[w]) worker_cv_[w].notify_one();
+    }
     main_cv_.notify_all();
   }
 
   mutable std::mutex mu_;
-  std::condition_variable lane_cv_[lanes::kLanes];
+  std::condition_variable worker_cv_[lanes::kWorkers];
   std::condition_variable main_cv_;
+  bool worker_waiting_[lanes::kWorkers] = {};
+  bool main_waiting_ = false;
+  bool main_waiting_second_ = false;
   std::vector<uint32_t> tids_;
   lanes::Placement place_;
   lanes::Turns turns_;

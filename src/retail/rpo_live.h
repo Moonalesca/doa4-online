@@ -499,7 +499,10 @@ struct ListedRoom {
   uint16_t host_rtt_ms = 0;
   std::vector<uint8_t> qos;
   uint8_t total = 0;
-  uint16_t max_ping_ms = 0;
+  uint16_t max_ping_ms = 0;       // what a join here must measure against; 0 = join without a probe
+  uint16_t room_max_ping_ms = 0;  // the room's own Max Ping (an invited friend joins without a probe, the room keeps its cap)
+  bool invited = false;           // listed by a lookup with an invitation (Friends menu), which the store then forgets
+  bool alpha152 = false;          // true when the room record advertises rpo_alpha152="1"
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -732,6 +735,19 @@ uint8_t LocalRollbackWindow();
 uint8_t PeerRollbackWindow(uint32_t number);
 void BroadcastRbCap(std::span<const uint8_t> bytes);
 
+// The in-match desync check (0xFFB4 on chan 0; rpo_desync.h). OnFightRow: a confirmed tick of the running fight, on the
+// guest thread (rp_hash.h's row sink, rpo_match_hooks.cpp). Every kEveryTicks-th one goes to the other fighters and is
+// compared with theirs. Copies that differ: one line "desync: out of sync with ..." and one notice on the screen a match;
+// nothing else happens to the match. A copy that only watches neither sends nor compares.
+void OnFightRow(uint64_t match_id, uint32_t tick, uint64_t side0, uint64_t side1, uint64_t random);
+
+// Lobby datagrams and rollback (rpo_match.h LobbyReplay, "10."): called by rpo_rollback_runtime.cpp at every frame head of
+// a fight under rollback, after a savestate load, and when no rollback runs. GamePort's Recv notes what the game takes and
+// gives what a load undid once more, before anything new (not under an InputsOnly).
+void LobbyReplayHead(uint32_t tick);
+std::vector<uint8_t> LobbyReplayRewind(uint32_t cut_tick);  // the types given again
+void LobbyReplayOff();
+
 // Server promos: thread-safe accessors over PromoState populated via ClientConfig::on_promos and reset on
 // ResetForTest() / AtPostSetup(). CompletePromoPopup and CompletePromoLobby mark the stage claimed locally and
 // dispatch ClaimPromo through the live client (outside the promos mutex).
@@ -741,6 +757,8 @@ void CompletePromoPopup(const std::string& id);
 promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask);
 void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id = 0);
 bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id);
+std::optional<economy::State> SyncCompletePromoPresent(std::string_view promo_id, std::vector<uint8_t> owned_z);
+void CompletePromoPresentSilent(std::string_view promo_id);
 
 // Server-authoritative economy & match attestation (kProto = 3).
 struct EconomySnapshot {
@@ -759,6 +777,7 @@ std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg);
 std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg);
 bool SendEconomyEquip(const wire::EconomyEquip& msg);
 bool SendMatchStart(const wire::MatchStart& msg);
+bool SendMatchStartEx(const wire::MatchStartEx& msg);
 bool SendMatchResult(const wire::MatchResult& msg);
 bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
 std::optional<wire::MatchSettled> TakePendingMatchSettled();
@@ -776,8 +795,10 @@ std::vector<RoomMemberQuickAdd> CurrentRoomNonFriends();
 bool CurrentRoomHasOpenSlot();
 bool InOnlineMatch();
 bool IsFriendXuid(uint64_t xuid);
+bool InvitedTo(uint64_t sid);  // an invitation to that lobby is held and has not run out
 void SetFriendNoticePrefs(bool notices_on, bool online_notices_on);
 std::string CurrentFriendToast();
+void ShowToast(std::string text);  // queues text for the same on-screen toast (any thread)
 void PollFriends();
 void FriendsSearch(std::string_view prefix);
 void FriendsAction(uint8_t op, uint32_t target_number, std::string_view target_name);
@@ -801,13 +822,19 @@ ConnType ConnTypeOfXuid(uint64_t xuid);
 void SetCreateMaxPing(uint16_t ms);
 uint16_t CreateMaxPing();
 
-// One-shot ping refusal latched when FinishJoin sees StatusPingTooHigh (11).
-struct PingRefusal {
-  uint16_t measured_rtt_ms = 0xFFFF;
-  uint16_t max_ping_ms = 0;
-  bool operator==(const PingRefusal&) const = default;
-};
-std::optional<PingRefusal> TakePingRefusal();
+// Create-lobby & current-room Alpha-152 flag (default false; never persisted across lobbies).
+void SetCreateAlpha152(bool enabled);
+bool CreateAlpha152();
+bool CurrentRoomAlpha152();
+bool RoomHasAlpha152(uint64_t sid_be);
+
+// Suppresses online STATS_WRITE forwarding while ending an unranked Alpha-152 match.
+void SetSuppressStatsWrite(bool suppress);
+bool SuppressStatsWrite();
+
+// One-shot reason of the latest refused join, latched by FinishJoin for the statuses 4 (no slot free) and 11 (ping
+// too high) only. The next join, search or lobby of the player's own drops one nobody took; so does a lost connection.
+std::optional<JoinRefusal> TakeJoinRefusal();
 
 // TEST SEAM: overrides OS outbound interface detection for later online starts. ResetForTest leaves it as it is.
 void SetConnTypeDetectorForTest(std::function<ConnType(uint32_t ipv4_host_order, uint16_t port)> fn);

@@ -25,6 +25,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -232,6 +233,62 @@ static void TestTwoFighters() {
       ac::EndFighterDraw(f.g, s1);
       CHECK_NINE(f, kPattern);
     }
+  }
+}
+
+// The Christmas looks that change colour: worked out at each draw from the frame counter in the game's memory.
+static constexpr uint8_t kSanta = 21, kTree = 22, kRudolph = 23;
+static constexpr uint32_t kCounter = 0x831013E4;
+static ac::RowMap LobbyRows(bool lobby, bool tree_stands_in) {
+  const std::vector<costumes::Applied> applied = {{16, kRed, 1, "colour alpha_red", true},
+                                                  {16, kSanta, 6, "colour alpha_santa", false},
+                                                  {16, kTree, 10, "colour alpha_tree_lights", false},
+                                                  {16, kRudolph, 11, "colour alpha_rudolph", false}};
+  cc::Status status;
+  status.slots.push_back({});  // one that was never loaded
+  for (const cc::SlotDef& d : cc::Slots()) status.slots.push_back({&d, nullptr, tree_stands_in && d.slot == cc::Slot::kAlphaTreeLights});
+  return ac::RowsByModel(applied, lobby ? &status : nullptr);
+}
+static void TestLooksChange() {
+  Fake f;
+  f.SetNine(kPattern);
+  SetPlayer(f, 0, 0, 1, 16);
+  const auto drawn = [&f](const ac::RowMap& map, uint8_t model, uint32_t frame) {  // body red and outline red, as the game reads them
+    ac::Rows rows;
+    static_cast<ac::RowMap&>(rows) = map;
+    rows.installed = true;
+    SetLoadRow(f, 0, 16, model);
+    f.Put32(kCounter, frame);
+    const ac::Saved s = ac::BeginFighterDraw(f.g, 0, rows);
+    CHECK(s.valid && s.model == model);
+    const std::array<uint32_t, 9> nine = f.Nine();
+    CHECK(nine[3] == 0x3ECCCCCD && nine[8] == 0x41200000);  // 0.4 and 10 whatever the colour
+    CHECK(f.Get32(kCounter) == frame);
+    ac::EndFighterDraw(f.g, s);
+    CHECK_NINE(f, kPattern);
+    return std::array<float, 2>{std::bit_cast<float>(nine[0]), std::bit_cast<float>(nine[5])};
+  };
+  const auto is = [](std::array<float, 2> got, float body, float outline) {
+    return std::abs(got[0] - body) < 1e-5f && std::abs(got[1] - outline) < 1e-5f;
+  };
+  const ac::RowMap lobby = LobbyRows(true, false);
+  CHECK(lobby.changing[kTree] && lobby.changing[kRudolph] && !lobby.changing[kRed] && !lobby.changing[kVanilla]);
+  CHECK(is(drawn(lobby, kTree, 0), 1.15f, 0.90f));
+  CHECK(is(drawn(lobby, kTree, 61), 1.268946f, 0.873568f));  // on the way to the second colour
+  CHECK(is(drawn(lobby, kTree, 96), 1.60f, 0.80f));
+  CHECK(is(drawn(lobby, kTree, 192), 0.16f, 0.10f));
+  CHECK(is(drawn(lobby, kTree, 61), 1.268946f, 0.873568f));  // back at a frame: the same again
+  for (uint32_t frame : {0u, 96u, 200u}) {
+    CHECK(is(drawn(lobby, kRudolph, frame), 0.50f, 0.95f));
+    CHECK(is(drawn(lobby, kSanta, frame), 1.10f, 0.80f));
+    CHECK(is(drawn(lobby, kRed, frame), 1.4f, 0.4f));
+  }
+  // Not the lobby's list (a private match), or another file on her: the first colour, still.
+  const ac::RowMap match = LobbyRows(false, false), stands_in = LobbyRows(true, true);
+  CHECK(!match.changing[kTree] && !match.changing[kRudolph] && !stands_in.changing[kTree] && stands_in.changing[kRudolph]);
+  for (uint32_t frame : {0u, 96u, 200u}) {
+    CHECK(is(drawn(match, kTree, frame), 1.15f, 0.90f));
+    CHECK(is(drawn(stands_in, kTree, frame), 1.15f, 0.90f));
   }
 }
 
@@ -553,19 +610,25 @@ static void TestRowsByModel() {
   CHECK(!m.by_model[12].has_value() && !m.by_model[13].has_value() && !m.by_model[kBlue].has_value());
   CHECK(m.names[kRed] == "alpha_red" && m.names[10] == "alpha_blue" && m.names[11] == "alpha_lilac");
   CHECK(m.names[12].empty() && m.names[kVanilla].empty());
+  // Which slot a model is, and whose teleport light it has: for these three, their own.
+  CHECK(m.slots[kRed] == cc::Slot::kAlphaRed && m.slots[10] == cc::Slot::kAlphaBlue && m.slots[11] == cc::Slot::kAlphaLilac);
+  CHECK(m.lights[kRed] == "alpha_red" && m.lights[10] == "alpha_blue" && m.lights[11] == "alpha_lilac");
+  CHECK(!m.slots[12] && !m.slots[13] && !m.slots[kVanilla] && m.lights[12].empty() && m.lights[kVanilla].empty());
 }
 
 // Costume limit plan Task 11: in a lobby the slots reach Apply as library entries (colour_costumes::LibraryEntries ->
 // Order -> TableRows); RowsByModel keeps reading their labels ("colour <name>"). The Applied rows as Apply gives them on
-// the image (cl_base_a's game.log: Alpha #1-#3 = models 2-4, red takes over; Spartan #7-#10 = models 8-11).
+// the image (red takes over COS. 2: Alpha's eleven = models 2-12, Spartan's eight = models 8-15; colour_costumes_host_test's
+// TestLibraryRowsOnImage has them from Apply).
 static void TestRowsFromLibraryEntries() {
   cc::Status s;
   s.usable = true;
   for (const cc::SlotDef& d : cc::Slots()) s.slots.push_back({&d, nullptr, false});
   const std::vector<doa4::library::Entry> entries = cc::LibraryEntries(s);
   CHECK(entries.size() == cc::kSlotCount);
-  static const uint32_t kModel[cc::kSlotCount] = {2, 3, 4, 8, 9, 10, 11, 5, 6};
-  static const uint32_t kCostume[cc::kSlotCount] = {1, 2, 3, 7, 8, 9, 10, 4, 5};
+  static const uint32_t kModel[] = {2, 3, 4, 8, 9, 10, 11, 5, 6, 12, 13, 14, 15, 7, 8, 9, 10, 11, 12};
+  static const uint32_t kCostume[] = {1, 2, 3, 7, 8, 9, 10, 4, 5, 11, 12, 13, 14, 6, 7, 8, 9, 10, 11};
+  static_assert(std::size(kModel) == cc::kSlotCount && std::size(kCostume) == cc::kSlotCount);
   std::vector<costumes::Applied> applied;
   for (size_t i = 0; i < entries.size() && i < cc::kSlotCount; ++i) {
     applied.push_back({entries[i].costume.character, kModel[i], kCostume[i], entries[i].costume.label, i == 0});
@@ -573,7 +636,7 @@ static void TestRowsFromLibraryEntries() {
   const ac::RowMap m = ac::RowsByModel(applied);
   int rows = 0;
   for (const auto& r : m.by_model) rows += r.has_value() ? 1 : 0;
-  CHECK(rows == 5);
+  CHECK(rows == 11);
   CHECK(m.by_model[2].has_value() && m.by_model[2]->refract[0] == 1.4f);
   CHECK(m.by_model[3].has_value() && m.by_model[3]->refract[2] == 2.55f);
   CHECK(m.by_model[4].has_value() && m.by_model[4]->refract[1] == 0.6f);
@@ -581,7 +644,32 @@ static void TestRowsFromLibraryEntries() {
   CHECK(m.by_model[6].has_value() && m.by_model[6]->refract[2] == 0.32f);
   CHECK(m.names[2] == "alpha_red" && m.names[3] == "alpha_blue" && m.names[4] == "alpha_lilac");
   CHECK(m.names[5] == "alpha_light_blue" && m.names[6] == "alpha_fallen_angel");
-  CHECK(!m.by_model[8].has_value() && !m.by_model[11].has_value());
+  // The Christmas costumes: their own rows and names; the light of a colour that suits them, or the game's own (none).
+  struct Want {
+    uint32_t model;
+    cc::Slot slot;
+    const char *name, *light;
+    float refract0, outline0;
+  };
+  static const Want kWant[] = {
+      {5, cc::Slot::kAlphaLightBlue, "alpha_light_blue", "alpha_light_blue", 0.55f, 0.14f},
+      {6, cc::Slot::kAlphaFallenAngel, "alpha_fallen_angel", "alpha_fallen_angel", 0.18f, 0.32f},
+      {7, cc::Slot::kAlphaSanta, "alpha_santa", "alpha_red", 1.10f, 0.80f},
+      {8, cc::Slot::kAlphaCandyCane, "alpha_candy_cane", "alpha_red", 2.05f, 0.95f},
+      {9, cc::Slot::kAlphaEvergreen, "alpha_evergreen", "", 0.15f, 0.90f},
+      {10, cc::Slot::kAlphaSnowQueen, "alpha_snow_queen", "alpha_light_blue", 1.10f, 0.42f},
+      {11, cc::Slot::kAlphaTreeLights, "alpha_tree_lights", "", 1.15f, 0.90f},
+      {12, cc::Slot::kAlphaRudolph, "alpha_rudolph", "", 0.50f, 0.95f},
+  };
+  for (const Want& w : kWant) {
+    CHECK(m.by_model[w.model].has_value() && m.by_model[w.model]->refract[0] == w.refract0 &&
+          m.by_model[w.model]->outline[0] == w.outline0);
+    CHECK(m.names[w.model] == w.name && m.lights[w.model] == w.light && m.slots[w.model] == w.slot);
+  }
+  // Models 13 to 15 are Spartan's; hers at 8 to 12 are the numbers above, whatever Spartan's rows there are called.
+  for (uint32_t model : {0u, 1u, 13u, 14u, 15u}) {
+    CHECK(!m.by_model[model].has_value() && m.names[model].empty() && m.lights[model].empty() && !m.slots[model]);
+  }
 }
 
 // ---- the process-wide state (the hooks' entry points) -------------------------------------------------------------------
@@ -606,9 +694,10 @@ static void TestGlobalNotInstalled() {  // runs first: nothing installed yet in 
 
 static void TestGlobalInstalled() {
   const ac::RowMap m = ac::RowsByModel({{16, kRed, 1, "colour alpha_red", true}});
-  ac::Install(m.by_model, m.names);
+  ac::Install(m);
   CHECK(ac::Installed());
   CHECK(ac::RowName(kRed) == "alpha_red");
+  CHECK(ac::detail::State().lights[kRed] == "alpha_red" && ac::detail::State().slots[kRed] == cc::Slot::kAlphaRed);
   CHECK(ac::RowName(kVanilla).empty());
   CHECK(ac::RowName(ac::kNoModel).empty());
   Fake f;
@@ -782,6 +871,7 @@ int main() {
   TestGlobalNotInstalled();
   TestBeginEndRestores();
   TestTwoFighters();
+  TestLooksChange();
   TestNotInstalledNoWrite();
   TestBeginGuards();
   TestModelForPlayer();

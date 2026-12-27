@@ -40,9 +40,12 @@ uint32_t InstalledLabelTable();
 
 // The costume list as a 13-row window (costume limit plan Task 13, ruling C112; doa4_select_window.h): from this call
 // on, the hook on sub_82528190 draws every list with our copy of the drawer (doa4_select_drawer.cpp) instead of the
-// original. A LOBBY process only, called from SetUpLabels before any guest code runs; never called (a match process),
-// the hook runs the 0.3.8 path. `ink`: the digit cells' ink extents when they were composed and installed, else null.
-void InstallSelectWindow(const labels::DigitInk* ink);
+// original. Called from SetUpLabels before any guest code runs (with `random_slot = true` in offline/DOA ONLINE
+// lobbies and `random_slot = false` in Direct-IP match/record/replay runs). `ink`: the digit cells' ink extents when
+// they were composed and installed, else null.
+void InstallSelectWindow(const labels::DigitInk* ink, bool random_slot = true);
+// True when the 13-row select window is installed with the per-character RANDOM row enabled (and !np::Online()).
+bool SelectWindowRandomSlot();
 // What a row of the window is made of, from the installed state and the sheet-6 pointer word `pointer_word` (as the
 // drawer reads it): the button + digits with the lobby table still named by the word and the digit ink, the blank cell
 // with that table but no ink, the game's own label ids otherwise.
@@ -53,10 +56,6 @@ select_window::Mode WindowMode(uint32_t pointer_word);
 void InstallSuitCounts(const costumes::SuitCounts& counts);
 // The installed counts, read back from the hook's state for the start-up log.
 costumes::SuitCounts InstalledSuitCounts();
-// Of those, the appended colour costumes (Alpha-152's and Spartan-458's) per charId: with "Earn extra costumes" on
-// (unlocks::EarnedExtras) the copy is raised only for the girls that have them, so they stay offered as before while the
-// imports are earned. Called with InstallSuitCounts.
-void InstallColourCounts(const costumes::SuitCounts& counts);
 
 // The costume library's test switch DOA4_LIBRARY_TEST_FORCE (costume limit plan Task 10, D8): per charId the model that
 // every load request for her loads instead of the one asked (her first held library costume's model), 255 = none. The
@@ -65,12 +64,15 @@ void InstallColourCounts(const costumes::SuitCounts& counts);
 // request is changed.
 void InstallLibraryForce(const std::array<uint8_t, costumes::kCharCount>& models);
 
-// The byte that makes the 24th select cell reachable (0 in the image, 1 with Alpha-152 applied at load).
+// The byte that makes the 24th select cell reachable (0 in the image, 1 with Alpha-152 applied at load or in an
+// Alpha-152 online room).
 inline constexpr uint32_t kSelectSwitch = 0x821B52A7;
-// Unlock parity plan Task 2 (real online): how the select hooks write that byte (a read-only page of the image): the
-// writer puts `value` there under its own lock and returns whether the byte holds it now. Called once, only with
-// Alpha-152 applied at load, before any guest code runs; never called, the byte is never written.
-void InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer);
+// Unlock parity plan Task 2 (real online) + dynamic Alpha-152 rooms: how the select hooks and room-alpha callback
+// write that byte (a read-only page of the image). Installed unconditionally at boot with the offline Alpha-152
+// baseline (`offline_alpha152`) so SyncSelectSwitch restores the offline setting when leaving a room.
+void InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer, bool offline_alpha152 = true);
+// Writes `value` (0 or 1) to kSelectSwitch through the installed writer; returns false if no writer is installed.
+bool WriteSelectSwitch(uint8_t value);
 
 // DOA ONLINE custom costumes (Task 5): registers doa4::doa2u_select's remote-peer Dims provider using the live guest
 // memory reader so shared select (Tag, Winner Stays, etc.) runs DOA2U second lists for remote peers even when the local

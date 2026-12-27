@@ -114,11 +114,17 @@ static void HostDraws() {
 }
 
 // ---- the room flag and match custom_sync ----
+static int g_room_enter_cb_calls = 0;
+static void OnRoomEnterForTest() { ++g_room_enter_cb_calls; }
+
 static void RoomFlag() {
   gate::ResetForTest();
+  g_room_enter_cb_calls = 0;
+  gate::SetRoomEnterCallback(&OnRoomEnterForTest);
   CHECK(!gate::InRoom() && !gate::RetailOnly() && !gate::MatchCustomSync());
   gate::OnRoomEntered();
   CHECK(gate::InRoom() && gate::RetailOnly());
+  CHECK(g_room_enter_cb_calls == 1);
   gate::SetMatchCustomSync(true);
   CHECK(gate::MatchCustomSync());
   gate::OnRoomLeft();
@@ -126,6 +132,11 @@ static void RoomFlag() {
   CHECK(!gate::MatchCustomSync());  // cleared on OnRoomLeft
   gate::OnRoomEntered();
   CHECK(gate::InRoom() && gate::RetailOnly());
+  CHECK(g_room_enter_cb_calls == 2);
+  gate::ResetForTest();
+  gate::OnRoomEntered();
+  CHECK(g_room_enter_cb_calls == 2);  // callback cleared by ResetForTest
+  gate::OnRoomLeft();
   gate::SetMatchCustomSync(true);
   gate::OnRoomEntered();  // entered again without a leave (a second create): still on
   CHECK(gate::InRoom() && gate::RetailOnly());
@@ -844,15 +855,16 @@ static void LocalCatalogBuilder() {
       {cat::kHelenaChar, 11, 36, false, 1, 1, FakeHash(11)},      // DOAX2 suit on Helena
       {cat::kKokoroChar, 15, 40, false, 1, 1, FakeHash(12)},      // colour slot on Kokoro
       {cat::kChristieChar, 25, 50, false, 4, 2, FakeHash(13)},    // DOA2U outfit on Christie
-      {cat::kAlpha152Char, 1, 60, true, 1, 1, FakeHash(14)},      // Alpha-152 red: MUST be excluded
-      {cat::kAlpha152Char, 21, 61, false, 1, 1, FakeHash(15)},    // Alpha-152 appended: MUST be excluded
+      {cat::kAlpha152Char, 1, 60, true, 1, 1, FakeHash(14)},      // Alpha-152 red: takes over COS. 2
+      {cat::kAlpha152Char, 21, 61, false, 1, 1, FakeHash(15)},    // Alpha-152 appended
+      {cat::kAlpha152Char, 22, 62, false, 1, 1, FakeHash(17)},    // and a second one after it
       {5, 1, 70, true, 1, 1, FakeHash(16)},                       // replacing extra on Kasumi
   };
 
   // Extras OFF: appended costumes start right at RetailMax[c].
   {
     const cat::Catalog c = gate::BuildLocalCatalog(m, {false, false, false}, applied);
-    CHECK(c.entries.size() == 5);
+    CHECK(c.entries.size() == 8);
     const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, m.by_character[cat::kHelenaChar]);
     const auto* hel_s = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(m.by_character[cat::kHelenaChar] + 1));
     CHECK(hel_o != nullptr && hel_o->kind == cat::EntryKind::kCustomAppended && hel_o->first_model == 30 &&
@@ -864,9 +876,17 @@ static void LocalCatalogBuilder() {
     CHECK(chr != nullptr && chr->first_model == 50 && chr->underwear == 4 && chr->rows == 2);
     const auto* kas = cat::FindByCostume(c, 5, 1);
     CHECK(kas != nullptr && kas->kind == cat::EntryKind::kCustomReplaced && kas->first_model == 70);
-    // Alpha-152 excluded
-    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 60).entry == nullptr);
-    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 61).entry == nullptr);
+    // Alpha-152 like everyone else: the replaced COS. 2 keeps its number, the appended ones follow her retail costumes.
+    const uint8_t a0 = m.by_character[cat::kAlpha152Char];
+    const auto* al_r = cat::FindByCostume(c, cat::kAlpha152Char, 1);
+    const auto* al_1 = cat::FindByCostume(c, cat::kAlpha152Char, a0);
+    const auto* al_2 = cat::FindByCostume(c, cat::kAlpha152Char, uint8_t(a0 + 1));
+    CHECK(al_r != nullptr && al_r->kind == cat::EntryKind::kCustomReplaced && al_r->first_model == 60 &&
+          al_r->identity == FakeHash(14));
+    CHECK(al_1 != nullptr && al_1->kind == cat::EntryKind::kCustomAppended && al_1->first_model == 61 &&
+          al_1->identity == FakeHash(15));
+    CHECK(al_2 != nullptr && al_2->first_model == 62 && al_2->identity == FakeHash(17));
+    CHECK(cat::TotalCountFor(&c, cat::kAlpha152Char, a0) == uint8_t(a0 + 2));
     // Encodes & decodes cleanly
     const std::vector<uint8_t> enc = cat::Encode(c);
     CHECK(!enc.empty());
@@ -877,7 +897,7 @@ static void LocalCatalogBuilder() {
   // Extras ON: Helena (+1), Kokoro (+2), Christie (+1) shift appended costume_index accordingly!
   {
     const cat::Catalog c = gate::BuildLocalCatalog(m, {true, true, true}, applied);
-    CHECK(c.entries.size() == 9);  // 5 custom + 4 retail additions (1 Helena, 2 Kokoro, 1 Christie)
+    CHECK(c.entries.size() == 12);  // 8 custom + 4 retail additions (1 Helena, 2 Kokoro, 1 Christie)
     const uint8_t h0 = m.by_character[cat::kHelenaChar];
     const auto* hel_ex = cat::FindByCostume(c, cat::kHelenaChar, h0);
     const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(h0 + 1));
@@ -1455,6 +1475,147 @@ static void Mode3RandomPickDispatchTests() {
   CHECK(standin.character == 5 && standin.costume == uint32_t((kMaxima[5] + 1) % kMaxima[5]));
 }
 
+// ---- Dynamic per-room Alpha-152 select parity & callbacks (Review Focus #5) ----
+static void Alpha152RoomParityTests() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+
+  // FixedOpen / FixedCount with include_alpha152
+  CHECK(!gate::FixedOpen(gate::kAlpha152Char, s, false));
+  CHECK(gate::FixedOpen(gate::kAlpha152Char, s, true));
+  CHECK(gate::FixedCount(gate::kAlpha152Char, s, m, false) == 1);
+  CHECK(gate::FixedCount(gate::kAlpha152Char, s, m, true) == kMaxima[gate::kAlpha152Char]);
+  CHECK(!gate::FixedOpen(25, s, true));
+
+  // WriteFixedGrid(..., true) writes Alpha-152 (0x10, state 3) at cell 22 and Random (0xFF, state 3) at cell 23.
+  {
+    std::array<uint8_t, gate::kGridBytes> grid_on{}, grid_off{};
+    grid_on.fill(0xAA);
+    grid_off.fill(0xAA);
+    CHECK(gate::WriteFixedGrid(grid_off, s, false));
+    CHECK(gate::WriteFixedGrid(grid_on, s, true));
+
+    // Standard 23-cell grid unchanged when include_alpha152 == false.
+    CHECK(grid_off[22 * 40] == gate::kRandomCellId && State(grid_off, 22) == 3);
+    CHECK(grid_off[23 * 40] == 0xFE && State(grid_off, 23) == 1);
+
+    // Alpha-152 grid: cells 0..21 identical, cell 22 = Alpha-152 state 3, cell 23 = Random state 3.
+    const std::array<uint8_t, 40> want_alpha = {
+        0x10, 0x01, 0x01, 0x01, 0x00, 0x06, 0x00, 0x18, 0x00, 0x06, 0x00, 0x18, 0x00, 0x06,
+        0x00, 0x32, 0x00, 0x06, 0x00, 0x32, 0x00, 0x06, 0x00, 0xB9, 0x00, 0x06, 0x00, 0xB9,
+        0x00, 0x06, 0x00, 0x61, 0x00, 0x06, 0x00, 0x49, 0x00, 0x00, 0x00, 0x03,
+    };
+    const std::array<uint8_t, 40> want_random = {
+        0xFF, 0x01, 0x01, 0x01, 0x00, 0x06, 0x00, 0x11, 0x00, 0x06, 0x00, 0x11, 0x00, 0x06,
+        0x00, 0x11, 0x00, 0x06, 0x00, 0x11, 0x00, 0x06, 0x00, 0xB8, 0x00, 0x06, 0x00, 0xB8,
+        0x00, 0x06, 0x00, 0x3E, 0x00, 0x06, 0x00, 0x6E, 0x00, 0x00, 0x00, 0x03,
+    };
+    CHECK(std::equal(grid_off.begin(), grid_off.begin() + 22 * 40, grid_on.begin()));
+    CHECK(std::equal(want_alpha.begin(), want_alpha.end(), grid_on.begin() + 22 * 40));
+    CHECK(std::equal(want_random.begin(), want_random.end(), grid_on.begin() + 23 * 40));
+    CHECK(State(grid_on, 22) == 3 && State(grid_on, 23) == 3);
+  }
+
+  // WriteRoomRow, WriteSharedRoomRow, WriteRoomSnapshot: with Alpha-152 on, she is counted like every other character
+  // (retail costumes plus what the catalog appends; a replaced costume adds none). Off, she stays at 1 / 1 / 0 whatever
+  // the catalog holds: the catalog is published in every room.
+  {
+    cat::Catalog custom;
+    custom.entries.push_back({5, cat::EntryKind::kCustomAppended, kMaxima[5], 21, 1, 1, FakeHash(61), 0});
+    custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomReplaced, 1, 39, 1, 1, FakeHash(60), 0});
+    for (uint8_t i = 0; i < 3; ++i) {
+      custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomAppended,
+                                uint8_t(kMaxima[gate::kAlpha152Char] + i), uint8_t(40 + i), 1, 1, FakeHash(uint8_t(62 + i)), 0});
+    }
+    const uint8_t alpha_all = uint8_t(kMaxima[gate::kAlpha152Char] + 3);
+    const cat::Catalog bare;  // a player with none of her costumes
+
+    std::vector<uint8_t> row_on(25, 0), row_off(25, 0);
+    gate::WriteRoomRow(row_off, s, m, &custom, false);
+    gate::WriteRoomRow(row_on, s, m, &custom, true);
+    CHECK(row_off[gate::kAlpha152Char] == 1);
+    CHECK(row_on[gate::kAlpha152Char] == alpha_all);
+    std::vector<uint8_t> row_bare(25, 0), row_none(25, 0);
+    gate::WriteRoomRow(row_bare, s, m, &bare, true);
+    gate::WriteRoomRow(row_none, s, m, nullptr, true);
+    CHECK(row_bare[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(row_none[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(row_on[5] == uint8_t(kMaxima[5] + 1));
+
+    std::vector<uint8_t> shared_on(25, 2), shared_off(25, 2);
+    shared_on[gate::kAlpha152Char] = 99;
+    shared_off[gate::kAlpha152Char] = 99;
+    gate::WriteSharedRoomRow(shared_off, s, m, &custom, false);
+    gate::WriteSharedRoomRow(shared_on, s, m, &custom, true);
+    CHECK(shared_off[gate::kAlpha152Char] == 1);
+    CHECK(shared_on[gate::kAlpha152Char] == alpha_all);
+
+    // The peer's catalog is not here yet: the count the peer sent stands (it is the peer's own total), a lower one is
+    // raised to retail. Off: 1, whatever was sent.
+    std::vector<uint8_t> shared_null(25, 2), shared_low(25, 2), shared_null_off(25, 2);
+    shared_null[gate::kAlpha152Char] = alpha_all;
+    shared_low[gate::kAlpha152Char] = 1;
+    shared_null_off[gate::kAlpha152Char] = alpha_all;
+    gate::WriteSharedRoomRow(shared_null, s, m, nullptr, true);
+    gate::WriteSharedRoomRow(shared_low, s, m, nullptr, true);
+    gate::WriteSharedRoomRow(shared_null_off, s, m, nullptr, false);
+    CHECK(shared_null[gate::kAlpha152Char] == alpha_all);
+    CHECK(shared_low[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(shared_null_off[gate::kAlpha152Char] == 1);
+
+    // Both PCs list the same number for one player: the owner's own row and the other PC's row for that player.
+    CHECK(row_on[gate::kAlpha152Char] == shared_on[gate::kAlpha152Char]);
+
+    std::vector<uint8_t> snap_on(36, 0x5A), snap_off(36, 0x5A);
+    CHECK(gate::WriteRoomSnapshot(snap_off, s, m, &custom, false));
+    CHECK(gate::WriteRoomSnapshot(snap_on, s, m, &custom, true));
+    CHECK(snap_off[2 + kAlphaProfile] == 0);
+    CHECK(snap_on[2 + kAlphaProfile] == alpha_all);
+  }
+
+  // SwitchByte: inside room follows room_alpha152; outside room follows offline_alpha152; 1-arg compatibility preserved.
+  CHECK(gate::SwitchByte(true) == 0);
+  CHECK(gate::SwitchByte(false) == 1);
+  CHECK(gate::SwitchByte(true, true, false) == 1);
+  CHECK(gate::SwitchByte(true, true, true) == 1);
+  CHECK(gate::SwitchByte(true, false, true) == 0);
+  CHECK(gate::SwitchByte(true, false, false) == 0);
+  CHECK(gate::SwitchByte(false, false, false) == 0);
+  CHECK(gate::SwitchByte(false, true, false) == 0);
+  CHECK(gate::SwitchByte(false, false, true) == 1);
+  CHECK(gate::SwitchByte(false, true, true) == 1);
+
+  // OnRoomEntered(bool) / OnRoomLeft() / RoomAlpha152() / SetRoomAlphaCallback (Review Focus #5)
+  {
+    gate::ResetForTest();
+    CHECK(!gate::InRoom() && !gate::RoomAlpha152());
+    std::vector<std::pair<bool, bool>> events;
+    gate::SetRoomAlphaCallback([&](bool in_room, bool alpha152) { events.emplace_back(in_room, alpha152); });
+
+    gate::OnRoomEntered(true);
+    CHECK(gate::InRoom() && gate::RoomAlpha152());
+    CHECK(events.size() == 1 && events[0].first == true && events[0].second == true);
+
+    gate::OnRoomLeft();
+    CHECK(!gate::InRoom() && !gate::RoomAlpha152());
+    CHECK(events.size() == 2 && events[1].first == false && events[1].second == false);
+
+    gate::OnRoomEntered(false);
+    CHECK(gate::InRoom() && !gate::RoomAlpha152());
+    CHECK(events.size() == 3 && events[2].first == true && events[2].second == false);
+
+    gate::OnRoomLeft();
+    CHECK(!gate::InRoom() && !gate::RoomAlpha152());
+    CHECK(events.size() == 4 && events[3].first == false && events[3].second == false);
+
+    gate::ResetForTest();
+    gate::OnRoomEntered(true);
+    CHECK(events.size() == 4);  // callback cleared by ResetForTest
+    gate::OnRoomLeft();
+  }
+}
+
 int main() {
   InitialValues();  // first: before any reset
   HostDraws();      // B2: its range check is the process's first HostDraw31
@@ -1483,6 +1644,7 @@ int main() {
   RoomRandomPickTests();
   RandomCostumeSlotRoomInvariant();
   Mode3RandomPickDispatchTests();
+  Alpha152RoomParityTests();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

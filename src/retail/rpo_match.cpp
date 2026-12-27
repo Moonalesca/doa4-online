@@ -44,6 +44,11 @@ std::optional<InputInfo> ParseInput(std::span<const uint8_t> d) {
   return info;
 }
 
+std::optional<uint64_t> InputSender(std::span<const uint8_t> d) {
+  if (d.size() < 21 || d[2] != 9) return std::nullopt;
+  return ReadBE(d, 13, 8);
+}
+
 bool IsBundle(std::span<const uint8_t> d) { return d.size() >= 2 && ReadBE(d, 0, 2) == kBundleMagic; }
 
 Bytes PackBundle(std::span<const uint8_t> primary, std::span<const Bytes> repeats_oldest_first) {
@@ -476,9 +481,9 @@ static_assert(delay::kGameWishMax == kReadyWishMax);
 bool LegalStart(std::span<const uint8_t> d) {
   if (d.size() < 45) return false;
   if (ReadBE(d, 37, 4) != 0x3F800000u) return false;  // the copy count, 1.0f
-  const float frames = std::bit_cast<float>(static_cast<uint32_t>(ReadBE(d, 41, 4)));
+  const uint32_t bits = static_cast<uint32_t>(ReadBE(d, 41, 4));
   for (int n = kStartDelayMin; n <= kStartDelayMax; ++n) {
-    if (frames == static_cast<float>(n)) return true;
+    if (bits == std::bit_cast<uint32_t>(static_cast<float>(n))) return true;
   }
   return false;
 }
@@ -884,6 +889,69 @@ bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, 
 
 bool IsRoomKeepalivePacket(std::span<const uint8_t> d) {
   return d.size() == 21u && d[2] == 5u && ReadBE(d, 0, 2) == 19u && ReadBE(d, 11, 2) == 0u;
+}
+
+bool IsJoinPacket(std::span<const uint8_t> d) {
+  if (d.size() < 21 || ReadBE(d, 0, 2) + 2 != d.size() || ReadBE(d, 11, 2) != 0) return false;
+  if (d[2] == 0) return d.size() == 43;
+  return d[2] == 1 && d.size() > 0xDA && d.size() == 0xDA + size_t(0x3E) * d[0xD5];
+}
+
+bool ReplaysAfterRollback(std::span<const uint8_t> d) {
+  if (d.size() < 21) return false;  // the game's header
+  switch (d[2]) {
+    case 4:   // probe
+    case 5:   // room keepalive
+    case 7:   // voice
+    case 9:   // fight input
+    case 12:  // search probe
+    case 13:  // its answer
+    case 22:  // chat
+      return false;
+    default:
+      return true;
+  }
+}
+
+void LobbyReplay::Head(uint32_t tick) {
+  on_ = true;
+  tick_ = tick;
+  while (!taken_.empty() && taken_.front().tick + kKeepTicks < tick) taken_.pop_front();
+}
+
+std::vector<uint8_t> LobbyReplay::Rewind(uint32_t cut_tick) {
+  std::vector<uint8_t> types;
+  if (!on_) return types;
+  while (!taken_.empty() && taken_.back().tick >= cut_tick) {  // the newest first, each in front of the one after it
+    types.insert(types.begin(), taken_.back().g.d[2]);
+    owed_.push_front(std::move(taken_.back().g));
+    taken_.pop_back();
+  }
+  tick_ = cut_tick;
+  return types;
+}
+
+void LobbyReplay::Off() {
+  on_ = false;
+  taken_.clear();
+}
+
+void LobbyReplay::Took(uint32_t from, std::span<const uint8_t> d) {
+  if (!on_ || !ReplaysAfterRollback(d)) return;
+  taken_.push_back({tick_, {from, Bytes(d.begin(), d.end())}});
+  if (taken_.size() > kMaxNoted) taken_.pop_front();
+}
+
+std::optional<LobbyReplay::Datagram> LobbyReplay::Next() {
+  if (owed_.empty()) return std::nullopt;
+  Datagram g = std::move(owed_.front());
+  owed_.pop_front();
+  return g;
+}
+
+void LobbyReplay::Clear() {
+  Off();
+  owed_.clear();
 }
 
 bool ShouldRefreshKeepaliveSilence(uint32_t doa4_silence_frames, std::optional<uint32_t> game_silence_ms) {

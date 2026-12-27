@@ -19,7 +19,6 @@ uint8_t MaxCostumes(const GuestBytes& guest, int index) {
 std::array<uint8_t, kCharIdCount> g_suit_costumes{};  // written once before guest code runs, then only read
 std::atomic<bool> g_earned_extras{false};             // doa4_earned_extra_costumes (SetEarnedExtras)
 std::array<std::atomic<uint8_t>, kCharIdCount> g_tweak_costumes{};  // SetTweakCostumes: written on the UI tick
-std::array<uint8_t, kCharIdCount> g_colour_costumes{};  // SetColourCostumes: written once before guest code runs
 
 // The costumes the game itself offers her: the table's maximum without the imported suits.
 uint8_t OwnMaxCostumes(const GuestBytes& guest, int index) {
@@ -29,20 +28,9 @@ uint8_t OwnMaxCostumes(const GuestBytes& guest, int index) {
   return suits < max ? uint8_t(max - suits) : uint8_t(0);
 }
 
-// The maximum while costumes are earned: the table's, without the appended colour costumes (Alpha-152, Spartan-458),
-// which stay offered without the save's count as before (SetColourCostumes).
-uint8_t EarnedMaxCostumes(const GuestBytes& guest, int index) {
-  const uint8_t id = CharId(guest, index);
-  const uint8_t max = guest.Read(kMaxCostumes + id);
-  const uint8_t colours = id < kCharIdCount ? g_colour_costumes[id] : uint8_t(0);
-  return colours < max ? uint8_t(max - colours) : uint8_t(0);
-}
-
-// The maximum "Unlock all" and the unlock check use: the table's for kTable; the earned one while costumes are earned;
-// else her own.
+// The maximum "Unlock all" and the unlock check use: the table's for kTable and while costumes are earned; else her own.
 uint8_t UnlockMax(const GuestBytes& guest, int index, CostumeMax which) {
-  if (which == CostumeMax::kTable) return MaxCostumes(guest, index);
-  return EarnedExtras() ? EarnedMaxCostumes(guest, index) : OwnMaxCostumes(guest, index);
+  return which == CostumeMax::kTable || EarnedExtras() ? MaxCostumes(guest, index) : OwnMaxCostumes(guest, index);
 }
 
 uint8_t ProfileByte(const GuestBytes& guest, uint32_t profile, uint32_t offset, int index = 0) {
@@ -143,8 +131,6 @@ std::optional<uint32_t> FindLoadedRecord(const GuestBytes& guest) {
 
 void SetSuitCostumes(const std::array<uint8_t, kCharIdCount>& by_char) { g_suit_costumes = by_char; }
 
-void SetColourCostumes(const std::array<uint8_t, kCharIdCount>& by_char) { g_colour_costumes = by_char; }
-
 void SetEarnedExtras(bool on) { g_earned_extras.store(on, std::memory_order_release); }
 bool EarnedExtras() { return g_earned_extras.load(std::memory_order_acquire); }
 void SetTweakCostumes(const std::array<uint8_t, kCharIdCount>& by_char) {
@@ -166,9 +152,8 @@ bool CostumesComplete(const GuestBytes& guest, uint32_t profile, uint8_t char_id
   if (char_id >= kCharIdCount) return true;  // no maximum: the game's li 0
   const uint8_t count = guest.Read(profile + kCostumeCount + guest.Read(kCharToProfileIndex + char_id));
   const uint8_t table = guest.Read(kMaxCostumes + char_id);
-  // Earned: the imported costumes are earned like her own, so only the colour costumes (offered without the save's
-  // count, as before) are left out of the table's maximum.
-  const uint8_t suits = !offline ? uint8_t(0) : EarnedExtras() ? g_colour_costumes[char_id] : g_suit_costumes[char_id];
+  // Earned: the added costumes are earned like her own, so the table's whole maximum counts, as in the game.
+  const uint8_t suits = !offline || EarnedExtras() ? uint8_t(0) : g_suit_costumes[char_id];
   const uint8_t max = suits < table ? uint8_t(table - suits) : uint8_t(0);
   return count >= max;
 }
@@ -313,6 +298,58 @@ UnlockResult ApplyUnlock(const GuestBytes& guest, uint32_t profile, Unlock what,
   if (all) RecordStoryClears(guest, profile);
   result.stages = OpenStageCount(guest, profile) - stages_before;
   return result;
+}
+
+int SyncShopCostumeSoldOut(const GuestBytes& guest, uint32_t save_profile, uint32_t shop_profile) {
+  if (save_profile == 0u || shop_profile == 0u) return 0;
+  uint32_t count = (uint32_t(guest.Read(shop_profile + kShopDailyCostumeCountOff)) << 8) |
+                   uint32_t(guest.Read(shop_profile + kShopDailyCostumeCountOff + 1u));
+  if (count > kShopDailyCostumeMaxEntries) count = kShopDailyCostumeMaxEntries;
+  int updated = 0;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint32_t idx_addr = shop_profile + kShopDailyCostumeIndicesOff + i * 2u;
+    const uint16_t profile_idx =
+        uint16_t((uint16_t(guest.Read(idx_addr)) << 8) | uint16_t(guest.Read(idx_addr + 1u)));
+    if (profile_idx >= uint16_t(kCharacterCount)) continue;
+    const uint8_t char_id = guest.Read(kProfileIndexToChar + uint32_t(profile_idx));
+    const uint32_t sold_addr = shop_profile + kShopDailyCostumeSoldOutOff + i;
+    const bool not_offered = profile_idx == uint16_t(kAlphaIndex) || CostumesComplete(guest, save_profile, char_id, true);
+    if (not_offered && guest.Read(sold_addr) == 0u) {
+      guest.Write(sold_addr, 1u);
+      ++updated;
+    }
+  }
+  return updated;
+}
+
+uint32_t FilterCompletedCostumeRewards(const GuestBytes& guest, uint32_t save_profile, uint32_t entries_addr,
+                                       uint32_t count) {
+  if (entries_addr == 0u || count == 0u) return 0u;
+  const uint32_t limit = count > uint32_t(kCharacterCount) ? uint32_t(kCharacterCount) : count;
+  if (save_profile == 0u) return limit;
+  uint32_t out = 0u;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    const uint32_t src = entries_addr + i * 4u;
+    const uint8_t b0 = guest.Read(src + 0u);
+    const uint8_t b1 = guest.Read(src + 1u);
+    const uint8_t hi = guest.Read(src + 2u);
+    const uint8_t lo = guest.Read(src + 3u);
+    const uint16_t cell = uint16_t((uint16_t(hi) << 8) | uint16_t(lo));
+    if (b0 == 10u && cell < uint16_t(kCharacterCount) &&
+        (cell == uint16_t(kAlphaIndex) ||
+         CostumesComplete(guest, save_profile, guest.Read(kProfileIndexToChar + uint32_t(cell)), true))) {
+      continue;
+    }
+    if (out != i) {
+      const uint32_t dst = entries_addr + out * 4u;
+      guest.Write(dst + 0u, b0);
+      guest.Write(dst + 1u, b1);
+      guest.Write(dst + 2u, hi);
+      guest.Write(dst + 3u, lo);
+    }
+    ++out;
+  }
+  return out;
 }
 
 }  // namespace doa4::unlocks

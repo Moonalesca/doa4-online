@@ -9,6 +9,9 @@
 // it gives each fighter her own body colour and outline (BeginFighterDraw / EndFighterDraw). The row is chosen by the MODEL
 // her load slot has loaded (plan D3): each colour costume has its own model record. A model with no row (her COS. 1, a
 // swimsuit, anything not installed) gets nothing written: the game's own words, as in retail (ruling T7-R3).
+// Two of the Christmas looks change colour (doa4_costume_looks.h): their row is worked out at each draw from the game's
+// own frame counter, so a rewind or a replayed frame has the same one. Only where the lobby's costume list is used, and
+// only on a costume that shows its own file; everywhere else they keep their first row.
 //
 // The trail: the queued draw sub_8234C2B8(r3, packed = b << 8 | slot << 4 | player) keeps four single words (kTrailWords:
 // the slot it last drew, a phase, a type, a fade); a call whose slot differs from the slot word zeroes the phase and the
@@ -40,6 +43,7 @@
 
 #include "doa4_alpha_trail_state.h"
 #include "doa4_colour_costumes.h"
+#include "doa4_costume_looks.h"
 #include "doa4_costumes.h"
 #include "doa4_guest.h"
 
@@ -65,20 +69,31 @@ inline constexpr uint8_t kAlphaCharacter = 16;
 inline constexpr uint32_t kRowCharacter = 5, kRowModel = 6;
 inline constexpr uint32_t kNoModel = 0x100;  // ModelForPlayer for a slot with no load row: outside every model index
 
-// Install's input: per model index, her colour row (and the slot's name for the log), or none.
+// Install's input: per model index, her colour row and which slot it is, or none.
 using ByModel = std::array<std::optional<colour_costumes::AlphaRow>, 256>;
 struct RowMap {
   ByModel by_model{};
-  std::array<std::string, 256> names{};
+  std::array<std::string, 256> names{};   // the slot's own name, as the log prints it
+  std::array<std::string, 256> lights{};  // the slot whose teleport light it uses (colour_costumes::LightSlotFor), or ""
+  std::array<std::optional<colour_costumes::Slot>, 256> slots{};
+  std::array<bool, 256> changing{};  // its row follows the slot's look (costume_looks::LookFor) from frame to frame
 };
 struct Rows : RowMap {
   bool installed = false;
 };
 
 // The models of Alpha's applied colour extras (character 16, label "colour <slot name>" of one of her slots) -> their rows
-// (colour_costumes::AlphaRowFor); every other model has none (ruling T7-R3).
-inline RowMap RowsByModel(const std::vector<costumes::Applied>& applied) {
+// (colour_costumes::AlphaRowFor); every other model has none (ruling T7-R3). lobby: what the slots hold, given only where
+// the lobby's costume list is used; a look then changes colour, unless its slot shows another file than its own.
+inline RowMap RowsByModel(const std::vector<costumes::Applied>& applied, const colour_costumes::Status* lobby = nullptr) {
   RowMap m;
+  const auto shows_own_file = [lobby](colour_costumes::Slot slot) {
+    if (!lobby) return false;
+    for (const colour_costumes::LoadedSlot& s : lobby->slots) {
+      if (s.def && s.def->slot == slot) return !s.stand_in;
+    }
+    return false;
+  };
   for (const costumes::Applied& a : applied) {
     if (a.character != kAlphaCharacter || a.model >= 256) continue;
     for (const colour_costumes::SlotDef& d : colour_costumes::Slots()) {
@@ -87,6 +102,10 @@ inline RowMap RowsByModel(const std::vector<costumes::Applied>& applied) {
       if (!row) continue;
       m.by_model[a.model] = row;
       m.names[a.model] = d.name;
+      const char* light = colour_costumes::LightSlotFor(d.slot);
+      m.lights[a.model] = light ? light : "";
+      m.slots[a.model] = d.slot;
+      m.changing[a.model] = costume_looks::LookFor(d.slot) && shows_own_file(d.slot);
     }
   }
   return m;
@@ -108,10 +127,9 @@ inline void Put32(const GuestBytes& g, uint32_t a, uint32_t v) {
 }  // namespace detail
 
 // SetUpSuits, after Apply, only when the colour entries were installed and their rows are in the tables.
-inline void Install(const ByModel& by_model, const std::array<std::string, 256>& names = {}) {
+inline void Install(const RowMap& rows) {
   Rows& s = detail::State();
-  s.by_model = by_model;
-  s.names = names;
+  static_cast<RowMap&>(s) = rows;
   s.installed = true;
   detail::InstalledFlag().store(true, std::memory_order_release);
 }
@@ -119,6 +137,10 @@ inline bool Installed() { return detail::InstalledFlag().load(std::memory_order_
 // The slot name of a model's row ("alpha_red") in `rows`, empty for a model with none or when `rows` is not installed.
 inline std::string RowName(const Rows& rows, uint32_t model) {
   return rows.installed && model < 256 ? rows.names[model] : std::string();
+}
+// The slot whose teleport light a model uses, as RowName: empty for a model that keeps the game's light.
+inline std::string LightName(const Rows& rows, uint32_t model) {
+  return rows.installed && model < 256 ? rows.lights[model] : std::string();
 }
 // The slot name of a model's row ("alpha_red"), empty for a model with none.
 inline std::string RowName(uint32_t model) { return Installed() ? RowName(detail::State(), model) : std::string(); }
@@ -170,7 +192,10 @@ inline Saved BeginFighterDraw(const GuestBytes& g, uint32_t player, const Rows& 
   s.model = ModelForPlayer(g, player);
   if (!rows.installed || s.model >= 256 || !rows.by_model[s.model]) return s;
   if (g.Read(costumes::kLoadSlots + costumes::kLoadSlotBytes * s.slot + kRowCharacter) != kAlphaCharacter) return s;
-  const colour_costumes::AlphaRow& row = *rows.by_model[s.model];
+  const costume_looks::Look* const look =
+      rows.changing[s.model] && rows.slots[s.model] ? costume_looks::LookFor(*rows.slots[s.model]) : nullptr;
+  const colour_costumes::AlphaRow row =
+      look ? costume_looks::RowAt(*look, g.ReadBe32(costume_looks::kFrameCounter)) : *rows.by_model[s.model];
   for (uint32_t i = 0; i < 5; ++i) s.refract[i] = g.ReadBe32(kRefract + 4 * i);
   for (uint32_t i = 0; i < 4; ++i) s.outline[i] = g.ReadBe32(kOutline + 4 * i);
   for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kRefract + 4 * i, std::bit_cast<uint32_t>(row.refract[i]));
@@ -237,9 +262,13 @@ inline void TrailAfter(const GuestBytes& g, uint32_t packed, std::array<TrailSta
 void NoteFighterRow(uint32_t player, const Saved& s);
 
 // ---- the hook thread check ----
-// The session's sync check hashes guest memory in the frame hook (np::OnFrame). The words the three sites below write
-// (the body hook, the trail hook, the select panel's pass) are safe from it only while each site runs on the frame
-// hook's thread: then a write and its putting back happen between two hashes. So each site, at every call, compares its
+// The session's sync check hashes guest memory in the frame hook (np::OnFrame). The words that the body and trail hooks,
+// the select panel's pass, the teleport light, and the ribbon, nose and outline hooks of doa4_costume_moves_hooks.cpp
+// write are safe from it only while each site runs on the frame hook's thread: then a write and its putting back happen
+// between two hashes. The trail hook puts nothing back: its four words are the game's own, stay as the draw leaves them
+// and are compared, so it must run at the same point of the frame on both PCs. The two smoke hooks (MovePuff, MoveSheet)
+// put nothing back either. That is harmless: they write to the smoke's sprite animations, which are in none of the
+// regions that are compared, and in a private match they do nothing. So each site (every caller of CheckHookThread), at every call, compares its
 // thread with the frame hook's and says so in the log: once that it is the same thread, and once, at whatever later
 // call it first happens, that it is not. Log only: the hook goes on either way.
 
@@ -250,7 +279,7 @@ inline HookThread JudgeHookThread(uint64_t frame_thread, uint64_t this_thread) {
   return frame_thread == this_thread ? HookThread::kFrameThread : HookThread::kOtherThread;
 }
 // The calling thread's number: 1, 2, 3, ... in the order threads first ask, the same at every call on one thread, never
-// 0, never given to two threads of the process. The frame hook and the three sites all take their thread's from here.
+// 0, never given to two threads of the process. The frame hook and every site take their thread's from here.
 inline uint64_t ThreadNumber() {
   static std::atomic<uint64_t> next{1};
   thread_local const uint64_t mine = next.fetch_add(1, std::memory_order_relaxed);
@@ -284,7 +313,7 @@ inline HookNote NoteHookSite(HookSite& site, uint64_t frame_thread) {
   }
   return HookNote::kNone;
 }
-// The site's check and its log line (defined in doa4_alpha_colours_hooks.cpp; the select hooks call it too): the frame
+// The site's check and its log line (defined in doa4_alpha_colours_hooks.cpp; the other sites call it too): the frame
 // hook's thread number from np::FrameHookThread, then "[doa4][COLOURS] hook thread check: <name> on the frame hook's
 // thread (frame <n>, hook <n>)" or the WARN "[doa4][COLOURS] SYNC-RISK: <name> ran on another thread than the frame
 // hook (frame <n>, hook <n>)".

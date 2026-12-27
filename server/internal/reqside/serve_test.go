@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1084,6 +1085,33 @@ func TestRoomListCutToOneFrame(t *testing.T) {
 	}
 }
 
+// B7: rooms too big for what is left of the frame are skipped, not the end of
+// the list: a few oversized rooms, oldest first, hid every newer one.
+func TestRoomListSkipsWhatDoesNotFit(t *testing.T) {
+	se := newServeEnv(t, nil)
+	var ls []rooms.Listing
+	for i := 0; i < 25; i++ {
+		l := rooms.Listing{Sid: [8]byte{byte(i)}, HostNumber: uint32(i + 1), Record: []byte("r")}
+		if i < 10 {
+			l.Record, l.Qos = make([]byte, 8192), make([]byte, 4096)
+		}
+		ls = append(ls, l)
+	}
+	rl := se.srv.roomList(1, ls)
+	b, err := marshal(rl)
+	if err != nil || len(b) > wire.MaxFrameBody {
+		t.Fatalf("body %d bytes, %v; at most %d", len(b), err, wire.MaxFrameBody)
+	}
+	var got []int
+	for _, r := range rl.Rooms {
+		got = append(got, int(r.Sid[0]))
+	}
+	want := []int{0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rooms %v listed, want %v", got, want)
+	}
+}
+
 // failRand reads crypto/rand until fail is set; then every read fails, so
 // rooms draws no token.
 type failRand struct{ fail atomic.Bool }
@@ -1196,6 +1224,43 @@ func TestRoomRefusalCounters(t *testing.T) {
 	}
 	check("c joins D")
 	refuseJoin(e, sidD, rooms.StatusFull, "full")
+}
+
+// Over the wire: a full room is listed behind a younger room with a free slot, so ROOM_SEARCH's max cuts the full one
+// off; joining it, or asking for its ping permit first, is refused with status 4 (rooms.StatusFull).
+func TestSearchOverTheWireListsAFullRoomLast(t *testing.T) {
+	se := newServeEnv(t, nil) // cap 2
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+	d := se.signIn("HITOMI", 0x40, signOpt{})
+	sidB := [8]byte{'S', 'I', 'D', 'B'}
+	a.create(sidA)
+	if rj := b.join(sidA); rj.Status != 0 {
+		t.Fatalf("b joins A: status %d", rj.Status)
+	}
+	c.create(sidB)
+
+	for _, max := range []uint8{25, 1} {
+		seq := d.send(wire.TypeRoomSearch, wire.RoomSearch{Max: max}.Marshal())
+		rl, err := wire.UnmarshalRoomList(d.expect(wire.TypeRoomList).Body)
+		var got [][8]byte
+		for _, r := range rl.Rooms {
+			got = append(got, r.Sid)
+		}
+		want := [][8]byte{sidB, sidA}[:min(int(max), 2)]
+		if err != nil || rl.Req != seq || !slices.Equal(got, want) {
+			t.Fatalf("ROOM_LIST for max %d = (%+v, %v), want the free room, then the full one", max, rl, err)
+		}
+	}
+	if rj := d.join(sidA); rj.Status != 4 {
+		t.Fatalf("join of the full room: status %d, want 4", rj.Status)
+	}
+	d.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sidA}.Marshal())
+	pg, err := wire.UnmarshalRoomProbeGrant(d.expect(wire.TypeRoomProbeGrant).Body)
+	if err != nil || pg.Status != 4 {
+		t.Fatalf("probe grant of the full room = (%+v, %v), want status 4", pg, err)
+	}
 }
 
 // Design 5.3 (Task 6): the rooms table's default is 4 rooms per address, and
@@ -2904,7 +2969,7 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 	}
 	settledB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
 	if err != nil || settledB.MatchSeq != 200 || settledB.Status != wire.MatchStatusSettled ||
-		settledB.NewGp != 9900 || settledB.GpDelta != -100 || settledB.NewCash != 10000 || settledB.CashDelta != 0 {
+		settledB.NewGp != 9900 || settledB.GpDelta != -100 || settledB.NewCash != 10100 || settledB.CashDelta != 100 {
 		t.Fatalf("B MATCH_SETTLED = (%+v, %v)", settledB, err)
 	}
 
@@ -3007,7 +3072,7 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 		t.Fatalf("B ROOM_LEAVE sidB failed")
 	}
 
-	// 3. Host TCP disconnect immediately marks OnMemberLeft + 15s expireTick settles forfeit + Tournament ROOM_BONUS_CLAIM.
+	// 3. Tournament ROOM_BONUS_CLAIM + a host TCP disconnect nobody claims, which costs nothing.
 	sidC := [8]byte{'S', 'I', 'D', 'C', 1, 2, 3, 4}
 	a.create(sidC)
 	if rj := b.join(sidC); rj.Status != 0 {
@@ -3048,7 +3113,7 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 		t.Fatalf("B ROOM_BONUS_CLAIM MATCH_SETTLED = (%+v, %v)", bonusB, err)
 	}
 
-	// Now start another match in sidC, then Host A closes TCP -> 15s tick settles A forfeit without JoinerGrace!
+	// Now start another match in sidC, then Host A closes TCP and B reports nothing -> nobody pays.
 	ms5 := wire.MatchStart{Sid: sidC, MatchSeq: 12, Track: 1, Mode: matches.ModeSingle, Rounds: 2, TeamA: []uint64{a.w.Xuid}, TeamB: []uint64{b.w.Xuid}}
 	seq = a.send(wire.TypeMatchStart, ms5.Marshal())
 	if st := ack(t, a.next(), seq); st != StatusOk {
@@ -3058,18 +3123,18 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 	if st := ack(t, b.next(), seq); st != StatusOk {
 		t.Fatal("start 5B")
 	}
+	inspA, err = se.st.InspectPlayer(a.w.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.conn.Close()
 	<-se.ended
 	for i := 0; i < 15; i++ {
 		se.advance(time.Second)
 	}
-	tickForfB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
-	if err != nil || tickForfB.MatchSeq != 12 || tickForfB.Status != wire.MatchStatusForfeit || tickForfB.GpDelta != 0 {
-		t.Fatalf("B 15s grace tick MATCH_SETTLED = (%+v, %v)", tickForfB, err)
-	}
 	inspA2, err := se.st.InspectPlayer(a.w.Number)
-	if err != nil || inspA2.Gp0f >= inspA.Gp0f {
-		t.Fatalf("expected A GP drop after TCP disconnect 15s grace, before=%d after=%+v", inspA.Gp0f, inspA2)
+	if err != nil || inspA2.Gp0f != inspA.Gp0f {
+		t.Fatalf("A paid for a TCP disconnect nobody claimed: before=%d after=(%+v, %v)", inspA.Gp0f, inspA2, err)
 	}
 
 	// Client-sent server-only frame types (TypeMatchSettled, TypeEconomyState) are rejected.
@@ -4239,6 +4304,7 @@ func TestRoomJoinPingBypassTOCTOURace(t *testing.T) {
 	se.srv.hookAfterProbeTarget = func(gotSid [8]byte, joiner uint32) {
 		if gotSid == sid && joiner == c.w.Number && !fired {
 			fired = true
+			se.settle(0) // a write whose stall timer is still armed would close its connection
 			se.clk.Advance(rooms.InviteTTL)
 		}
 	}
@@ -4275,6 +4341,335 @@ func TestRoomJoinPingBypassTOCTOURace(t *testing.T) {
 	rj2, err := wire.UnmarshalRoomJoined(f.Body)
 	if !fired || f.Type != wire.TypeRoomJoined || err != nil || rj2.Req != seq || rj2.Status != wire.StatusProbeRequired {
 		t.Fatalf("hostAbsent-claim TOCTOU = (fired=%v, type=%d, %+v, %v), want StatusProbeRequired (12)", fired, f.Type, rj2, err)
+	}
+}
+
+func TestHolidayPresentPromoAndPre0447Filter(t *testing.T) {
+	// Direct unit check on pre0447 build parsing.
+	for _, tc := range []struct {
+		build string
+		want  bool
+	}{
+		{"0.4.45", true},
+		{"0.4.46", true},
+		{"0.4.47", false},
+		{"0.5.0", false},
+		{"1.0.0", false},
+		{"m1-test", false},
+		{"dev", false},
+		{"0.4", false},
+		{"0.4.46.1", false},
+		{"", false},
+	} {
+		if got := pre0447(tc.build); got != tc.want {
+			t.Errorf("pre0447(%q) = %v, want %v", tc.build, got, tc.want)
+		}
+	}
+
+	eng, err := promos.New(200, nil, []promos.Promo{
+		{
+			Id:                "holiday-2026",
+			StartsAt:          "2026-11-24T00:00:00Z",
+			EndsAt:            "2026-11-26T00:00:00Z",
+			ZackCash:          10000,
+			LobbyId:           8,
+			LobbyFallbackPick: true,
+			PopupText:         "Holiday 10k",
+			NikkiGrantText:    "Grant WW",
+			NikkiPickText:     "Pick lobby",
+		},
+		{
+			Id:               "holiday-gift-2026",
+			StartsAt:         "2026-11-24T00:00:00Z",
+			EndsAt:           "2026-11-26T00:00:00Z",
+			ZackCash:         30000,
+			AvatarPresent:    true,
+			PopupText:        "Holiday 30k + present!",
+			NikkiPresentText: "Pick a present to open!",
+		},
+	})
+	if err != nil {
+		t.Fatalf("promos.New: %v", err)
+	}
+
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Promos = eng
+		c.Handshake.Builds = []Build{
+			{Id: buildServed},
+			{Id: "0.4.46"},
+			{Id: "0.4.47"},
+		}
+	})
+
+	// 1. PROMO_LIST for 0.4.46 omits holiday-gift-2026 completely.
+	c46 := se.signIn("OLD46", 0x31, signOpt{build: "0.4.46"})
+	c46.send(wire.TypePromoList, nil)
+	p46, err := wire.UnmarshalPromos(c46.expect(wire.TypePromos).Body)
+	if err != nil || len(p46.Items) != 1 || p46.Items[0].Id != "holiday-2026" {
+		t.Fatalf("0.4.46 PROMO_LIST = (%+v, %v), want only holiday-2026", p46, err)
+	}
+
+	// 2. PROMO_LIST for dev build (m1-test) returns both promos.
+	cDev := se.signIn("DEVBLD", 0x32, signOpt{build: buildServed})
+	cDev.send(wire.TypePromoList, nil)
+	pDev, err := wire.UnmarshalPromos(cDev.expect(wire.TypePromos).Body)
+	if err != nil || len(pDev.Items) != 2 || pDev.Items[1].Id != "holiday-gift-2026" {
+		t.Fatalf("dev PROMO_LIST = (%+v, %v), want 2 promos", pDev, err)
+	}
+
+	// 3. PROMO_LIST for 0.4.47 returns both promos with PromoFlagPresentPending and NikkiPresentText.
+	c47 := se.signIn("NEW47", 0x33, signOpt{build: "0.4.47"})
+	c47.send(wire.TypePromoList, nil)
+	p47, err := wire.UnmarshalPromos(c47.expect(wire.TypePromos).Body)
+	if err != nil || len(p47.Items) != 2 {
+		t.Fatalf("0.4.47 PROMO_LIST = (%+v, %v), want 2 promos", p47, err)
+	}
+	gift := p47.Items[1]
+	wantFlags := wire.PromoFlagPopupPending | wire.PromoFlagPresentPending
+	if gift.Id != "holiday-gift-2026" || gift.Flags != wantFlags || gift.ZackCash != 30000 ||
+		gift.NikkiGrantText != "Pick a present to open!" {
+		t.Fatalf("0.4.47 holiday-gift-2026 item = %+v", gift)
+	}
+
+	// 4. PROMO_CLAIM(popup) credits +30,000 Zack Cash (10,000 default -> 40,000) and pushes ECONOMY_STATE{Req: 0}.
+	seq := c47.send(wire.TypePromoClaim, wire.PromoClaim{Id: "holiday-gift-2026", Stage: wire.PromoStagePopup}.Marshal())
+	if stCode := ack(t, c47.next(), seq); stCode != StatusOk {
+		t.Fatalf("PROMO_CLAIM popup status = %d, want %d", stCode, StatusOk)
+	}
+	esPopup, err := wire.UnmarshalEconomyState(c47.expect(wire.TypeEconomyState).Body)
+	if err != nil || esPopup.Req != 0 || esPopup.ZackCash != economy.DefaultNewCash+30000 {
+		t.Fatalf("popup push ECONOMY_STATE = (%+v, %v), want Req=0 ZackCash=%d", esPopup, err, economy.DefaultNewCash+30000)
+	}
+
+	// 5. PROMO_PRESENT_CLAIM with non-avatar diff (lobby bit) is refused with StatusInvalid.
+	ownedBase, err := economy.DecompressExact(esPopup.OwnedZ, economy.OwnedSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badLobby, err := economy.GrantLobbyBit(ownedBase, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badLobby[0x0050] |= 0x01
+	badLobbyZ, err := economy.Compress(badLobby)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq = c47.send(wire.TypePromoPresentClaim, wire.PromoPresentClaim{Id: "holiday-gift-2026", OwnedZ: badLobbyZ}.Marshal())
+	if stCode := ack(t, c47.next(), seq); stCode != StatusInvalid {
+		t.Fatalf("invalid PROMO_PRESENT_CLAIM status = %d, want %d", stCode, StatusInvalid)
+	}
+
+	// 6. PROMO_PRESENT_CLAIM with valid avatar diff commits OwnedZ, flushes playtime, ACKs StatusOk, pushes ECONOMY_STATE{Req: 0}.
+	se.advance(20 * time.Second)
+	goodOwned := append([]byte(nil), ownedBase...)
+	goodOwned[0x0003] |= 1 << 2 // human avatar bit
+	goodOwned[0x0060] |= 0x01   // variant bit
+	goodOwned[0x1022] |= 0x03   // starter clothing bits
+	goodZ, err := economy.Compress(goodOwned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq = c47.send(wire.TypePromoPresentClaim, wire.PromoPresentClaim{Id: "holiday-gift-2026", OwnedZ: goodZ}.Marshal())
+	if stCode := ack(t, c47.next(), seq); stCode != StatusOk {
+		t.Fatalf("valid PROMO_PRESENT_CLAIM status = %d, want %d", stCode, StatusOk)
+	}
+	esPresent, err := wire.UnmarshalEconomyState(c47.expect(wire.TypeEconomyState).Body)
+	if err != nil || esPresent.Req != 0 || esPresent.PlaytimeSec != 20 {
+		t.Fatalf("present push ECONOMY_STATE = (%+v, %v), want Req=0 PlaytimeSec=20", esPresent, err)
+	}
+	gotOwned, err := economy.DecompressExact(esPresent.OwnedZ, economy.OwnedSize)
+	if err != nil || !bytes.Equal(gotOwned, goodOwned) {
+		t.Fatalf("committed OwnedZ mismatch (err=%v)", err)
+	}
+
+	// Subsequent PROMO_LIST omits holiday-gift-2026 (both stages claimed).
+	c47.send(wire.TypePromoList, nil)
+	p47After, err := wire.UnmarshalPromos(c47.expect(wire.TypePromos).Body)
+	if err != nil || len(p47After.Items) != 1 || p47After.Items[0].Id != "holiday-2026" {
+		t.Fatalf("0.4.47 PROMO_LIST after claims = (%+v, %v), want only holiday-2026", p47After, err)
+	}
+
+	// 7. Silent claim (empty OwnedZ) succeeds without changing OwnedZ.
+	seq = cDev.send(wire.TypePromoPresentClaim, wire.PromoPresentClaim{Id: "holiday-gift-2026", OwnedZ: nil}.Marshal())
+	if stCode := ack(t, cDev.next(), seq); stCode != StatusOk {
+		t.Fatalf("silent PROMO_PRESENT_CLAIM status = %d, want %d", stCode, StatusOk)
+	}
+	esSilent, err := wire.UnmarshalEconomyState(cDev.expect(wire.TypeEconomyState).Body)
+	if err != nil || esSilent.Req != 0 {
+		t.Fatalf("silent present push ECONOMY_STATE = (%+v, %v)", esSilent, err)
+	}
+	silentOwned, err := economy.DecompressExact(esSilent.OwnedZ, economy.OwnedSize)
+	if err != nil || !bytes.Equal(silentOwned, economy.DefaultOwned()) {
+		t.Fatalf("silent present altered OwnedZ (err=%v)", err)
+	}
+
+	// 8. Non-present promo ID (holiday-2026) and unknown promo ID refused with StatusInvalid.
+	seq = cDev.send(wire.TypePromoPresentClaim, wire.PromoPresentClaim{Id: "holiday-2026", OwnedZ: nil}.Marshal())
+	if stCode := ack(t, cDev.next(), seq); stCode != StatusInvalid {
+		t.Fatalf("non-present promo PROMO_PRESENT_CLAIM status = %d, want %d", stCode, StatusInvalid)
+	}
+	seq = cDev.send(wire.TypePromoPresentClaim, wire.PromoPresentClaim{Id: "unknown-promo", OwnedZ: nil}.Marshal())
+	if stCode := ack(t, cDev.next(), seq); stCode != StatusInvalid {
+		t.Fatalf("unknown promo PROMO_PRESENT_CLAIM status = %d, want %d", stCode, StatusInvalid)
+	}
+}
+
+func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
+	eng, err := promos.New(200, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Promos = eng
+		c.Rooms.Cap = 4
+	})
+	a := se.signIn("KASUMI", 0x51, signOpt{})
+	b := se.signIn("HAYATE", 0x52, signOpt{})
+
+	// 1. Invalid rpo_alpha152 value on ROOM_CREATE is refused and counted under room_create_refused_alpha152.
+	sidBad := [8]byte{'B', 'A', 'D', 'A', 'L', 'P', 'H', 'A'}
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{
+		Sid: sidBad, PublicSlots: 2, PrivateSlots: 0,
+		Record: encodeTestRecord(t, map[string]string{"rpo_alpha152": "2"}),
+	}.Marshal())
+	if rc, err := wire.UnmarshalRoomCreated(a.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusRefused {
+		t.Fatalf("bad rpo_alpha152 ROOM_CREATED = (%+v, %v), want StatusRefused", rc, err)
+	}
+	if got := se.log.get("room_create_refused_alpha152"); got != 1 {
+		t.Fatalf("room_create_refused_alpha152 = %d, want 1", got)
+	}
+
+	// 2. Non-Alpha room refuses TypeMatchStartEx with MatchStartFlagUnrankedAlpha (StatusInvalid).
+	sidNorm := [8]byte{'N', 'O', 'R', 'M', 1, 2, 3, 4}
+	a.create(sidNorm)
+	if rj := b.join(sidNorm); rj.Status != 0 {
+		t.Fatalf("B join sidNorm: %+v", rj)
+	}
+	members(t, a.next())
+
+	msExAlpha := wire.MatchStartEx{
+		Sid:      sidNorm,
+		MatchSeq: 1,
+		Track:    1,
+		Mode:     matches.ModeSingle,
+		Rounds:   2,
+		TeamA:    []uint64{a.w.Xuid},
+		TeamB:    []uint64{b.w.Xuid},
+		Flags:    wire.MatchStartFlagUnrankedAlpha,
+	}
+	seq = a.send(wire.TypeMatchStartEx, msExAlpha.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusInvalid {
+		t.Fatalf("MATCH_START_EX(unrankedAlpha) in non-Alpha room status = %d, want %d", st, StatusInvalid)
+	}
+	if got := se.log.get("match_start_refused"); got != 1 {
+		t.Fatalf("match_start_refused = %d, want 1", got)
+	}
+
+	// Non-Alpha room DOES accept TypeMatchStartEx with Flags==0 (ranked match).
+	msExRanked := msExAlpha
+	msExRanked.MatchSeq = 2
+	msExRanked.Flags = 0
+	seq = a.send(wire.TypeMatchStartEx, msExRanked.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A MATCH_START_EX(Flags=0) in non-Alpha room status = %d, want 0", st)
+	}
+	seq = b.send(wire.TypeMatchStartEx, msExRanked.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B MATCH_START_EX(Flags=0) in non-Alpha room status = %d, want 0", st)
+	}
+	seq = a.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidNorm, MatchSeq: 2, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, a.next(), seq)
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidNorm, MatchSeq: 2, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, b.next(), seq)
+	if rA, err := wire.UnmarshalMatchSettled(a.expect(wire.TypeMatchSettled).Body); err != nil || rA.GpDelta != 100 || rA.CashDelta != 200 {
+		t.Fatalf("A ranked MATCH_START_EX(Flags=0) = (%+v, %v), want GpDelta=100 CashDelta=200", rA, err)
+	}
+	if rB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body); err != nil || rB.GpDelta != -100 || rB.CashDelta != 100 {
+		t.Fatalf("B ranked MATCH_START_EX(Flags=0) = (%+v, %v), want GpDelta=-100 CashDelta=100", rB, err)
+	}
+
+	// Clean up sidNorm.
+	seq = b.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sidNorm}.Marshal())
+	ack(t, b.next(), seq)
+	members(t, a.next())
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidNorm}.Marshal())
+	ack(t, a.next(), seq)
+
+	// 3. Alpha-152 room accepts TypeMatchStartEx(MatchStartFlagUnrankedAlpha) and settles GpDelta=0, CashDelta>0.
+	// Note: A currently has 10100 GP, streak 1, cash 10200; B has 9900 GP, streak 0, cash 10100.
+	// Win delta for A vs B (10100 vs 9900, 2 rounds, streak 1) = 100 base + 0 upset + 10 streak = 110 -> 200% cash = 220.
+	// Win delta for B vs A (9900 vs 10100, 2 rounds, streak 0) = 100 base + 8 upset = 108 -> loss base 54 -> 200% cash = 108.
+	sidAlpha := [8]byte{'A', 'L', 'P', 'H', 'A', 1, 5, 2}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{
+		Sid: sidAlpha, PublicSlots: 4, PrivateSlots: 0,
+		Record: encodeTestRecord(t, map[string]string{"rpo_alpha152": "1"}),
+	}.Marshal())
+	members(t, a.next())
+	if rc, err := wire.UnmarshalRoomCreated(a.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != StatusOk {
+		t.Fatalf("alpha ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+	if rj := b.join(sidAlpha); rj.Status != 0 {
+		t.Fatalf("B join sidAlpha: %+v", rj)
+	}
+	members(t, a.next())
+
+	msExAlpha.Sid = sidAlpha
+	msExAlpha.MatchSeq = 10
+	seq = a.send(wire.TypeMatchStartEx, msExAlpha.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A MATCH_START_EX status = %d, want 0", st)
+	}
+	msExAlphaB := msExAlpha
+	msExAlphaB.MatchSeq = 20
+	seq = b.send(wire.TypeMatchStartEx, msExAlphaB.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B MATCH_START_EX status = %d, want 0", st)
+	}
+	seq = a.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidAlpha, MatchSeq: 10, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, a.next(), seq)
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidAlpha, MatchSeq: 20, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, b.next(), seq)
+
+	settledA, err := wire.UnmarshalMatchSettled(a.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledA.Status != wire.MatchStatusSettled || settledA.NewGp != 10100 || settledA.GpDelta != 0 || settledA.CashDelta != 220 || settledA.NewCash != 10420 {
+		t.Fatalf("A alpha MATCH_SETTLED = (%+v, %v), want GP=10100 GpDelta=0 CashDelta=220 NewCash=10420", settledA, err)
+	}
+	settledB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledB.Status != wire.MatchStatusSettled || settledB.NewGp != 9900 || settledB.GpDelta != 0 || settledB.CashDelta != 108 || settledB.NewCash != 10208 {
+		t.Fatalf("B alpha MATCH_SETTLED = (%+v, %v), want GP=9900 GpDelta=0 CashDelta=108 NewCash=10208", settledB, err)
+	}
+	inspA, err := se.st.InspectPlayer(a.w.Number)
+	if err != nil || inspA.Gp0f != 10100 || inspA.WinStreak0f != 1 || inspA.ZackCash != 10420 {
+		t.Fatalf("store A after alpha = (%+v, %v)", inspA, err)
+	}
+
+	// 4. Sticky-OR end-to-end: A sends legacy MATCH_START (70), B sends MATCH_START_EX (100) with unrankedAlpha -> unranked.
+	msLegacy := wire.MatchStart{
+		Sid: sidAlpha, MatchSeq: 11, Track: 1, Mode: matches.ModeSingle, Rounds: 2,
+		TeamA: []uint64{a.w.Xuid}, TeamB: []uint64{b.w.Xuid},
+	}
+	seq = a.send(wire.TypeMatchStart, msLegacy.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A legacy MATCH_START status = %d", st)
+	}
+	msExAlphaB.MatchSeq = 21
+	seq = b.send(wire.TypeMatchStartEx, msExAlphaB.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B sticky-OR MATCH_START_EX status = %d", st)
+	}
+	seq = a.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidAlpha, MatchSeq: 11, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, a.next(), seq)
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidAlpha, MatchSeq: 21, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, b.next(), seq)
+
+	settledA2, err := wire.UnmarshalMatchSettled(a.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledA2.GpDelta != 0 || settledA2.CashDelta != 220 || settledA2.NewCash != 10640 {
+		t.Fatalf("A sticky-OR MATCH_SETTLED = (%+v, %v)", settledA2, err)
+	}
+	settledB2, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledB2.GpDelta != 0 || settledB2.CashDelta != 108 || settledB2.NewCash != 10316 {
+		t.Fatalf("B sticky-OR MATCH_SETTLED = (%+v, %v)", settledB2, err)
 	}
 }
 

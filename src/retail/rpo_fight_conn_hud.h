@@ -8,7 +8,14 @@
 
 namespace doa4::rpo::fight_conn_hud {
 
-inline constexpr uint32_t kHudStaleMs = 200;
+// Safety-net TTL for fight HUD snapshots (5 s). Normal scene exits, online pause menu, replays, and room
+// leaves call Clear() immediately on the very next frame head, so this TTL only exists as a backstop while
+// keeping icons solid through multi-second online lag/stall freezes.
+inline constexpr uint32_t kHudStaleMs = 5000;
+// Consecutive empty live publishes required before hiding a previously visible slot during an active unpaused
+// fight (~67 ms at 60 Hz). Absorbs transient 1-3 frame capture misses (e.g. Tag swap transitions) without
+// delaying explicit Clear() calls (pause menu / leaving fight / offline), which still clear immediately.
+inline constexpr uint8_t kHideDebounceFrames = 4;
 inline constexpr uint8_t kConnUnknown = 0;
 inline constexpr uint8_t kConnWired = 1;
 inline constexpr uint8_t kConnWifi = 2;
@@ -87,8 +94,13 @@ struct FrameInput {
 Snapshot ComputeFightConnSlots(const FrameInput& in);
 
 // Thread-safe fight HUD snapshot published by rpo_fight_conn_hud_hooks.cpp and polled by NetOverlay.
-// Entries older than kHudStaleMs (200 ms) expire automatically to an empty Snapshot{}.
+// - Publish() updates visible slots immediately and debounces hidden slots for kHideDebounceFrames consecutive
+//   misses so transient in-fight glitches never blink the icons.
+// - Touch() refreshes the timestamp without mutating slots (used on rollback discard ticks and active fight frames).
+// - Clear() hides all slots immediately (used when leaving kSceneFight, opening the online pause menu, or offline).
+// - Entries older than kHudStaleMs expire automatically to an empty Snapshot{}.
 void Publish(const Snapshot& snap, uint64_t now_ms);
+void Touch(uint64_t now_ms);
 Snapshot Published(uint64_t now_ms);
 void Clear();
 

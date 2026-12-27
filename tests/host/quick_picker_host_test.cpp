@@ -1,5 +1,5 @@
 // Host test of the in-room quick "Change Character" picker pure logic (src/doa4_quick_picker.h/.cpp, Task 6):
-// costume count parity + custom catalogs (> 17, capped at 255, Alpha-152 excluded), uniform 23-character RANDOM with
+// costume count parity + custom catalogs (> 17, capped at 255, Alpha-152 only when the room has her), uniform 23-character RANDOM with
 // custom costumes, DOA2U second-list & underwear button state machine, Reset, DrawerWindow scroll preservation, pad
 // direction decoding, and single-slot COS. 11+ / STYLE label formatting. Synthetic fixtures only (no game data).
 // Prints "PASSED: N checks, 0 failures" (or FAILED) as its last line.
@@ -118,12 +118,21 @@ void TestCostumeCountFor() {
   }
   CHECK(qp::CostumeCountFor(1, f.select, f.max, &huge) == 255u);
 
-  // Non-open characters (Alpha-152, unlisted 24, out-of-range 30) ignore custom catalog and clamp to min(1, max) >= 1.
+  // Non-open characters (Alpha-152 in a room without her, unlisted 24, out-of-range 30) ignore custom catalog and clamp to
+  // min(1, max) >= 1.
   cat::Catalog alpha_cat{};
   alpha_cat.entries.push_back(MakeAppended(gate::kAlpha152Char, 1, 10));
   alpha_cat.entries.push_back(MakeAppended(gate::kAlpha152Char, 2, 11));
   alpha_cat.entries.push_back(MakeAppended(24, 3, 12));
   CHECK(qp::CostumeCountFor(gate::kAlpha152Char, f.select, f.max, &alpha_cat) == 1u);
+  CHECK(qp::CostumeCountFor(gate::kAlpha152Char, f.select, f.max, &alpha_cat, false) == 1u);
+  // In a room with her: her retail costume and the two appended ones; without a catalog her retail one.
+  CHECK(qp::CostumeCountFor(gate::kAlpha152Char, f.select, f.max, &alpha_cat, true) == 3u);
+  CHECK(qp::CostumeCountFor(gate::kAlpha152Char, f.select, f.max, nullptr, true) == 1u);
+  // The room's Alpha-152 option changes nobody else.
+  CHECK(qp::CostumeCountFor(5, f.select, f.max, &custom, true) == uint32_t(retail5 + 20));
+  CHECK(qp::CostumeCountFor(24, f.select, f.max, &alpha_cat, true) == 1u);
+  CHECK(qp::CostumeCountFor(30, f.select, f.max, &alpha_cat, true) == 1u);
   CHECK(qp::CostumeCountFor(24, f.select, f.max, &alpha_cat) == 1u);
   CHECK(qp::CostumeCountFor(30, f.select, f.max, &alpha_cat) == 1u);
 

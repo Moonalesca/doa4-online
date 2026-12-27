@@ -353,6 +353,13 @@ enum class KeepAliveCall {
 // thread_start = the calling guest thread's entry point (0: not a guest thread), lr = the call's return address.
 KeepAliveCall ClassifyKeepAlive(KeepAliveFn fn, uint32_t thread_start, uint32_t lr);
 
+// D3D pre-swap vblank pacing ISR callback (sub_8275ACA0): arg packs (interval << 16) | scanline_threshold.
+// While rollback GPU discard is active, overriding arg to interval=0, threshold=100% makes sub_8275ACA0 take
+// its own immediate-present path (clears *(dev->10388+4)=0 and sets dev->15608<=0 under interrupt_mutex_),
+// avoiding leaving a stale dev->15608 countdown armed across bypassed pre-swap waits.
+inline constexpr uint32_t kDiscardSwapPacingArg = 100u;
+uint32_t SwapPacingArgForDiscard(uint32_t raw_arg, bool discarding);
+
 // ---- The save manager's one-shot file thread (the determinism layer's "reader" fix) ----
 // sub_82731790 (called by the save manager) creates the file thread 0x82731758 suspended, keeps its handle at
 // 0x82E476BC, resumes it and returns 1 (-1: the thread could not be created). The thread does one file operation

@@ -1,6 +1,6 @@
 // Alpha-152's model on the character select: the hooks (what they do and why: doa4_alpha_select.h).
 //
-// Four hooks. With the option off (the default: Enable(true) is called only when its bytes are in guest memory at load)
+// Hooks. With the option off (the default: Enable(true) is called only when its bytes are in guest memory at load)
 // each is one flag test in front of, or behind, the game's own function.
 //   sub_82A3DCB0  the game's boot copy of the 24th select cell (a static initialiser, run once before the game's main).
 //                 After it, when the option was applied at load, Random's record is written into that cell
@@ -39,8 +39,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <optional>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -52,17 +54,21 @@
 #include <windows.h>
 #endif
 
+#include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/savestate.h>
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"
+#include "doa4_acc_camera_bridge.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_guest.h"
 #include "doa4_lobby_tv.h"
+#include "doa4_sdk.h"
 #include "doa4_tweaks.h"
 #include "net/np_session.h"
 #include "rollback/rb_announce.h"
@@ -96,6 +102,12 @@ REX_EXTERN(sub_824F10D8);  // gfx_FlushQueuedDrawListArrays
 REX_EXTERN(sub_824F5230);  // scene_TransitionCaptureFrame
 REX_EXTERN(sub_824B2EE0);  // gfx_RenderSplitScreenViewPasses
 REX_EXTERN(sub_824F0F00);  // gfx_BeginFrameTilingAndClearDrawLists
+// Alpha-152 on the lobby TV (doa4_lobby_tv.h).
+REX_EXTERN(sub_8245D538);         // her body pass for one fighter (hooked: the antlers' outline)
+REX_EXTERN(__imp__sub_8245D598);  // whether a fighter is shown and hers
+REX_EXTERN(__imp__sub_8245D628);  // the stage draw's request for it: her gate and the copy of the scene's depth
+REX_EXTERN(__imp__sub_827655C0);  // a colour word as four floats
+REX_EXTERN(__imp__sub_8274FDD8);  // D3DDevice_Resolve
 }
 
 namespace {
@@ -311,6 +323,102 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   }
 }
 
+// ---- Her body on the lobby TV (doa4_lobby_tv.h). Main thread only: the frame renderer. ----
+bool g_in_tv_pass = false;
+bool g_said_tv = false, g_said_tv_not = false;
+
+// Physical guest memory from 0xE0000000 on lies 0x1000 further in host memory than its address says; the textures, the
+// targets and the room's block are there, so everything in this part goes through GuestPtr (Get32 and Put32 do not).
+uint8_t* Host(uint8_t* base, uint32_t address) { return rex::memory::GuestPtr<uint8_t*>(base, address); }
+uint32_t GetAny32(uint8_t* base, uint32_t address) { return rex::memory::load_and_swap<uint32_t>(Host(base, address)); }
+void PutAny32(uint8_t* base, uint32_t address, uint32_t value) {
+  DOA4_RB_ANNOUNCE(Host(base, address), 4);
+  rex::memory::store_and_swap<uint32_t>(Host(base, address), value);
+}
+
+// Memory of her own for the textures that otherwise lie in the room's block; made when she is first watched. 0: none.
+uint32_t AlphaTvMemory(uint8_t* base) {
+  static const uint32_t address = [base]() -> uint32_t {
+    namespace tv = doa4::lobby_tv;
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t made = space ? space->SystemHeapAlloc(tv::kAlphaTvBytes, 0x1000, rex::kernel::kSystemHeapPhysical) : 0u;
+    if (made == 0) return 0;
+    for (uint32_t at = made + 3 * tv::kFilterTextureBytes; at < made + tv::kAlphaTvBytes; at += 4) PutAny32(base, at, tv::kNoiseWord);
+    return made;
+  }();
+  return address;
+}
+
+// D3DDevice_Resolve(device, 0, nullptr, texture, ...) as sub_824F5230 calls it: the TV's picture so far into its texture.
+void ResolveColor(PPCContext& ctx, uint8_t* base, uint32_t texture) {
+  namespace tv = doa4::lobby_tv;
+  GuestFrame frame(ctx, base);
+  const uint32_t color = frame.sp + 112;
+  ctx.r3.u64 = color;
+  ctx.r4.u64 = tv::kClearColorAddr;
+  __imp__sub_827655C0(ctx, base);
+  float clear_depth;
+  GetFloats(base, tv::kClearDepthAddr, &clear_depth, 1);
+  ctx.f1.f64 = double(clear_depth);
+  Put32(base, frame.sp + 92, Get32(base, tv::kClearStencilAddr));
+  Put32(base, frame.sp + 100, 0);
+  ctx.r3.u64 = Get32(base, tv::kDeviceAddr);
+  ctx.r4.u64 = 0;
+  ctx.r5.u64 = 0;
+  ctx.r6.u64 = texture;
+  ctx.r7.u64 = 0;
+  ctx.r8.u64 = 0;
+  ctx.r9.u64 = 0;
+  ctx.r10.u64 = color;
+  __imp__sub_8274FDD8(ctx, base);
+}
+
+// What the frame's end (sub_8245D718) does for a fight: her body for the fighters shown, here onto the TV.
+void DrawAlphaOnTv(PPCContext& ctx, uint8_t* base, uint32_t obj) {
+  namespace tv = doa4::lobby_tv;
+  if (Get32(base, tv::kAlphaGateAddr) == 0) return;
+  const auto get = [base](uint32_t address) { return GetAny32(base, address); };
+  const auto put = [base](uint32_t address, uint32_t value) { PutAny32(base, address, value); };
+  if (tv::AlphaTvReady(get, obj)) {
+    const uint32_t color = get(obj + tv::kColorTargetOffset);
+    const tv::EdramSpan picture = tv::SpanOf(get, color), body = tv::SpanOf(get, get(tv::kBodyColorTargetAddr)),
+                        body_depth = tv::SpanOf(get, get(tv::kBodyDepthTargetAddr));
+    // Her body is first drawn into a small picture of its own. Where that lies over the TV's, it would wipe it. And without
+    // memory of her own she would be drawn into the room's.
+    const bool apart = !tv::Overlap(picture, body) && !tv::Overlap(picture, body_depth);
+    const uint32_t own = tv::AlphaTexturesAsExpected(get) ? AlphaTvMemory(base) : 0u;
+    const bool draw = apart && own != 0;
+    bool& said = draw ? g_said_tv : g_said_tv_not;
+    if (!said) {
+      said = true;
+      const std::string places = std::format("TV {}x{} at tiles {}+{}, her body's picture at {}+{} and {}+{}, her textures at {:#010x}",
+                                             get(obj + tv::kWidthOffset), get(obj + tv::kHeightOffset), picture.first,
+                                             picture.tiles, body.first, body.tiles, body_depth.first, body_depth.tiles, own);
+      if (draw) {
+        REXLOG_INFO("[doa4][ALPHA152] lobby TV: her body is drawn on it ({})", places);
+      } else {
+        REXLOG_WARN("[doa4][ALPHA152] lobby TV: her body is not drawn: {} ({})",
+                    apart ? "no memory for her textures" : "the pictures lie over each other", places);
+      }
+    }
+    if (draw && !rex::savestate::IsGpuDiscardActive()) {
+      const auto saved_r3 = ctx.r3;
+      ResolveColor(ctx, base, tv::AlphaTvTargets<decltype(get), decltype(put)>::CaptureTexture(get, obj));
+      const tv::AlphaTvTargets targets(get, put, obj, own);
+      uint32_t shown = 0;
+      for (uint32_t player = 0; player < 2; ++player) shown += base[as::kPlayers + player * as::kPlayerSize + as::kVisibleOffset] != 0;
+      const uint32_t partner = Get32(base, as::kTagSelector) == 1 ? as::kTagOdd : as::kTagEven;
+      shown += base[partner + as::kTagShownOffset] != 0;
+      Put32(base, tv::kFightersLessOneAddr, shown - 1);
+      for (uint32_t side = 0; side < 3; ++side) {  // does nothing for a side that is not hers
+        ctx.r3.u64 = side;
+        sub_8245D538(ctx, base);
+      }
+      ctx.r3 = saved_r3;
+    }
+  }
+}
+
 // ---- Her aura while her preview slot is empty. Both hooks run on the game's main thread. ----
 struct GuestRW {
   uint8_t* base;
@@ -410,14 +518,12 @@ REX_HOOK_RAW(sub_82A3DCB0) {
 }
 
 REX_HOOK_RAW(sub_824F4E90) {
-  if (g_enabled.load(std::memory_order_relaxed)) {
-    const std::optional<as::Size> screen =
-        as::OpeningScreen(uint32_t(ctx.lr), int32_t(Get32(base, as::kViewport)), int32_t(Get32(base, as::kViewport + 4)),
-                          int32_t(Get32(base, as::kViewport + 8)), int32_t(Get32(base, as::kViewport + 12)));
-    if (screen) {
-      g_screen_w.store(screen->w, std::memory_order_relaxed);
-      g_screen_h.store(screen->h, std::memory_order_relaxed);
-    }
+  const std::optional<as::Size> screen =
+      as::OpeningScreen(uint32_t(ctx.lr), int32_t(Get32(base, as::kViewport)), int32_t(Get32(base, as::kViewport + 4)),
+                        int32_t(Get32(base, as::kViewport + 8)), int32_t(Get32(base, as::kViewport + 12)));
+  if (screen) {
+    g_screen_w.store(screen->w, std::memory_order_relaxed);
+    g_screen_h.store(screen->h, std::memory_order_relaxed);
   }
   // Fix retail's broken single-frame TV pass (case 1 of sub_824F4E90, enabled by sub_823EAE20's
   // 60 fps lobby TV hook). See doa4_lobby_tv.h for why retail's case 1 double-calls BeginTiling.
@@ -454,6 +560,7 @@ REX_HOOK_RAW(sub_824F4E90) {
         void draw_fighters() { sub_82354EB8(ctx, base); }
         void run_effects() { sub_82354F30(ctx, base); }
         void flush_draw_lists() { sub_824F10D8(ctx, base); }
+        void draw_alpha() { DrawAlphaOnTv(ctx, base, obj); }
         void capture_frame() {
           ctx.r3.u64 = obj;
           sub_824F5230(ctx, base);
@@ -469,13 +576,45 @@ REX_HOOK_RAW(sub_824F4E90) {
         }
       } cb{ctx, base, obj};
       const int32_t idle_skip = static_cast<int32_t>(Get32(base, obj + tv::kIdleSkipOffset));
+      g_in_tv_pass = true;
       tv::RunSingleFrameTvPass(cb, idle_skip);
+      g_in_tv_pass = false;
       ctx.lr = saved_lr;
       ctx.r3.u64 = 1u;
       return;
     }
   }
   __imp__sub_824F4E90(ctx, base);
+}
+
+// The stage draw asks for her body at the frame's end (her gate) and for the copy of the scene's depth it needs. In the
+// lobby room only the TV pass may: at the frame's end the picture is the room (doa4_lobby_tv.h).
+REX_HOOK_RAW(sub_8245D628) {
+  namespace tv = doa4::lobby_tv;
+  if (tv::KeepAlphaOffTheRoom(Get32(base, tv::kRoomOnAddr), g_in_tv_pass)) return;
+  // Her pass is set up at its first use, and that writes her noise pictures into the block the room's model lies in now.
+  const uint32_t block = Get32(base, tv::kRoomBlockAddr);
+  const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, [](uint32_t, uint8_t) {}};
+  const bool sets_up = Get32(base, tv::kSetUpAddr) == 0 && doa4::alpha_colours::AlphaInMatch(guest);
+  if (!g_in_tv_pass || block == 0 || !sets_up) {
+    __imp__sub_8245D628(ctx, base);
+    return;
+  }
+  uint8_t* const shared = Host(base, block + tv::kSharedFirst);
+  const std::vector<uint8_t> room(shared, shared + tv::kSharedBytes);
+  __imp__sub_8245D628(ctx, base);
+  DOA4_RB_ANNOUNCE(shared, room.size());
+  std::memcpy(shared, room.data(), room.size());
+}
+
+// Whether a fighter is hers, asked only by her body's pass (sub_8245D538). In the lobby room the TV pass has drawn her; at the
+// frame's end she would be drawn over the room, and into the room's memory.
+REX_HOOK_RAW(sub_8245D598) {
+  if (doa4::lobby_tv::KeepAlphaOffTheRoom(Get32(base, doa4::lobby_tv::kRoomOnAddr), g_in_tv_pass)) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_8245D598(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82783BA8) {
@@ -520,8 +659,11 @@ REX_HOOK_RAW(sub_82378918) {
 // panel loop (lr doa4::kPortraitLoopEndReturn; ruling P15, doa4_doa2u_hooks.cpp's sub_8252B020 wrapper). A guest
 // function takes one hook, so the DOA2U runtime is reached from this one.
 REX_HOOK_RAW(sub_82733A90) {
-  if (uint32_t(ctx.lr) == doa4::kPortraitLoopEndReturn && doa4::doa2u::Active() && doa4::source_portrait_loop_end_hook)
-    doa4::source_portrait_loop_end_hook(ctx, base);
+  if (uint32_t(ctx.lr) == doa4::kPortraitLoopEndReturn) {
+    doa4::acc_camera::LoopEndRestore(ctx, base);
+    if (doa4::doa2u::Active() && doa4::source_portrait_loop_end_hook)
+      doa4::source_portrait_loop_end_hook(ctx, base);
+  }
   if (g_enabled.load(std::memory_order_relaxed)) CheckReleased(base);
   __imp__sub_82733A90(ctx, base);
 }

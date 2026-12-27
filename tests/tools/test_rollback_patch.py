@@ -6,7 +6,7 @@ Every test builds its own generated folder under a temporary root and runs the t
 expect override (ROLLBACK_PATCH_EXPECT), since the real counts are fixed in the tool. The real 90 files are never
 used here; two read-only inputs are: the two header anchors are taken from this checkout's
 generated/default/dead_or_alive_4_init.h by the test's own text rule (not the tool's), and the miss declaration
-is read from the SDK's include/rex/system/savestate.h (REXSDK_DIR, else the sibling folder sdk-rbk).
+is read from the SDK's include/rex/savestate.h (REXSDK_DIR; it must be set, no folder is guessed).
 ROLLBACK_PATCH_ONLY=<text> runs only the tests whose name holds the text.
 """
 import hashlib
@@ -28,7 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 TOOL = os.path.join(REPO, "tools", "rollback_patch.py")
 REAL_HEADER = os.path.join(REPO, "generated", "default", "dead_or_alive_4_pch.h")
-SDK = os.environ.get("REXSDK_DIR") or os.path.join(os.path.dirname(REPO), "sdk-rbk-rx13")
+SDK = os.environ.get("REXSDK_DIR") or ""
 SAVESTATE_H = os.path.join(SDK, "include", "rex", "savestate.h")
 CRLF = "\r\n"
 STAMP = "rollback_patch.stamp"
@@ -441,6 +441,8 @@ def test_d_lone_lf_refuses(root):
 
 def sdk_miss_declaration():
     """savestate.h's two declaration lines, exact (indent included); only the line ending is dropped (the SDK is LF)."""
+    if not os.path.isfile(SAVESTATE_H):
+        raise FileNotFoundError(f"{SAVESTATE_H}: set REXSDK_DIR to the SDK checkout this tree builds with")
     with open(SAVESTATE_H, "rb") as f:
         lines = f.read().decode("latin-1").replace("\r\n", "\n").split("\n")
     k = [n for n, x in enumerate(lines)

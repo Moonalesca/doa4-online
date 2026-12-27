@@ -51,6 +51,7 @@ inline constexpr uint32_t kVisibleOffset = 32;    // u8: the player is shown
 inline constexpr uint32_t kCharacterOffset = 1;   // u8: the charId
 inline constexpr uint32_t kTagOdd = 0x830BC6C0;   // Tag partner record for odd views (view 3 / P4)
 inline constexpr uint32_t kTagEven = 0x830BCEB0;  // Tag partner record for even views (view 2 / P2)
+inline constexpr uint32_t kTagSelector = 0x831A5FC4;  // be32: 1: the partner on the field is kTagOdd's, else kTagEven's
 inline constexpr uint32_t kTagShownOffset = 4;      // u8: the tag partner is shown (sub_8245D598, sub_82354C38)
 inline constexpr uint32_t kTagCharacterOffset = 6;  // u8: the tag partner's charId (sub_8245D598, sub_8241EA78)
 inline constexpr uint32_t kTagHiddenOffset = 85;    // u8: hidden when non-zero (sub_8234F9A8, sub_82354C38)

@@ -7,6 +7,9 @@
 *.log
 logs/
 
+# The recompiled game code: a checkout of a private repository (generated_pin.txt, tools/fetch_generated.py)
+/generated/
+
 # IDE / editor
 .vs/
 .vscode/

@@ -563,6 +563,62 @@ static void BuildMatchOutcomeRows() {
   CHECK(ec::BuildMatchOutcome(255u, false, true, false, false) == 0u);
 }
 
+static void IsAlpha152InBoutRows() {
+  auto make_reader = [](std::vector<std::pair<uint32_t, uint8_t>> entries) {
+    return [entries = std::move(entries)](uint32_t addr) -> uint8_t {
+      for (const auto& [k, v] : entries) {
+        if (k == addr) return v;
+      }
+      return 0u;
+    };
+  };
+
+  // Single bout: checks 0x83033B40 + (0,1)*0x9C + 1 == 16.
+  CHECK(!ec::IsAlpha152InBout(make_reader({{0x83033B41u, 5u}, {0x83033B41u + 0x9Cu, 13u}}), false));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x83033B41u, 16u}, {0x83033B41u + 0x9Cu, 13u}}), false));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x83033B41u, 5u}, {0x83033B41u + 0x9Cu, 16u}}), false));
+  // Tag table entries ignored when is_tag == false.
+  CHECK(!ec::IsAlpha152InBout(make_reader({{0x830AD108u, 16u}}), false));
+
+  // Tag bout: checks 0x830AD108 + (slot & 1)*0x4D + (slot >> 1)*5 == 16 for slot in 0..3.
+  CHECK(!ec::IsAlpha152InBout(make_reader({{0x830AD108u, 5u},
+                                           {0x830AD108u + 0x4Du, 7u},
+                                           {0x830AD108u + 5u, 10u},
+                                           {0x830AD108u + 0x4Du + 5u, 13u}}),
+                              true));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x830AD108u, 16u}}), true));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x830AD108u + 0x4Du, 16u}}), true));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x830AD108u + 5u, 16u}}), true));
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x830AD108u + 0x4Du + 5u, 16u}}), true));
+  // Safety fallback to Single table during Tag.
+  CHECK(ec::IsAlpha152InBout(make_reader({{0x83033B41u + 0x9Cu, 16u}}), true));
+  // Null base pointer returns false safely.
+  CHECK(!ec::IsAlpha152InBout(static_cast<const uint8_t*>(nullptr), false));
+  CHECK(!ec::IsAlpha152InBout(static_cast<const uint8_t*>(nullptr), true));
+}
+
+static void PostMatchCashAndDisplayHelpers() {
+  // Win uses gp_delta directly regardless of win_delta / completed_loss.
+  CHECK(ec::ComputePredictedPostMatchCashBase(130, 100, false) == 130);
+  CHECK(ec::ComputePredictedPostMatchCashBase(50, 0, true) == 50);
+  // Completed loss (including when GP was already 0 so gp_delta == 0) earns 0.5x win_delta.
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 100, true) == 50);
+  CHECK(ec::ComputePredictedPostMatchCashBase(0, 130, true) == 65);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 135, true) == 67);
+  // Draw / forfeit / spectator / non-positive win_delta earn 0.
+  CHECK(ec::ComputePredictedPostMatchCashBase(0, 100, false) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 100, false) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 0, true) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, -50, true) == 0);
+
+  // ClampDisplayGp clamps negative values to 0 and huge values to INT32_MAX.
+  CHECK(ec::ClampDisplayGp(-500) == 0);
+  CHECK(ec::ClampDisplayGp(0) == 0);
+  CHECK(ec::ClampDisplayGp(10500) == 10500);
+  CHECK(ec::ClampDisplayGp(static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 999ll) ==
+        std::numeric_limits<int32_t>::max());
+}
+
 int main() {
   Constants();
   DefaultBlobsMatch824BB948();
@@ -573,6 +629,8 @@ int main() {
   PurchaseSnapshotAndRestoreRows();
   LobbyHelpers();
   BuildMatchOutcomeRows();
+  IsAlpha152InBoutRows();
+  PostMatchCashAndDisplayHelpers();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

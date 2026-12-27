@@ -5,9 +5,9 @@
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
-**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies with **rollback netcode**, leaderboards, and Zack's Shop with **Windows–Linux cross-play**, alongside optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
+**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies with **rollback netcode**, leaderboards, and **Windows–Linux cross-play**, alongside a **live frame data display**, **playable Alpha-152**, **all stages unlocked for Tag mode**, optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
 
-> **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA), *DOA2U* (NTSC), or *DOA3* (Japan) discs. This project is currently in **alpha (`0.4.38`)** — see [Known issues](#known-issues).
+> **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA), *DOA2U* (NTSC), or *DOA3* (Japan) discs. This project is currently in **alpha** — see [Known issues](#known-issues).
 
 Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp) and published at [Dwreckgg/doa4-online](https://github.com/Dwreckgg/doa4-online). Contributors looking to build from source should see [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -60,7 +60,7 @@ No building required — just download, extract, and point the game at your disc
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
 
    - **DOA4 files:** Pick your *Dead or Alive 4* `.iso` (extracted to `game/` beside the executable by default) or an already extracted folder.
-   - **Optional — DOAX2 swimsuits:** Pick your **USA** *DOAX2* `.iso` or folder to build all 58 swimsuits locally in a few seconds (~535 MB in `user/doax2_suits`), or skip and import later from **Esc -> Extras**.
+   - **Optional — DOAX2 swimsuits:** Pick your **USA** *DOAX2* `.iso` or folder to build all 367 swimsuits locally (~240 MB in `user/doax2_suits` on Windows, ~560 MB on Linux), or skip and import later from **Esc -> Extras**.
    - **Optional — DOA2U costumes (Windows):** Pick your **NTSC** *DOA2U* `.iso` or folder to import in the background (~1–2 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
    - **Optional — DOA3 costumes (Windows):** Pick your **Japan edition** *Dead or Alive 3* `.iso` or folder to import in the background (~3 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
 4. **Play online.** Select **DOA ONLINE** from the in-game **MODE SELECT** menu to join or create a public lobby — no Xbox account or port forwarding needed. Set your gamertag anytime in **Esc -> Online**.
@@ -90,12 +90,12 @@ All retail DOA ONLINE room modes are playable:
 
 ### Costumes & stages online
 
-- **Full retail unlocks in rooms:** Every retail fighter (except Alpha-152, who stays offline/private-only), retail costume, and retail stage is automatically unlocked inside DOA ONLINE rooms without modifying your local save.
+- **Full retail unlocks in rooms:** Every retail fighter (Alpha-152 only in lobbies created with **Alpha-152: Yes**), retail costume, and retail stage is automatically unlocked inside DOA ONLINE rooms without modifying your local save.
 - **Custom costumes work online:** Across every room mode and for spectators, you can wear:
-  - **DOAX2 swimsuits** (all 58 suits)
+  - **DOAX2 swimsuits** (all 367 suits)
   - **DOA2U costumes** (including hairstyles, underwear variants, and accessories)
   - **DOA3 costumes** (including hairstyle variants)
-  - **Spartan-458 Custom Costumes** (COS. 8–11)
+  - **Spartan-458 Custom Costumes** (COS. 8–15, with the four Christmas costumes)
   - **Extras costumes** (Helena's opera dress, Kokoro's kimonos, Christie's cutscene costume)
   - The **`RANDOM` costume slot** at the end of each character's list
 - **Automatic catalog sync:** Players exchange compact costume catalogs when joining a room. Anyone who owns the same custom costume sees it regardless of install order; players without it seamlessly see **COS. 1** with no desyncs.
@@ -108,12 +108,12 @@ All retail DOA ONLINE room modes are playable:
 
 ### Ranks & leaderboards
 
-- Every match in a public DOA ONLINE lobby is **ranked** (separate Single and Tag GP tracks).
+- Every match in a public DOA ONLINE lobby is **ranked** (separate Single and Tag GP tracks), except matches with **Alpha-152** in them: those give Zack Cash but no GP, win streak, or leaderboard entry.
 - **World Ranking** boards sync automatically, including **Time Attack**, **Survival**, **Time Attack Tag — All Stages**, **World Strength**, and **World Popularity**.
 
 ### Input delay & ping
 
-- **Input delay (Esc -> Online):** Choose **Auto** (recommended) or **Manual** (**1–8 frames**). In DOA ONLINE rooms, **Auto** automatically tunes for rollback when rollback is active, and uses jitter-aware p90 RTT tracking (**1–10 frames**, down to **1 frame** on low-ping `<= 25 ms` links) in delay-based matches.
+- **Input delay (Esc -> Online):** Choose **Auto** (recommended) or **Manual** (**1–8 frames**). In DOA ONLINE rooms, **Auto** automatically tunes for rollback when rollback is active (**0 frames** only on a steady ping up to about **30 ms**, **1 frame** or more above it), and uses jitter-aware p90 RTT tracking (**1–10 frames**, down to **1 frame** on low-ping `<= 25 ms` links) in delay-based matches.
   - When the room host fights on Manual, their delay is used; when the host spectates, Auto is used unless all active fighters set a lower Manual delay.
 - **Live ping & rollback readout:** **Esc -> Online -> Current Connections** lists each room member's live ping and Auto delay. Toggle the compact in-match HUD with **F9** (shows Ping, Input Delay, and a live `Rollback X/8f` readout when rollback is active).
 
@@ -140,13 +140,13 @@ For unranked 2-player direct matches outside the public server (where **Alpha-15
 
 ## PC features & enhancements
 
-- **Unlocked frame rate (120 / 240 / Unlocked FPS — experimental):** Select under **Esc -> Game -> Frame rate** (requires VSync off and a restart). Uses predicted presentation during live fights at 1x–3x render scale, automatically adapting to GPU headroom and stepping down cleanly to 60 FPS in menus, intros/outros, KO slow-motion, Free Camera, 4x scale, or DOA ONLINE rooms.
+- **Unlocked frame rate (120 / 240 / Unlocked FPS — experimental):** Select under **Esc -> Game -> Frame rate** (needs a restart; VSync has no effect at these rates). Uses predicted presentation during live fights at 1x–3x render scale, automatically adapting to GPU headroom and stepping down cleanly to 60 FPS in menus, intros/outros, KO slow-motion, Free Camera, 4x scale, or DOA ONLINE rooms.
 - **Free Camera (`F1` or `L3 + R3`, offline only):** Full 3D noclip fly camera through walls, floors, and stage tiers with pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x`–`2x` speed tiers (`D-Pad Left/Right` or `-`/`=`), `4x` boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), 2D HUD toggle (`L3` / `U`), controls HUD toggle (`B` / `H`), look sensitivity slider, and remappable bindings under **Esc -> Controls -> Free Camera**.
 - **Live hitbox & hurtbox overlay (`F10`):** Toggleable local-only 3D overlay (red = active hitbox, yellow = hurtbox) that hides automatically on menus and pause screens and is never visible to other players online.
 - **Live frame data display (`F2`):** Toggleable local-only HUD (**Off / Simple / Detailed**) with optional **3D fighter tint** showing real-time startup, frame advantage, move properties, and spacing in any mode ([details below](#live-frame-data-display)).
 - **Alternate stage tier starting points:** Press **Up/Down** on Stage Select to start directly on lower tiers: *Seaside Market – Beach*, *Ninja Hideout – Cavern*, and *Temple – Basement* (works offline and online, with dedicated lower-tier camera previews and Sparring reset support).
 - **Time Attack (Tag) — All Stages:** Choose between retail stages or all 16 stages when entering Tag Time Attack, complete with separate offline personal-best records and dedicated online World Ranking boards (toggle with **Y**).
-- **`RANDOM` costume slot & costume set filter:** Switch between **ALL**, **DOA2U**, **DOA3**, **DOA4**, and **DOAX2** costume sets on Character Select (with per-character, per-set cursor memory). The **`RANDOM`** slot at the end of each list rolls from the active set (or all unlocked/installed costumes on **ALL**) and automatically re-rolls on offline Versus rematches.
+- **`RANDOM` costume slot & costume set filter:** Switch between **ALL**, **DOA2U**, **DOA3**, **DOA4**, **DOAX2**, and **CUSTOM** costume sets on Character Select (it remembers your place in each set until you move to another character). Inside a set the numbers start at COS. 1 again; the COS. numbers in this README are those of **ALL**. The **`RANDOM`** slot at the end of each list rolls from the active set (or all unlocked/installed costumes on **ALL**) and automatically re-rolls on offline Versus rematches.
 
 ### Live frame data display
 
@@ -184,14 +184,15 @@ Press **`F2`** anytime to cycle **Off -> Simple -> Detailed -> Off**, or configu
 
 ### DOAX2 swimsuits
 
-Build **58 swimsuits** from *Dead or Alive Xtreme 2* locally from your own disc. They appear after each character's regular and extra costumes and work both **offline** and in **DOA ONLINE** rooms.
+Build **367 swimsuits** (grouped into 113 colour-variant slots) from *Dead or Alive Xtreme 2* locally from your own disc. They appear after each character's regular and extra costumes and work both **offline** and in **DOA ONLINE** rooms.
 
 ![Ayane and Kasumi in two DOAX2 swimsuits on Seaside Market](docs/images/doax2-swimsuits.jpg)
 
 - **Required disc:** Your own **USA** copy of *DOAX2* (`.iso` or extracted folder), paired with *DOA4* Rev 1 files.
 - **How to import:** Offered during first-run setup, or anytime via **Esc -> Extras -> Import DOAX2 swimsuits...** (**Import again...** to refresh).
-- **Time & space:** ~6 seconds on a modern multi-core PC (~17s single-threaded); writes ~535 MB to `user/doax2_suits` (needs ~600 MB free). Restart when prompted (**Restart now**).
+- **Time & space:** ~30–60 seconds on a modern multi-core PC; writes ~230 MB to `user/doax2_suits` on Windows (~560 MB on Linux or on a drive that is not NTFS; needs ~1 GB free). An import made by an older version (~3.4 GB) keeps working; use **Import again...** to shrink it. Restart when prompted (**Restart now**).
 - **Bonus:** Importing unlocks all retail DOA4 costumes for the nine girls who receive swimsuits without altering your save.
+- **Accessories (offline):** After picking a swimsuit, choose hair ornaments, tiaras, glasses, shoes and more in the **HEAD**, **EYES** and **FEET** rows. DOA ONLINE matches show the swimsuits without them. Turn the picker off under **Esc -> Extras -> DOAX2 swimsuit accessories**.
 - **Online:** Works in both **DOA ONLINE** (automatic per-player catalog sync; players without a suit see **COS. 1**) and private lobby-code sessions (best when both players use the same importer version).
 
 ### DOA2U costumes
@@ -200,7 +201,7 @@ Build the costumes of *Dead or Alive 2 Ultimate* (including hairstyles, underwea
 
 - **Required disc & platform:** Your own **NTSC** *DOA2U* `.iso` or extracted folder (PAL is not supported; folder path must use ASCII letters). **Windows only** for now.
 - **How to import:** Offered during first-run setup or anytime via **Esc -> Extras -> Import DOA2U (NTSC) costumes...**. Runs in the background while you play; click **Restart now** when finished.
-- **One-time importer download:** The first DOA2U or DOA3 import automatically downloads and SHA-256-verifies the shared `DOA2U-importer-<id>.zip` (~171 MB download, unpacked into `doa2u/` beside the exe) from GitHub Releases. If the download fails, you can retry or manually extract `doa2u/` from the release page beside `dead_or_alive_4.exe`.
+- **One-time importer download:** The first DOA2U or DOA3 import automatically downloads and SHA-256-verifies the shared `DOA2U-importer-<id>.zip` (~31 MB download on Windows, ~55 MB on Linux, unpacked into `doa2u/` beside the exe) from GitHub Releases. If the download fails, you can retry or manually extract `doa2u/` from the release page beside `dead_or_alive_4.exe`.
 - **Time & space:** Cold import takes **~1 min 40 sec** on a fast PC (longer on slower CPUs); warm re-imports take **~6 seconds**. Needs ~3 GB free in `user/` while working (+~4.2 GB temporarily if extracting from an `.iso`). Output goes to `user/costumes/doa2u`.
 - **Thanks to cambion0685 (Discord)**, whose DOA2U model editor and conversion engine powers this feature (see [Credits](#credits)).
 
@@ -212,15 +213,35 @@ Build the costumes of *Dead or Alive 3* (including hairstyle variants, shadows, 
 - **How to import:** Offered during first-run setup or anytime via **Esc -> Extras -> Import DOA3 (Japan) costumes...**. Runs in the background while you play; click **Restart now** when finished.
 - **Shared importer bundle:** Uses the same one-time `DOA2U-importer-<id>.zip` bundle as DOA2U (downloaded and SHA-256-verified automatically if you haven't already imported DOA2U).
 - **Time & space:** Cold import takes **~3 minutes** on a fast PC (longer on slower CPUs); warm re-imports finish in a few seconds. Output goes to `user/costumes/doa3`.
-- **Character Select filter:** Use **Left / Right** on the costume-set box in the upper right of the character portrait to switch between **ALL**, **DOA2U**, **DOA3**, **DOA4**, and **DOAX2** sets, with cursor memory per character and set-scoped **RANDOM**.
+- **Character Select filter:** Use **Left / Right** on the costume-set box in the upper right of the character portrait to switch between the sets **ALL**, **DOA2U**, **DOA3**, **DOA4**, **DOAX2**, and **CUSTOM**. **CUSTOM** holds Alpha-152's and Spartan-458's extra colours, the Christmas costumes, and costume packs of your own. Until you move to another character, the game remembers the costume you were on in each set. **RANDOM** picks from the set you are in.
 
 ### Custom Costumes
 
-Alpha-152 and Spartan-458 include extra colour variants built locally on first launch (~1 second, ~94 MB in `user/colour_costumes`):
-- **Alpha-152** *(requires **Alpha-152 playable** in Extras; offline & private matches only)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
+Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costumes, built locally on first launch (~1.5 seconds, ~193 MB in `user/colour_costumes`). They need no import: the game makes them from your own DOA4 files and art that comes with the program.
+
+**Extra colours**
+
+- **Alpha-152** *(offline and in private matches with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
 - **Spartan-458** *(works offline, in DOA ONLINE, and in private matches)*: COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange, COS. 11 Halo 2 cyan.
 
-Turn off all non-retail custom costumes offline with **Esc -> Extras -> Vanilla DoA4 content only**.
+**Christmas costumes**
+
+- **Spartan-458** *(offline and in DOA ONLINE)*:
+  - COS. 12 **Santa:** a hat that swings, a candy cane on her thigh, and presents on her back. The presents fall off one or two at a time, only from blows that knock her over (light blows never take one), and are back at the next match.
+  - COS. 13 **Christmas Tree:** a star on her head. Her taunt switches the lights on instead of cloaking her, for as long as the cloak would last.
+  - COS. 14 **Ugly Sweater**
+  - COS. 15 **Nutcracker**
+- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*, each with its own smoke and kick trail:
+  - COS. 7 **Santa** (with a hat that swings)
+  - COS. 8 **Candy Cane**
+  - COS. 9 **Evergreen**
+  - COS. 10 **Snow Queen**
+  - COS. 11 **Tree Lights:** she changes colour by herself, and her smoke and kick trail follow.
+  - COS. 12 **Rudolph:** antlers, a red nose and brown bells.
+
+In a DOA ONLINE room, a player who is missing the costume's file sees the character's plain costume instead.
+
+Turn off all non-retail custom costumes offline with **Esc -> Extras -> Vanilla DoA4 content only**. If you imported from several games, **Hide duplicate imported costumes** below it shows an outfit they share only once (DOA4 > DOAX2 > DOA2U > DOA3).
 
 ---
 
@@ -237,7 +258,7 @@ Press **Esc** (or the **Xbox / PS** controller button) anytime to open the overl
 | **Game** | **General** (**Language** [8 languages], **Skip intro at start-up**, **Discord Rich Presence**, **Offline player name**, **Easy mode** [offline], **Show hitboxes / hurtboxes** `F10`, **Frame data display** `F2` [Off / Simple / Detailed] & **3D fighter tint**), **Audio** (**Volume** 0–200%, **Slow the sound with the game**, **Speakers** Automatic / Stereo / 5.1), **Video** (**Display mode**, **VSync**, **Output size**, **Show FPS** `F7`, **Render scale** x1 720p to x5 3600p, **Frame rate** 60 / 120 / 240 / Unlocked, **Anti-aliasing**, **Texture filtering**, **Batch GPU uploads** [on by default; follows your own setting in DOA ONLINE lobbies]), and **Files and saves** (**Game files** & **Save data** folders + **Move files into game folder...**). |
 | **Controls** | Per-slot **Controller remapping** (P1–P4, requires default SDL backend) & **Vibration** toggle, **Keyboard as controller** (P1–P4 + remappable keys; `Enter` is Start), **Free Camera** enable/sensitivity/bindings, and the **Hotkeys** table (rebindable with automatic conflict swapping; `Open / close this menu` always keeps a key). |
 | **Photo** | **F12** clean frame capture (no overlays), **Format** (PNG monitor size, PNG full render size, JPG full render size), **Folder** (default `Pictures/DOA4`), and **In-game snapshots** auto-copy (saves a full-quality copy whenever you save to DOA4's in-game Album). |
-| **Extras** | **Vanilla DoA4 content only** toggle (restart), **Unlocks** (characters, costumes, voices, stages, or everything — auto-backs up your save first) & **Wipe unlocks...**, **Game tweaks** (*All stages in Tag battle*, *Hidden characters in multiplayer select*, *Alpha-152 playable* [restart]), **Extra costumes** (*Helena's opera dress*, *Kokoro's kimonos*, *Christie's cutscene costume* — with reflections/shadows after restart), **Physics** (`Age:` 1–99; 18 = retail), and the **DOAX2**, **DOA2U (NTSC)**, and **DOA3 (Japan)** importers. |
+| **Extras** | **Vanilla DoA4 content only** toggle (restart), **Hide duplicate imported costumes** toggle (restart), **Unlocks** (characters, costumes, voices, stages, or everything — auto-backs up your save first) & **Wipe unlocks...**, **Game tweaks** (*All stages in Tag battle*, *Hidden characters in multiplayer select*, *Alpha-152 playable* [restart]), **Extra costumes** (*Helena's opera dress*, *Kokoro's kimonos*, *Christie's cutscene costume* — with reflections/shadows after restart), **Physics** (`Age:` 1–99; 18 = retail), and the **DOAX2**, **DOA2U (NTSC)**, and **DOA3 (Japan)** importers. |
 | **Online** | **DOA ONLINE** status, **Gamertag**, **Current Connections** (room pings & Auto delay), **Private Match 1v1 Netplay** Host / Join / Rollback *(experimental, Windows)* / Strict router? controls, **Input delay** (Auto / Manual 1–8), **Show ping and input delay** (`F9`), **Check for Updates**, **Read release notes**, **Start-up update notice**, and **Open session logs**. |
 | **Achievements** | View all ReXGlue SDK achievements, unlock progress, gamerscore, icons, and descriptions directly inside the Esc menu. |
 
@@ -349,7 +370,7 @@ Native Linux x86-64 builds (`DOA4-alpha-v...-Linux-x64.tar.gz`) ship with every 
 | Game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` (and any `.dll.old`) back, or extract the latest release archive over the folder. |
 | Setup screen keeps reappearing | `dead_or_alive_4.toml` couldn't be written (check `logs/`), or the game folder moved. |
 | *"This folder holds an unfinished extraction"* | An earlier extraction was interrupted. Delete that folder and extract again. |
-| DOAX2 import refused | Use the **USA** DOAX2 disc/folder with **USA/Europe Rev 1** DOA4 files, ~600 MB free space, and write permissions in `user/`. |
+| DOAX2 import refused | Use the **USA** DOAX2 disc/folder with **USA/Europe Rev 1** DOA4 files, ~1 GB free space, and write permissions in `user/`. |
 | DOAX2 suits missing or mismatched online | Check `logs/`. If imported on an older version, run **Extras -> Import again...** and restart. |
 | Slowdown on older/integrated GPU | Try **Esc -> Game -> Performance -> Batch GPU uploads** (may draw moving hair/cloth 1 frame late occasionally). |
 | Private match: *"older release"* / *"self-built exe"* | Both players need the exact same official release — run **Check for Updates** and restart. |
@@ -375,7 +396,6 @@ Native Linux x86-64 builds (`DOA4-alpha-v...-Linux-x64.tar.gz`) ship with every 
 ## Roadmap
 
 Planned (no dates):
-- **Alpha-152 playable in DOA ONLINE lobby matches**.
 - **Jukebox mode** and **song import from other DOA games**.
 
 ---

@@ -71,8 +71,15 @@ bool RetailMaxCaptured();
 // The hooks' read of the captured table (an addition to the plan's interface): nullptr when none was captured.
 const RetailMax* CapturedRetailMax();
 
-void OnRoomEntered();
+void OnRoomEntered(bool alpha152 = false);
 void OnRoomLeft();
+bool RoomAlpha152();
+// Optional callback invoked on room entry/leave with (in_room, alpha152) to synchronize dynamic per-room
+// Alpha-152 runtime state (select switch, camera offsets, select model/aura hooks) without mutating offline cvars.
+void SetRoomAlphaCallback(std::function<void(bool in_room, bool alpha152)> cb);
+// Optional callback invoked when a DOA ONLINE room is entered (used by accessory state clearing without
+// coupling rpo_costume_gate to accessory modules in host test links).
+void SetRoomEnterCallback(void (*callback)());
 // True while the game is inside a DOA ONLINE room (from FinishCreate/FinishJoin until leave/delete/UndeliveredCreate).
 bool InRoom();
 // Legacy alias for InRoom() kept for existing callers/tests.
@@ -147,13 +154,14 @@ std::optional<RetailSelect> CaptureRetailSelect(std::span<const uint8_t> cells23
 void SetRetailSelect(std::optional<RetailSelect> select);
 const RetailSelect* CapturedRetailSelect();  // nullptr when none
 
-// True for a charId some cell holds (byte 0, below 25), except kAlpha152Char.
-bool FixedOpen(uint8_t character, const RetailSelect& s);
+// True for a charId some cell holds (byte 0, below 25), except kAlpha152Char unless include_alpha152 is true.
+bool FixedOpen(uint8_t character, const RetailSelect& s, bool include_alpha152 = false);
 // Open: max.by_character[c]; not open: min(1, max); c >= max.count: 0.
-uint8_t FixedCount(uint8_t character, const RetailSelect& s, const RetailMax& max);
+uint8_t FixedCount(uint8_t character, const RetailSelect& s, const RetailMax& max, bool include_alpha152 = false);
 // kGridBytes exactly, else untouched and false. Bytes 0..35 of each cell from s; state (be32 at +36): 3 for an open
-// character or kRandomCellId, else 1.
-bool WriteFixedGrid(std::span<uint8_t> grid, const RetailSelect& s);
+// character or kRandomCellId, else 1. When include_alpha152 is true, cell 22 holds Alpha-152 (state 3) and cell 23
+// holds Random (state 3).
+bool WriteFixedGrid(std::span<uint8_t> grid, const RetailSelect& s, bool include_alpha152 = false);
 // row[c] = FixedCount(c), any length; an entry past 255 is 0 (as ApplyRow).
 void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max);
 // [2 + i] = FixedCount(profile_char[i]) when open, else 0; [25] = [26] = 1; every other byte untouched. False
@@ -161,18 +169,21 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 
 // ---- Room select parity with per-player custom costume catalogs (Task 5) ----
-// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]); non-open characters (including Alpha-152)
-// stay at FixedCount(c, s, max). Empty/null catalog produces retail unlock parity identically to WriteFixedRow.
-void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat);
+// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]), Alpha-152 among them when include_alpha152 is
+// true (a room created with Alpha-152: Yes); non-open characters stay at FixedCount, whatever the catalog holds for them.
+// Empty/null catalog produces retail unlock parity identically to WriteFixedRow.
+void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
+                  bool include_alpha152 = false);
 // Shared-select remote count row (sub_82523C18): for open characters, uses catalog::TotalCountFor(cat, c, max[c]) when
 // `cat` is available; otherwise preserves std::max(row[c], max[c]) so remote custom counts are never clamped down to
-// retail while low saves are still raised to retail parity. Non-open characters stay at FixedCount(c, s, max).
+// retail while low saves are still raised to retail parity. Alpha-152 is open when include_alpha152 is true.
 void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,
-                        const catalog::Catalog* cat);
-// Outgoing room unlock snapshot (sub_82523A38): [2 + i] = catalog::TotalCountFor(own_cat, c, max[c]) when open, else 0;
-// [25] = [26] = 1; other bytes untouched. Returns false unless snap.size() == kSnapshotBytes.
+                        const catalog::Catalog* cat, bool include_alpha152 = false);
+// Outgoing room unlock snapshot (sub_82523A38): [2 + i] = catalog::TotalCountFor(own_cat, c, max[c]) when open
+// (Alpha-152: when include_alpha152 is true), else 0; [25] = [26] = 1; other bytes untouched.
+// Returns false unless snap.size() == kSnapshotBytes.
 bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,
-                       const catalog::Catalog* own_cat);
+                       const catalog::Catalog* own_cat, bool include_alpha152 = false);
 // RANDOM costume pool inside a DOA ONLINE room: clamps `count` (capped at 255) to
 // catalog::TotalCountFor(cat, character, max.by_character[character]), at least 1.
 uint32_t RandomPoolForRoom(uint8_t character, uint32_t count, const RetailMax& max, const catalog::Catalog* cat);
@@ -183,8 +194,9 @@ int SelectSlotForMember(int member, int active_members, bool swap, bool team1_tw
 int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players, bool team1_two_players);
 
 // Pure local catalog builder from startup retail maxima, currently active Extras costume boxes, and startup applied
-// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Excludes Alpha-152
-// (kAlpha152Char) and computes shifted costume_index values whenever Extras boxes toggle.
+// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Computes shifted
+// costume_index values whenever Extras boxes toggle. Alpha-152's are in it too, in every room: the catalog says what this PC
+// has, and the counts (include_alpha152) decide whether she can be picked.
 struct LocalAppliedItem {
   uint8_t character = 0;
   uint32_t costume = 0;  // used directly for replaced entries; appended entries compute live index
@@ -285,7 +297,7 @@ TeamBattleResolution ResolveTeamBattleRoster(
 
 uint64_t ParityDigest(std::span<const uint8_t> bytes);  // FNV-1a 64
 bool FixedGridFits(uint32_t cell_count);                // == 24
-uint8_t SwitchByte(bool retail_only);                   // 0 in a room, else 1 (called only with Alpha-152 applied)
+uint8_t SwitchByte(bool retail_only, bool room_alpha152 = false, bool offline_alpha152 = true);
 
 // Opens the Tag window: every 0 among the 17 bytes becomes 1; returns which (bit k = entry k was 0). Close puts 0 back
 // ONLY at those that still read 1, so two overlapping windows never leave a byte open (the second changes none and

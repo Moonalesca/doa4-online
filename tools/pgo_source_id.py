@@ -12,7 +12,8 @@
 game= is the SHA-256 of the sorted 'git ls-tree -r HEAD' lines of ID_PATHS (one LF after each line): blob ids, not
 the commit id, because committing pgo/ itself makes a new commit, and not the working tree's bytes, because a CRLF and
 an LF checkout must agree. So the working tree under ID_PATHS must equal HEAD (git status is empty there), or the id
-would name code that is not the code being built. --sdk-from pin reads commit= from netplay_sdk.txt (the release
+would name code that is not the code being built. generated/ is a checkout of its own (tools/fetch_generated.py): its
+lines come from its HEAD, which must be the commit generated_pin.txt names, and read as if this repository held them. --sdk-from pin reads commit= from netplay_sdk.txt (the release
 workflow); worktree:PATH reads 'git -C PATH rev-parse HEAD' (tools/np_build.bat, with the local SDK checkout).
 """
 import argparse
@@ -22,10 +23,15 @@ import re
 import subprocess
 import sys
 
-# The release workflow's paths: list minus 'pgo/**' and 'netplay_sdk.txt' (the SDK is the sdk= line). The test
-# paths_list_agrees reads the workflow file and compares, so the two cannot drift.
+# The release workflow's paths: list with generated for 'generated_pin.txt', which stands for that folder there, and
+# minus 'pgo/**', 'netplay_sdk.txt' (the SDK is the sdk= line) and
+# 'assets/costume_art/**' (the art pack is data in the exe: the profile goes by functions, and none depends on what the
+# pack holds). The test paths_list_agrees reads the workflow file and compares, so the two cannot drift.
 ID_PATHS = ("src", "generated", "third_party", "CMakeLists.txt", "CMakePresets.json", "hints.toml",
             "dead_or_alive_4_manifest.toml", "doa2u_importer_pin.txt")
+GENERATED = "generated"
+GENERATED_PIN = "generated_pin.txt"
+OWN_PATHS = tuple(p for p in ID_PATHS if p != GENERATED)  # the ones this repository tracks
 LLVM = "23.1.4"  # the release workflow's pinned LLVM (its 'LLVM 23.1.4' step); the local install is the same version
 LINUX_LLVM = "23"  # the Linux release job's Clang 23 major version (apt.llvm.org llvm.sh 23)
 # How file-local functions are named in the profile. tools/np_build.bat (both profile modes) and the workflow pass
@@ -71,9 +77,8 @@ def git(repo, *args):
     return p.stdout.decode("utf-8")
 
 
-def dirty_path(repo):
-    """The first path under ID_PATHS whose working tree differs from HEAD (edited, staged, deleted or untracked), or None."""
-    out = git(repo, "status", "--porcelain", "--untracked-files=all", "--", *ID_PATHS)
+def first_change(repo, *paths):
+    out = git(repo, "status", "--porcelain", "--untracked-files=all", "--", *paths)
     for line in out.splitlines():
         if line.strip():
             path = line[3:]
@@ -81,26 +86,51 @@ def dirty_path(repo):
     return None
 
 
+def generated_checkout(repo):
+    """The folder of generated/, once it is known to be a checkout of its own at the pinned commit."""
+    if git(repo, "ls-files", "--", GENERATED).strip():
+        raise Refused(f"{GENERATED}/ is tracked by this repository: git rm -r --cached {GENERATED}")
+    folder = os.path.join(repo, GENERATED)
+    # without a .git of its own, git would answer for this repository
+    if not os.path.exists(os.path.join(folder, ".git")):
+        raise Refused(f"{GENERATED}/ is not a checkout of the private repository: run tools/fetch_generated.py")
+    want, have = pin_commit(repo, GENERATED_PIN), git(folder, "rev-parse", "HEAD").strip()
+    if want != have:
+        raise Refused(f"{GENERATED}/ is at {have}, {GENERATED_PIN} names {want}: run tools/fetch_generated.py")
+    return folder
+
+
+def dirty_path(repo):
+    """The first path under ID_PATHS whose working tree differs from HEAD (edited, staged, deleted or untracked), or None."""
+    path = first_change(repo, *OWN_PATHS)
+    if path is None:
+        path = first_change(generated_checkout(repo), ".")
+        path = path and f"{GENERATED}/{path}"
+    return path
+
+
 def game_id(repo):
-    out = git(repo, "ls-tree", "-r", "--full-tree", "HEAD", "--", *ID_PATHS)
-    lines = sorted(l for l in out.split("\n") if l)
+    out = git(repo, "ls-tree", "-r", "--full-tree", "HEAD", "--", *OWN_PATHS)
+    lines = [l for l in out.split("\n") if l]
+    out = git(generated_checkout(repo), "ls-tree", "-r", "--full-tree", "HEAD")
+    lines = sorted(lines + [l.replace("\t", f"\t{GENERATED}/", 1) for l in out.split("\n") if l])
     if not lines:
         raise Refused(f"no tracked file under {', '.join(ID_PATHS)} in {repo}")
     return hashlib.sha256("".join(l + "\n" for l in lines).encode("utf-8")).hexdigest()
 
 
-def pin_commit(repo):
-    path = os.path.join(repo, SDK_PIN)
+def pin_commit(repo, pin=SDK_PIN):
+    path = os.path.join(repo, pin)
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError as e:
-        raise Refused(f"{SDK_PIN} could not be read: {e}")
+        raise Refused(f"{pin} could not be read: {e}")
     for line in text.splitlines():
         key, _, value = line.partition("=")
         if key.strip() == "commit":
             return value.strip()
-    raise Refused(f"{SDK_PIN} has no commit= line")
+    raise Refused(f"{pin} has no commit= line")
 
 
 def sdk_commit(repo, sdk_from):

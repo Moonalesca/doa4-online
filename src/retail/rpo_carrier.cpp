@@ -197,16 +197,27 @@ struct Carrier::Impl {
     uint32_t due_ms = 0;
     uint32_t to_number = 0;
     Bytes payload;
+    bool join = false;
   };
   std::deque<PendingKeepaliveResend> keepalive_resends;
+  // The join request and accept (rpo_match.h IsJoinPacket) leave again after these times, by the same queue; the receiving
+  // carrier hands the game the first copy only. All within the joiner's 10 s, and before its player would try again.
+  static constexpr std::array<uint32_t, 4> kJoinResendMs = {200u, 500u, 1000u, 2000u};
+  static constexpr size_t kJoinSeenMax = 32u;
+  std::deque<std::pair<uint32_t, Bytes>> join_seen;  // (from, bytes) of the last ones the game got; under mu
   uint32_t bad_logged_at = 0;  // D14: when the last "bundle refused from <n>" line was queued
   bool bad_ever_logged = false;
+  uint32_t forged_logged_at = 0;  // the same for "input refused: member <n> named another player"
+  bool forged_ever_logged = false;
 
   // Pre-join ping probe (Feature 3): joiner active probe + creator responder rate-limit / hole-punch table.
   // Never touches `members`, `room`, `token`, `in`, or `table`.
   static constexpr uint32_t kPreProbeReplyLimit = 30u;
   static constexpr uint32_t kPreProbeWindowMs = 1000u;
   static constexpr uint32_t kPreProbePunchMaxPerToken = 2u;
+  // A punch's probe id: no probe has it, so the joiner takes it for no answer. With the probe's own id it counted as that
+  // probe's direct answer, timed over the server on the way out and direct on the way back.
+  static constexpr uint32_t kPreProbePunchId = 0xFFFFFFFFu;
   static constexpr uint32_t kPreProbePunchTtlMs = 10000u;
   static constexpr size_t kPreProbePunchTableMax = 64u;
   static constexpr size_t kPreProbeTableMax = 4u;
@@ -221,14 +232,17 @@ struct Carrier::Impl {
     uint64_t seq = 0;
     PreJoinProbePlanner planner;
   };
-  struct HolePunchEntry {
+  struct HolePunchEntry {  // a probe token the server relayed to us
     wire::Token token{};
-    uint32_t sent = 0;
+    uint32_t sent = 0;  // punches
     uint32_t last_ms = 0;
   };
   std::vector<PreProbeState> pre_probes;
   uint64_t pre_probe_seq = 0;
-  SendCap pre_probe_cap{kPreProbeReplyLimit, kPreProbeWindowMs};
+  // One cap each, so that probes nobody was granted cannot use up the answers of the joiners.
+  SendCap pre_probe_relay_cap{kPreProbeReplyLimit, kPreProbeWindowMs};     // relayed by the server
+  SendCap pre_probe_direct_cap{kPreProbeReplyLimit, kPreProbeWindowMs};    // direct, with a token the server relayed
+  SendCap pre_probe_stranger_cap{kPreProbeReplyLimit, kPreProbeWindowMs};  // direct, before its relayed probe or junk
   std::deque<HolePunchEntry> pre_probe_punches;
 
   // ---- the rings ----
@@ -302,6 +316,18 @@ struct Carrier::Impl {
 #endif
   }
 
+  // Under mu: true when `from` may not speak for `sender` (CarrierConfig::owns_sender): counted, at most one line a second.
+  bool RefuseSenderLocked(uint32_t from, uint64_t sender, uint32_t now) {
+    if (!cfg.owns_sender || cfg.owns_sender(from, sender)) return false;
+    ++c.input_forged;
+    if (!forged_ever_logged || uint32_t(now - forged_logged_at) >= 1000) {
+      pending_lines.push_back("input refused: member " + std::to_string(from) + " named another player");
+      forged_logged_at = now;
+      forged_ever_logged = true;
+    }
+    return true;
+  }
+
   // D5: a chan 0 payload from member `from` (RELAY or DIRECT) into the inbound ring. Under mu. The invariant (review
   // F5): `in` has one producer path set, this function, and every caller of it holds mu, so no other writer can add to
   // the ring between the pieces of one datagram: there the ring can only shrink (RecvForGame, RecvInputForGame), never
@@ -323,14 +349,31 @@ struct Carrier::Impl {
       if (cfg.on_rb_cap) cfg.on_rb_cap(from, payload);
       return false;
     }
+    // The in-match desync check's digest (0xFFB4, rpo_desync.h): never enters DOA4's inbound ring.
+    if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB4u) {
+      if (cfg.on_desync) cfg.on_desync(from, payload);
+      return false;
+    }
     bool primary_in = false, raised = false;
     if (!match::IsBundle(payload)) {
+      if (const auto sender = match::InputSender(payload); sender && RefuseSenderLocked(from, *sender, now)) return false;
+      const bool join = match::IsJoinPacket(payload);
+      if (join && std::any_of(join_seen.begin(), join_seen.end(), [&](const auto& seen) {
+            return seen.first == from && std::equal(seen.second.begin(), seen.second.end(), payload.begin(), payload.end());
+          })) {
+        ++c.join_dups;
+        return false;
+      }
       std::lock_guard<std::mutex> l(in_mu);
       if (in.size() >= kRing) {
         ++c.in_full;
         return false;
       }
       in.emplace_back(from, Bytes(payload.begin(), payload.end()));
+      if (join) {
+        if (join_seen.size() >= kJoinSeenMax) join_seen.pop_front();
+        join_seen.emplace_back(in.back());
+      }
       ++c.delivered;
       primary_in = true;
       const auto info = match::ParseInput(payload);
@@ -349,6 +392,8 @@ struct Carrier::Impl {
         }
         return false;
       }
+      // UnpackBundle refused a bundle whose pieces name two senders: the primary's is every piece's.
+      if (const auto sender = match::InputSender(u->primary); sender && RefuseSenderLocked(from, *sender, now)) return false;
       std::lock_guard<std::mutex> l(in_mu);
       for (Bytes& rep : u->repeats) {
         if (in.size() + 2 > kRing) break;  // fewer than two free slots: this and every later repeat are skipped
@@ -727,42 +772,37 @@ void Carrier::Impl::PreProbeLocked(const Endpoint& from, std::span<const uint8_t
     ++c.pre_probes_dropped;
     return;
   }
-  if (!pre_probe_cap.Allow(now)) {
+  std::erase_if(pre_probe_punches,
+                [&](const HolePunchEntry& e) { return HeldAgeMs(now, e.last_ms) >= kPreProbePunchTtlMs; });
+  auto known = std::find_if(pre_probe_punches.begin(), pre_probe_punches.end(),
+                            [&](const HolePunchEntry& e) { return e.token == p->probe_token; });
+  const bool relayed = from == cfg.server;
+  SendCap& cap = relayed                              ? pre_probe_relay_cap
+                 : known != pre_probe_punches.end() ? pre_probe_direct_cap
+                                                      : pre_probe_stranger_cap;
+  if (!cap.Allow(now)) {
     ++c.pre_probes_dropped;
     return;
   }
-  pre_probe_cap.Record(now);
+  cap.Record(now);
   const Bytes pong = wire::Encode(wire::PrePong{p->probe_token, cfg.number, p->from, p->id, p->t_ms});
   if (pong.empty()) {
     ++c.pre_probes_dropped;
     return;
   }
   s->push_back({from, pong});
-  // Two-way NAT hole punch: on server-relayed probes carrying a usable peer endpoint, send up to 2 direct
-  // KindPrePong packets per probe_token so our NAT opens a pinhole for the joiner's direct probes.
-  if (from == cfg.server && p->peer_port != 0 && p->peer_ip != std::array<uint8_t, 4>{}) {
+  if (relayed) {
+    if (known == pre_probe_punches.end()) {
+      if (pre_probe_punches.size() >= kPreProbePunchTableMax) pre_probe_punches.pop_front();
+      known = pre_probe_punches.insert(pre_probe_punches.end(), HolePunchEntry{p->probe_token, 0u, now});
+    }
+    known->last_ms = now;
+    // Two-way NAT hole punch: on server-relayed probes carrying a usable peer endpoint, send up to 2 direct
+    // KindPrePong packets per probe_token so our NAT opens a pinhole for the joiner's direct probes.
     const Endpoint peer_ep{p->peer_ip, p->peer_port};
-    if (EndpointUsable(peer_ep, cfg.allow_private)) {
-      for (auto it = pre_probe_punches.begin(); it != pre_probe_punches.end();) {
-        if (HeldAgeMs(now, it->last_ms) >= kPreProbePunchTtlMs) {
-          it = pre_probe_punches.erase(it);
-        } else {
-          ++it;
-        }
-      }
-      auto found = std::find_if(pre_probe_punches.begin(), pre_probe_punches.end(),
-                                [&](const HolePunchEntry& e) { return e.token == p->probe_token; });
-      if (found != pre_probe_punches.end()) {
-        if (found->sent < kPreProbePunchMaxPerToken) {
-          ++found->sent;
-          found->last_ms = now;
-          s->push_back({peer_ep, pong});
-        }
-      } else {
-        if (pre_probe_punches.size() >= kPreProbePunchTableMax) pre_probe_punches.pop_front();
-        pre_probe_punches.push_back(HolePunchEntry{p->probe_token, 1u, now});
-        s->push_back({peer_ep, pong});
-      }
+    if (known->sent < kPreProbePunchMaxPerToken && EndpointUsable(peer_ep, cfg.allow_private)) {
+      ++known->sent;
+      s->push_back({peer_ep, wire::Encode(wire::PrePong{p->probe_token, cfg.number, p->from, kPreProbePunchId, p->t_ms})});
     }
   }
   ++c.pre_probes_answered;
@@ -784,7 +824,10 @@ void Carrier::Impl::PrePongLocked(const Endpoint& from, std::span<const uint8_t>
   PreJoinProbeResult res{};
   if (from == cfg.server) {
     res = it->planner.OnRelayReply(p->id, now);
-  } else if (it->host_usable && from == it->host_ep) {
+  } else if (it->host_usable && from.ip == it->host_ep.ip && from.port != 0) {
+    // The token (128 random bits, known to the server and the two of us) names the sender. The port may differ from the one
+    // the server saw: the host's NAT gave us another. From here on the direct probes go where the host's packets come from.
+    it->host_ep.port = from.port;
     res = it->planner.OnDirectReply(p->id, now);
   } else {
     return;
@@ -1075,7 +1118,7 @@ void Carrier::Impl::OnTick() {
         } else {
           ++c.relays_queued;
         }
-        ++c.keepalive_resends;
+        ++(r.join ? c.join_resends : c.keepalive_resends);
       }
     }
     if (room && uint32_t(now - ping_line_at) >= kPingLineEveryMs) {  // F13: both medians per member every 10 s
@@ -1380,6 +1423,14 @@ void Carrier::CancelPreJoinProbe(wire::Token probe_token) {
 }
 
 bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram) {
+  return SendFromGameImpl(to_number, datagram, /*both_paths=*/false);
+}
+
+bool Carrier::SendFromGameBothPaths(uint32_t to_number, std::span<const uint8_t> datagram) {
+  return SendFromGameImpl(to_number, datagram, /*both_paths=*/true);
+}
+
+bool Carrier::SendFromGameImpl(uint32_t to_number, std::span<const uint8_t> datagram, bool both_paths) {
   Impl& m = *impl_;
   // Match-wait Task 4 (D3, D13): K is read once, before any carrier lock is taken (a caller's function is never called
   // under one), clamped to 0..kMaxRepeats; an empty function means kMaxRepeats
@@ -1388,13 +1439,15 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
   const auto info = match::ParseInput(datagram);
   const auto spec = info ? std::nullopt : match::ParseSpectatorBlock(datagram);
   Impl::Out o;
+  Impl::Out o_relay;
   bool direct = false;
   {
     std::lock_guard<std::mutex> l(m.mu);
     if (!m.room) return false;
     auto it = m.members.find(to_number);
     if (it == m.members.end()) return false;
-    // F12: the path is chosen here, under mu: one DIRECT to the member's endpoint on kDirect, else one RELAY; never both
+    // F12: normal traffic picks one path under mu (DIRECT on kDirect, else RELAY). Stall-recovery resend traffic
+    // (both_paths == true) sends DIRECT + RELAY when on kDirect so a dropping direct route recovers before fallback.
     direct = it->second.path.Current() == Path::kDirect;
     Bytes payload(datagram.begin(), datagram.end());
     // D4: a plain input is packed with the last K inputs sent to this member in this match (none: sent plain), then
@@ -1432,6 +1485,9 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     o = direct ? Impl::Out{it->second.ep, m.DirectBytes(to_number, kChanGame, payload)}
                : Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
     if (o.bytes.empty()) return true;  // 0 or over 1210 bytes: not a game datagram of WIRE.md W2; nothing sent
+    if (both_paths && direct) {
+      o_relay = Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
+    }
     if (spec && k > 0 && m.spec_dedupe[to_number].NoteIfNew(spec->stream_key, spec->block_seq)) {
       if (m.spec_resends.size() >= Impl::kMaxSpectatorResends) m.spec_resends.pop_front();
       m.spec_resends.push_back(
@@ -1443,8 +1499,17 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
         if (m.keepalive_resends.size() >= Impl::kMaxKeepaliveResends) m.keepalive_resends.pop_front();
         m.keepalive_resends.push_back({now_ka + delay_ms, to_number, Bytes(datagram.begin(), datagram.end())});
       }
+    } else if (match::IsJoinPacket(datagram)) {
+      const uint32_t now_join = m.Now();
+      // A newer one takes the older one's place: a copy of an old accept behind it would put back an old member list.
+      std::erase_if(m.keepalive_resends, [&](const auto& r) { return r.join && r.to_number == to_number; });
+      for (const uint32_t delay_ms : Impl::kJoinResendMs) {
+        if (m.keepalive_resends.size() >= Impl::kMaxKeepaliveResends) m.keepalive_resends.pop_front();
+        m.keepalive_resends.push_back({now_join + delay_ms, to_number, Bytes(datagram.begin(), datagram.end()), true});
+      }
     }
   }
+  bool pushed_relay_dup = false;
   {
     std::lock_guard<std::mutex> l(m.out_mu);
     if (m.out.size() >= kRing) {
@@ -1453,6 +1518,15 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
       return true;
     }
     m.out.push_back(std::move(o));
+    if (!o_relay.bytes.empty()) {
+      if (m.out.size() >= kRing) {
+        std::lock_guard<std::mutex> l2(m.mu);
+        ++m.c.out_full;
+      } else {
+        m.out.push_back(std::move(o_relay));
+        pushed_relay_dup = true;
+      }
+    }
   }
   {
     std::lock_guard<std::mutex> l(m.mu);
@@ -1463,6 +1537,7 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     } else {
       ++m.c.relays_queued;
     }
+    if (pushed_relay_dup) ++m.c.relays_queued;
   }
   m.DrainOut();
   return true;

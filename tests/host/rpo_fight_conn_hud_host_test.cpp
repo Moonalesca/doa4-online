@@ -169,6 +169,9 @@ static void TestGatingAndBounds() {
 static void TestPublishTtlAndClear() {
   Clear();
   CHECK(Published(1000) == Snapshot{});
+  // Touch on an empty/cleared publisher does not resurrect stale icons.
+  Touch(1050);
+  CHECK(Published(1050) == Snapshot{});
 
   Snapshot snap;
   snap.slots[0] = SlotIcon{kConnWired, 295.0f, 102.0f, 18.0f, true};
@@ -176,19 +179,50 @@ static void TestPublishTtlAndClear() {
 
   Publish(snap, 1000);
   CHECK(Published(1000) == snap);
+  // Survives long lag/stall freezes up to kHudStaleMs without blinking out.
+  CHECK(kHudStaleMs >= 2000u);
   CHECK(Published(1000 + kHudStaleMs) == snap);
   CHECK(Published(1000 + kHudStaleMs + 1) == Snapshot{});
   // Clock running backward does not erroneously expire.
   CHECK(Published(999) == snap);
 
-  // Publishing empty snapshot clears immediately.
-  Publish(Snapshot{}, 1100);
-  CHECK(Published(1100) == Snapshot{});
+  // Touch refreshes timestamp without changing slots (used during rollback discard / active fight stalls).
+  Touch(1000 + kHudStaleMs);
+  CHECK(Published(1000 + kHudStaleMs + 500) == snap);
+  CHECK(Published(1000 + kHudStaleMs + kHudStaleMs + 1) == Snapshot{});
 
-  Publish(snap, 2000);
-  CHECK(Published(2050) == snap);
+  // Transient 1..(kHideDebounceFrames-1) empty publishes hold visible slots so single-frame capture misses never blink.
+  Publish(snap, 3000);
+  for (uint8_t m = 1; m < kHideDebounceFrames; ++m) {
+    Publish(Snapshot{}, 3000 + uint64_t(m) * 16u);
+    CHECK(Published(3000 + uint64_t(m) * 16u) == snap);
+  }
+  // A visible publish resets the miss counter immediately.
+  Publish(snap, 3100);
+  Publish(Snapshot{}, 3116);
+  CHECK(Published(3116) == snap);
+
+  // kHideDebounceFrames consecutive empty publishes cleanly hide all slots (e.g. genuine KO fade-out).
+  for (uint8_t m = 2; m <= kHideDebounceFrames; ++m) {
+    Publish(Snapshot{}, 3100 + uint64_t(m) * 16u);
+  }
+  CHECK(Published(3200) == Snapshot{});
+
+  // Per-slot debounce: dropping only slot 1 for 2 frames keeps both slots solid, then updates immediately on change.
+  Publish(snap, 4000);
+  Snapshot only_left;
+  only_left.slots[0] = snap.slots[0];
+  Publish(only_left, 4016);
+  Publish(only_left, 4032);
+  CHECK(Published(4032) == snap);
+  Snapshot moved_right = snap;
+  moved_right.slots[1].virt_x = 970.0f;
+  Publish(moved_right, 4048);
+  CHECK(Published(4048) == moved_right);
+
+  // Explicit Clear() bypasses debounce and hides immediately (pause menu / leaving fight / offline).
   Clear();
-  CHECK(Published(2050) == Snapshot{});
+  CHECK(Published(4048) == Snapshot{});
 }
 
 static void TestVerticalAlignment() {

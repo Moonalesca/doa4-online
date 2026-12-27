@@ -1478,7 +1478,21 @@ static void TestLocalPadFrom() {
   CHECK(!LocalPadFromDevice(true, std::nullopt, 4294967295u));
 }
 
+static void TestSwapPacingArgForDiscard() {
+  // Normal (not discarding): preserves raw_arg untouched (interval in high 16, threshold in low 16).
+  CHECK(SwapPacingArgForDiscard(0x00010032u, false) == 0x00010032u);
+  CHECK(SwapPacingArgForDiscard(0x00020064u, false) == 0x00020064u);
+  CHECK(SwapPacingArgForDiscard(0x00000000u, false) == 0x00000000u);
+  // Discarding during rollback re-simulation: overrides to interval=0, threshold=100 (0x00000064)
+  // so sub_8275ACA0 takes its immediate-present branch and never arms dev+15608 > 0.
+  CHECK(SwapPacingArgForDiscard(0x00010032u, true) == kDiscardSwapPacingArg);
+  CHECK(SwapPacingArgForDiscard(0x00030000u, true) == 100u);
+  CHECK((SwapPacingArgForDiscard(0x00010032u, true) >> 16) == 0u);
+  CHECK((SwapPacingArgForDiscard(0x00010032u, true) & 0xFFFFu) == 100u);
+}
+
 int main() {
+  TestSwapPacingArgForDiscard();
   TestLocalPadFrom();
   TestMixedMasksOnlyWhenMixed();
   TestSceneResync();

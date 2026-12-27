@@ -41,6 +41,14 @@ bool PageCommitted(const uint8_t* p);
 // the commit state can change between two queries only by another thread committing or freeing save-view pages while
 // the judge holds the cut; the per-page loop had the same window, only longer.
 size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_t n, uint8_t* out);
+// PageCommitted(page_ptr(a)) for every page of [address, address + n), all of them: the same answer as that loop, for the
+// driver's per-frame checks. VirtualQuery walks from p's page to its region's end, so on a heap of many MB one call costs
+// tens of microseconds, and a cut makes dozens of them. The working set query answers for a page alone: a page valid in
+// the working set is committed and readable (a page that is reserved, given back, PAGE_NOACCESS or guarded is never
+// valid), so only the pages it does not answer for (never touched through this view, or trimmed) are asked of
+// VirtualQuery, one call a region. page_ptr takes the page's guest address. n = 0, a range past 4 GB or a null page_ptr:
+// false. *slow (may be null) = the VirtualQuery calls made. Elsewhere than on Windows: the per-page loop.
+bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow = nullptr);
 // Z21's commit_run over any page_ptr: r >= 1 keys from key, key + r <= end, all with page key's commit state
 // (*committed = that state, PageCommitted's test). r ends at the first key whose page_ptr is not page_ptr(key) +
 // (i << 12) (the save view is linear inside one run, never assumed across heaps), at the end of VirtualQuery's region

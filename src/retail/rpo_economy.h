@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -98,5 +99,28 @@ uint8_t ExtractPickedLobbyId(std::span<const uint8_t> old_owned, std::span<const
 
 // Maps match outcome booleans to wire::kMatchOutcome* constants (0 if local_team > 1).
 uint8_t BuildMatchOutcome(uint8_t local_team, bool local_won, bool draw, bool forfeit_by_other, bool forfeit_by_self);
+
+// Active bout Alpha-152 detection addresses (re/decomp/fight2/823E98D8.c & fight3/823E6158.c).
+inline constexpr uint8_t kAlpha152CharId = 16u;
+inline constexpr uint32_t kSingleFighterTableAddr = 0x83033B40u;
+inline constexpr uint32_t kSingleFighterStride = 0x9Cu;
+inline constexpr uint32_t kSingleFighterCharOff = 1u;
+inline constexpr uint32_t kTagFighterTableAddr = 0x830AD108u;
+inline constexpr uint32_t kTagFighterTeamStride = 0x4Du;
+inline constexpr uint32_t kTagFighterSlotStride = 5u;
+
+// Pure host-testable Alpha-152 bout detector (checks Single fighter slots, and in Tag checks all 4 tag slots plus
+// Single fighter slots as a safety fallback).
+bool IsAlpha152InBout(const std::function<uint8_t(uint32_t)>& read_u8, bool is_tag);
+bool IsAlpha152InBout(const uint8_t* base, bool is_tag);
+
+// Computes the unscaled post-match Zack Cash base predicted for the result screen (sub_823EA018):
+// - On a win (gp_delta > 0): returns gp_delta.
+// - On a completed loss (completed_loss && win_delta > 0): returns win_delta / 2 (matching server 0.5x loss cash).
+// - Otherwise (draw, forfeit, spectator, or non-positive win_delta): returns 0.
+int32_t ComputePredictedPostMatchCashBase(int32_t gp_delta, int32_t win_delta, bool completed_loss);
+
+// Clamps a 64-bit GP value to the signed 32-bit range expected by DOA4's result-screen GP display (0x8303DB4C).
+int32_t ClampDisplayGp(int64_t gp);
 
 }  // namespace doa4::rpo::economy

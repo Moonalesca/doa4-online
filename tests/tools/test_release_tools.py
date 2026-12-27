@@ -3551,6 +3551,21 @@ def test_runner_exit_code_and_vacuous_pass(root):
     check(line_for(text, "ok") == "ok: passed 12", f"run_host_tests: the last summary line counts: {line_for(text, 'ok')!r}\n{text}")
 
 
+def test_runner_shows_what_it_skipped(root):
+    # a group that did not run (its game folder is not set) says SKIPPED: a passing runner's such lines are shown after its
+    # own line, so it does not read as "everything ran"; its other lines stay hidden
+    d = os.path.join(root, "host")
+    write_bat(d, "half", ["echo real files: SKIPPED (DOA4_SUITS_GAME_DIR unset)", "echo skipped sections: 0", "echo a line of its own",
+                          "echo real make missing: SKIPPED (DOA4_SUITS_GAME_DIR unset)", "echo PASSED: 3 checks, 0 failures", "exit /b 0"])
+    write_bat(d, "whole", ["echo a line of its own", "echo PASSED: 4 checks, 0 failures", "exit /b 0"])
+    code, text = host_run("--dir", d)
+    check(code == 0, f"run_host_tests, a runner that skipped a group still passes: exit {code}\n{text}")
+    check(text.splitlines() == ["half: passed 3", "    | real files: SKIPPED (DOA4_SUITS_GAME_DIR unset)",
+                                "    | real make missing: SKIPPED (DOA4_SUITS_GAME_DIR unset)", "whole: passed 4",
+                                "run_host_tests: 2 runners: 2 passed, 0 failed, 0 did not run"],
+          f"run_host_tests: a passing runner's SKIPPED lines follow its line, and nothing else of its output\n{text}")
+
+
 def test_runner_older_shapes(root):
     # runners whose tests print an older summary line (the table in run_host_tests.py), under their real names
     d = os.path.join(root, "host")
@@ -3698,11 +3713,27 @@ def git(repo, *args):
 
 def make_repo(root, name="game", files=None):
     repo = os.path.join(root, name)
-    for rel, data in (files or {**ID_FILES, **OTHER_FILES}).items():
+    files = files or {**ID_FILES, **OTHER_FILES}
+    for rel, data in files.items():
         write(os.path.join(repo, *rel.split("/")), data)
     git(repo, "init", "-q")
+    if any(rel.startswith("generated/") for rel in files):
+        write(os.path.join(repo, ".gitignore"), b"/generated/\n")
+        git(os.path.join(repo, "generated"), "init", "-q")
+        commit_generated(repo, "init")
     commit(repo, "init")
     return repo
+
+
+def pin_generated(repo, commit_id):
+    write(os.path.join(repo, "generated_pin.txt"), f"repo=https://example.invalid/gen\ncommit={commit_id}\n".encode("ascii"))
+
+
+def commit_generated(repo, msg="change"):
+    """Commits generated/ in its own repository and pins that commit (the pin itself is left for the caller to commit)."""
+    gen = os.path.join(repo, "generated")
+    commit(gen, msg)
+    pin_generated(repo, head(gen))
 
 
 def commit(repo, msg="change"):
@@ -3744,10 +3775,20 @@ def use_line(repo):
 
 
 def oracle_game(repo):
-    """G3 recomputed here: sha256 of the sorted 'git ls-tree -r HEAD' lines of the seven paths, one LF after each."""
+    """G3 recomputed here: sha256 of the sorted 'git ls-tree -r HEAD' lines of the seven paths, one LF after each.
+    One repository holding all seven gives the lines: the id must be what it was when generated/ was tracked."""
     paths = ["src", "generated", "third_party", "CMakeLists.txt", "CMakePresets.json", "hints.toml",
              "dead_or_alive_4_manifest.toml"]
-    p = subprocess.run(["git", "ls-tree", "-r", "HEAD", "--", *paths], cwd=repo, capture_output=True)
+    one = tempfile.mkdtemp(prefix="one_repo_", dir=os.path.dirname(repo))
+    for rel in paths:
+        src, dst = os.path.join(repo, rel), os.path.join(one, rel)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git"))
+        else:
+            shutil.copy(src, dst)
+    git(one, "init", "-q")
+    commit(one, "one")
+    p = subprocess.run(["git", "ls-tree", "-r", "HEAD", "--", *paths], cwd=one, capture_output=True)
     lines = sorted(p.stdout.decode("utf-8").splitlines())
     return hashlib.sha256("".join(l + "\n" for l in lines).encode("utf-8")).hexdigest(), len(lines)
 
@@ -3789,6 +3830,8 @@ def test_pgo_source_id_moves(root):
         if rel == "src/net/y.cpp":
             continue
         write(os.path.join(repo, *rel.split("/")), data.replace(b"\n", b" \n", 1))
+        if rel.startswith("generated/"):
+            commit_generated(repo, "byte in " + rel)
         commit(repo, "byte in " + rel)
         code, text = compute(repo)
         now = line_of(text, "game=")
@@ -3801,6 +3844,149 @@ def test_pgo_source_id_moves(root):
     commit(repo, "new file")
     code, text = compute(repo)
     check(code == 0 and line_of(text, "game=") not in seen, f"source id: a new file under src/ moves the game line\n{text}")
+
+
+def test_pgo_generated_checkout_must_match_the_pin(root):
+    repo = make_repo(root)
+    gen, pin = os.path.join(repo, "generated"), os.path.join(repo, "generated_pin.txt")
+    first = head(gen)
+    code, text = compute(repo)
+    check(code == 0, f"generated: the fixture computes: exit {code}\n{text}")
+
+    def refused(what, *words):
+        code, text = compute(repo)
+        check(code == 1 and "pgo: refused:" in text and "Traceback" not in text and all(w in text for w in words),
+              f"generated: {what}: refused, naming {words}: exit {code}\n{text}")
+
+    # an edited, a new and a deleted file
+    write(os.path.join(gen, "g.cpp"), b"int g = 4;\n")
+    refused("an edited file", "differs in generated/g.cpp")
+    git(gen, "checkout", "-q", "--", ".")
+    write(os.path.join(gen, "h.cpp"), b"int h;\n")
+    refused("a new file", "differs in generated/h.cpp")
+    os.remove(os.path.join(gen, "h.cpp"))
+    os.remove(os.path.join(gen, "g.cpp"))
+    refused("a deleted file", "differs in generated/g.cpp")
+    git(gen, "checkout", "-q", "--", ".")
+    check(compute(repo)[0] == 0, "generated: the fixture is whole again")
+    # the checkout moved on, the pin did not
+    write(os.path.join(gen, "g.cpp"), b"int g = 5;\n")
+    commit(gen, "newer")
+    refused("a checkout at another commit", head(gen), first, "fetch_generated.py")
+    git(gen, "checkout", "-q", first)
+    # the pin moved, the checkout did not; a missing pin
+    pin_generated(repo, SDK_B)
+    refused("a pin naming another commit", first, SDK_B)
+    os.remove(pin)
+    refused("no pin", "generated_pin.txt could not be read")
+    pin_generated(repo, first)
+    check(compute(repo)[0] == 0, "generated: whole again with the pin back")
+    # a plain folder: git would answer for the game's repository there
+    os.rename(os.path.join(gen, ".git"), os.path.join(root, "gen_git"))
+    refused("a plain folder", "not a checkout", "fetch_generated.py")
+    os.rename(os.path.join(root, "gen_git"), os.path.join(gen, ".git"))
+    # tracked again (an old branch merged back in)
+    os.rename(os.path.join(gen, ".git"), os.path.join(root, "gen_git"))
+    git(repo, "add", "-f", "generated/g.cpp")
+    git(repo, "commit", "-q", "-m", "back in")
+    os.rename(os.path.join(root, "gen_git"), os.path.join(gen, ".git"))
+    refused("generated/ tracked by the game's repository", "is tracked", "git rm")
+
+
+FETCH_GENERATED = os.path.join(TOOLS, "fetch_generated.py")
+
+
+def test_fetch_generated(root):
+    repo = make_repo(root)
+    gen = os.path.join(repo, "generated")
+    first = head(gen)
+    private = os.path.join(root, "private")
+    shutil.copytree(gen, private)
+    git(private, "config", "uploadpack.allowAnySHA1InWant", "true")
+    write(os.path.join(private, "g.cpp"), b"int g = 9;\n")
+    commit(private, "second")
+    second = head(private)
+
+    def fetch(*args):
+        return run(FETCH_GENERATED, "--repo", repo, *(args or ("--from", private)))
+
+    def wipe():
+        def writable(fn, path, _):
+            os.chmod(path, 0o700)
+            fn(path)
+        shutil.rmtree(gen, onexc=writable)
+
+    def files():
+        return {n: read(os.path.join(gen, n)).replace(b"\r\n", b"\n") for n in os.listdir(gen) if n != ".git"}
+
+    # no folder at all: made at the pinned commit, not at the private repository's newest one
+    wipe()
+    code, text = fetch()
+    check(code == 0 and head(gen) == first and files() == {"g.cpp": b"int g = 3;\n"}, f"fetch: a missing folder: exit {code}\n{text}\n{files()}")
+    check(compute(repo)[0] == 0, "fetch: the profile check takes what fetch made")
+    # again: nothing to do
+    code, text = fetch()
+    check(code == 0 and head(gen) == first, f"fetch twice: exit {code}\n{text}")
+    # the pin moves on: a clean checkout follows
+    pin_generated(repo, second)
+    code, text = fetch()
+    check(code == 0 and head(gen) == second and files() == {"g.cpp": b"int g = 9;\n"}, f"fetch: a new pin: exit {code}\n{text}\n{files()}")
+    # changes are kept, whether the pin moved or not
+    for pin in (second, first):
+        pin_generated(repo, pin)
+        write(os.path.join(gen, "g.cpp"), b"int mine;\n")
+        code, text = fetch()
+        check(code == 1 and "refused" in text and files() == {"g.cpp": b"int mine;\n"} and head(gen) == second,
+              f"fetch: an edited checkout is left alone: exit {code}\n{text}\n{files()}")
+    # a file git would carry along to the new pin: the checkout stays where it is
+    pin_generated(repo, second)
+    git(gen, "checkout", "-q", "--", ".")
+    write(os.path.join(gen, "mine.cpp"), b"int mine;\n")
+    pin_generated(repo, first)
+    code, text = fetch()
+    check(code == 1 and head(gen) == second and "mine.cpp" in files(), f"fetch: a checkout with a new file does not move: exit {code}\n{text}")
+    # a plain folder with the right files becomes a checkout; with other files they stay and it is refused
+    for data, want in ((b"int g = 3;\n", 0), (b"int other;\n", 1)):
+        wipe()
+        write(os.path.join(gen, "g.cpp"), data)
+        code, text = fetch()
+        check(code == want and files() == {"g.cpp": data}, f"fetch: a plain folder holding {data!r}: exit {code}, want {want}\n{text}\n{files()}")
+    # the game's own repository is never moved or changed by any of it
+    code, text = git(repo, "log", "--oneline")
+    check(len(text.splitlines()) == 1, f"fetch: the game's repository keeps its one commit: {text}")
+    # a malformed pin
+    for bad in (b"repo=x\ncommit=4fe33826\n", b"commit=" + first.encode("ascii") + b"\n"):
+        write(os.path.join(repo, "generated_pin.txt"), bad)
+        code, text = fetch()
+        check(code == 1 and "generated_pin.txt needs" in text and "Traceback" not in text, f"fetch: pin {bad!r}: refused: exit {code}\n{text}")
+
+
+def test_generated_is_not_in_this_repository(root):
+    code, text = git(REPO, "ls-files", "--", "generated")
+    check(code == 0 and text.strip() == "", f"generated/ is not tracked here: exit {code}, {len(text.splitlines())} files")
+    code, text = git(REPO, "check-ignore", "--no-index", "generated/default/dead_or_alive_4_recomp.1.cpp")
+    check(code == 0, f"generated/ is ignored, so git add -A leaves it out: exit {code}\n{text}")
+
+
+def test_workflows_take_generated_from_the_pin(root):
+    for path, jobs in ((WORKFLOW, 5), (LINUX_WORKFLOW, 1)):
+        t = read(path).decode("utf-8").replace("\r\n", "\n")
+        name = os.path.basename(path)
+        steps = workflow_steps(t)
+        gets = [i for i, s in enumerate(steps) if "repository: dwreckgg/doa4-generated" in s]
+        check(len(gets) == jobs, f"{name}: {jobs} step(s) take the generated code: {len(gets)}")
+        for i in gets:
+            s = steps[i]
+            check(all(re.search(r"(?m)^\s*" + re.escape(l) + r"$", s) for l in (
+                "uses: actions/checkout@v5", "ref: ${{ steps.generated-pin.outputs.commit }}",
+                "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", "path: doa4-recomp/generated", "persist-credentials: false")),
+                f"{name}: the pinned commit, read with the read-only key, into generated/, key not kept: {s}")
+            check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
+        # the game's own checkout empties its folder, so in each job it comes first
+        order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
+        check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
+        check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
+        check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 
 
 def test_pgo_none_when_absent(root):
@@ -3934,6 +4120,10 @@ def workflow_paths(text):
     return re.findall(r"'([^']+)'", m.group(1)) if m else []
 
 
+def publish_rule(text):
+    return text.split("# PUBLISH RULE", 1)[-1].split("\non:", 1)[0] if "# PUBLISH RULE" in text else ""
+
+
 def configure_step(text):
     m = re.search(r"- name: Configure and build\n(.*?)(?=\n      - name: |\Z)", text, re.S)
     return [l.strip() for l in m.group(1).split("\n")] if m else []
@@ -3943,7 +4133,7 @@ def test_pgo_workflow_wiring(root):
     text = workflow_text()
     check("pgo/**" in workflow_paths(text), f"workflow: paths: has 'pgo/**': {workflow_paths(text)}")
     check("docs/PGO.md" in text, "workflow: a comment names docs/PGO.md")
-    rule = text.split("# PUBLISH RULE", 1)[-1].split("\non:", 1)[0] if "# PUBLISH RULE" in text else ""
+    rule = publish_rule(text)
     check("pgo/" in rule, f"workflow: the PUBLISH RULE comment lists pgo/ among the game's inputs: {rule!r}")
     lines = configure_step(text)
     i_check = next((i for i, l in enumerate(lines) if "tools/pgo_source_id.py check --sdk-from pin" in l), None)
@@ -3985,8 +4175,14 @@ def test_rpo_release_workflow_option(root):
 def test_pgo_paths_list_agrees(root):
     ids = load("pgo_source_id")
     listed = workflow_paths(workflow_text())
-    want = sorted(p[:-3] if p.endswith("/**") else p for p in listed if p not in ("pgo/**", "netplay_sdk.txt"))
+    # the art pack is data in the exe, not a function: it starts a release run, and the profile fits whatever it holds
+    not_in_id = ("pgo/**", "netplay_sdk.txt", "assets/costume_art/**")
+    # generated/ is not in this repository: its pin is what a push changes
+    want = sorted("generated" if p == "generated_pin.txt" else p[:-3] if p.endswith("/**") else p for p in listed if p not in not_in_id)
     check(len(listed) >= 9 and "netplay_sdk.txt" in listed, f"paths agree: the workflow's paths: list was read: {listed}")
+    # src/doa4_costume_art_data.cpp compiles the pack in (#embed), so a new pack is a new game
+    check("assets/costume_art/**" in listed and "costume art" in publish_rule(workflow_text()),
+          f"paths agree: a new costume art pack starts a release run, and the PUBLISH RULE names it: {listed}")
     check(sorted(ids.ID_PATHS) == want, f"paths agree: pgo_source_id.ID_PATHS {sorted(ids.ID_PATHS)} == the workflow's {want}")
     for p in ids.ID_PATHS:
         check(os.path.exists(os.path.join(REPO, p)), f"paths agree: {p} exists in this repository")
@@ -5905,9 +6101,9 @@ def test_linux_workflow(root):
     group = re.search(r"(?m)^concurrency:\n(?:  .*\n)*?  group:\s*(\S.*)$", t)
     check(group is not None and "netplay-release" not in group.group(1),
           f"linux workflow: a concurrency group of its own (never the release's): {group.group(1) if group else None!r}")
-    checkouts = [s for s in steps if "actions/checkout@" in s]
+    checkouts = [s for s in steps if "actions/checkout@" in s and "repository: dwreckgg/doa4-generated" not in s]
     check(len(checkouts) == 1 and "actions/checkout@v5" in checkouts[0] and re.search(r"persist-credentials:\s*false\b", checkouts[0]) is not None,
-          f"linux workflow: one checkout (v5) with persist-credentials: false: {checkouts}")
+          f"linux workflow: one checkout (v5) of the game with persist-credentials: false: {checkouts}")
     # the "Manifest names" and "SDK host tests" steps call the same runner and have their own checks below
     named = [s for s in steps if s.split("\n")[0].strip() == "name: Manifest names"]
     sdk_named = [s for s in steps if s.split("\n")[0].strip() == "name: SDK host tests"]
@@ -5929,7 +6125,7 @@ def test_linux_workflow(root):
           f"'python3 -I tools/run_host_tests_posix.py --check-names' and nothing more: {name_calls}, {named}")
     check(len(named) == 1 and "continue-on-error" not in named[0] and re.search(r"(?m)^\s*if:", named[0]) is None,
           f"linux workflow: the 'Manifest names' step can fail the job: no continue-on-error and no if: key: {named}")
-    order = ["checkout" if "actions/checkout@" in s else "names" if s in named else "other" for s in steps]
+    order = ["checkout" if s in checkouts else "names" if s in named else "other" for s in steps]
     check(order[:2] == ["checkout", "names"] and "checkout" not in order[1:] and "names" not in order[2:],
           f"linux workflow: 'Manifest names' is the step after the checkout and before every other step: {order}")
     check(len([s for s in steps if "run_host_tests_posix.py" in s]) == 3 and bool(call) and "--check-names" not in call,

@@ -1,7 +1,7 @@
 """Drift test for src/doa4_threshold_readers.cpp (costume library Task 9, ruling C61).
 
-The file holds copies of the game's two threshold-table readers, sub_8249A710 (generated .15.cpp) and sub_824C5BD0
-(generated .16.cpp). Each copy is the generated body verbatim plus ONE added line, right after the line that forms the
+The file holds copies of the game's two threshold-table readers, sub_8249A710 and sub_824C5BD0 (generated/default,
+looked up by name). Each copy is the generated body verbatim plus ONE added line, right after the line that forms the
 table offset, ending with the marker `// threshold_clamp`. This test fails when a copy differs from its generated body in
 any other way, when the marker line is missing, moved or doubled, and when a reader is hooked anywhere else.
 
@@ -10,21 +10,25 @@ Run: py -3 -I tests/tools/test_threshold_copies.py -v (from the repository root)
 
 import glob
 import os
+import sys
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-GENERATED = os.path.join(ROOT, "generated", "default")
+sys.dont_write_bytecode = True  # the release suite allows no tools/__pycache__
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import generated_function  # noqa: E402
+
 COPIES = os.path.join(ROOT, "src", "doa4_threshold_readers.cpp")
 MARKER = "// threshold_clamp"
 
-# name, generated file, the offset line the marker line follows, the marker line (stripped)
+# name, the offset line the marker line follows, the marker line (stripped)
 READERS = (
-    ("sub_8249A710", "dead_or_alive_4_recomp.15.cpp",
+    ("sub_8249A710",
      "ctx.r5.u64 = __builtin_rotateleft64(ctx.r6.u32 | (ctx.r6.u64 << 32), 2) & 0xFFFFFFFC;",
-     "ctx.r5.u64 = uint32_t(doa4::unlocks::ThresholdRead(ctx.r30.u32, 2)) << 2;  " + MARKER),
-    ("sub_824C5BD0", "dead_or_alive_4_recomp.16.cpp",
+     "ctx.r5.u64 = static_cast<u32>(doa4::unlocks::ThresholdRead(ctx.r30.u32, 2)) << 2;  " + MARKER),
+    ("sub_824C5BD0",
      "ctx.r6.u64 = __builtin_rotateleft64(ctx.r7.u32 | (ctx.r7.u64 << 32), 2) & 0xFFFFFFFC;",
-     "ctx.r6.u64 = uint32_t(doa4::unlocks::ThresholdRead(ctx.r11.u32, 2)) << 2;  " + MARKER),
+     "ctx.r6.u64 = static_cast<u32>(doa4::unlocks::ThresholdRead(ctx.r11.u32, 2)) << 2;  " + MARKER),
 )
 
 
@@ -43,10 +47,6 @@ def body(lines, header):
         out.append(lines[i])
         i += 1
     return out
-
-
-def generated_body(name, gen_file):
-    return body(read_lines(os.path.join(GENERATED, gen_file)), f"DEFINE_REX_FUNC({name}) {{")
 
 
 def copy_body(lines, name):
@@ -77,9 +77,9 @@ class ThresholdCopies(unittest.TestCase):
         self.ours = read_lines(COPIES)
 
     def test_each_copy_differs_only_by_the_marker_line(self):
-        for name, gen_file, anchor, marker_line in READERS:
+        for name, anchor, marker_line in READERS:
             with self.subTest(name=name):
-                gen = generated_body(name, gen_file)
+                gen = generated_function(name)
                 self.assertEqual(sum(1 for line in gen if line.strip() == anchor), 1, "offset line not unique")
                 self.assertEqual(drift_problems(gen, copy_body(self.ours, name), name, anchor, marker_line), [])
 
@@ -87,7 +87,7 @@ class ThresholdCopies(unittest.TestCase):
         self.assertEqual(sum(1 for line in self.ours if MARKER in line), len(READERS))
 
     def test_each_reader_hooked_once_and_calls_its_copy(self):
-        for name, _, _, _ in READERS:
+        for name, _, _ in READERS:
             with self.subTest(name=name):
                 hooks = []
                 for path in glob.glob(os.path.join(ROOT, "src", "**", "*.cpp"), recursive=True):
@@ -98,8 +98,8 @@ class ThresholdCopies(unittest.TestCase):
 
     # Controls: the checker goes red on the drift it exists for.
     def mutated(self, edit):
-        name, gen_file, anchor, marker_line = READERS[0]
-        gen = generated_body(name, gen_file)
+        name, anchor, marker_line = READERS[0]
+        gen = generated_function(name)
         ours = list(copy_body(self.ours, name))
         edit(ours)
         return drift_problems(gen, ours, name, anchor, marker_line)

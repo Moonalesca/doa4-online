@@ -3,16 +3,20 @@
 #include "../../src/retail/rpo_rollback.h"
 #include "../../src/rollback/rb_sfx.h"
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
 using namespace doa4::rpo::rb_core;
 
 int g_checks = 0;
+uint32_t g_armed = 0, g_unprotected = 0, g_hangs = 0, g_answered = 0;
 int g_failures = 0;
 
 void Check(bool cond, const char* expr, int line) {
@@ -165,6 +169,26 @@ void TestPredictionHitAndMispredictionRollback() {
   (void)neutral;
 }
 
+// A packet 128 ticks late shares its slot with a newer input: the newer one stays (rollback review B5).
+void TestLateInputKeepsNewerSlot() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xCC05, 3, 2, xuids, 0, 1, 4);
+  for (uint32_t t = 1; t <= 140; ++t) {
+    eng.RecordLocalInput(t, MakeInput(t));
+    if (t <= 138) eng.OnRemoteInput(0xCC05, 0x2002, t, MakeInput(t));
+  }
+  eng.OnRemoteInput(0xCC05, 0x2002, 140, MakeInput(0x140));  // 139 is still missing
+  CHECK(eng.ConfirmedTick() == 138);
+  eng.OnRemoteInput(0xCC05, 0x2002, 12, MakeInput(0xBAD));  // 140 - 128: the slot of 140
+  eng.OnRemoteInput(0xCC05, 0x2002, 139, MakeInput(0x139));
+  CHECK(eng.ConfirmedTick() == 140);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = true;
+  CHECK(eng.PrepareTickInputs(140, true, out, &pred) == StepDecision::kAdvanceReal);
+  CHECK(!pred && out[1] == MakeInput(0x140));
+}
+
 void TestWindowCapAndResendHistory128() {
   RollbackEngine eng;
   const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
@@ -252,20 +276,26 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // +1 frame ahead at 44 ms RTT (remote_max=100 -> raw_ahead=+0.68, ema>=0.60): MUST brake gently above 16667 us!
-  ema = 0.68f;
-  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);
-  CHECK(us > 16667 && us <= 18167);
-
-  // +2 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): brakes harder so peer never locks at +1.75!
+  // +1.68 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): still inside wide deadband (-0.75, +2.50)
+  // so normal Tag variance never slows the 60 Hz clock!
   ema = 1.68f;
-  const int us2 = ComputeFramePaceUs(100, 99, 2, 44, &ema);
-  CHECK(us2 > us && us2 <= 18167);
+  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us == 16667);
 
-  // Large opponent hitch (+5.2f ahead): capped at 18167 us (16667 + 1500).
-  ema = 5.0f;
-  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
-  CHECK(us == 18167);
+  // +3.0 frames ahead (ema >= 2.50): gentle braking above 16667 us, capped at +500 us (17167 us, >= 58.25 Hz).
+  ema = 3.0f;
+  us = ComputeFramePaceUs(100, 98, 2, 33, &ema);  // raw_ahead = 100 - 96 - 1.0 = 3.0
+  CHECK(us > 16667 && us < 17167);
+
+  // +4.0 frames ahead: brakes harder than +3.0f, still <= 17167 us.
+  ema = 4.0f;
+  const int us2 = ComputeFramePaceUs(100, 97, 2, 33, &ema);  // raw_ahead = 4.0
+  CHECK(us2 > us && us2 <= 17167);
+
+  // Large opponent hitch (+6.0f ahead): capped at 17167 us (16667 + 500, never 55 FPS).
+  ema = 6.0f;
+  us = ComputeFramePaceUs(106, 99, 2, 33, &ema);
+  CHECK(us == 17167);
 
   // Unknown RTT (e.g. 3s probe window after relay<->direct switch): hold exact 16667 us without corrupting EMA.
   ema = -0.25f;
@@ -312,10 +342,17 @@ void TestPhaseLockedPaceDeadline() {
   CHECK(AdvancePaceDeadlineUs(1250001, 16667, &deadline) == 0);
   CHECK(deadline == 1250001 - 16667);
 
-  // When braking (target_us > 16667): no catch-up credit (deadline clamps >= now_us).
+  // When braking (target_us > 16667): still preserves up to 1 frame (16667 us) of catch-up so single-frame resim
+  // hiccups recover instead of permanently losing ticks during gentle braking.
   deadline = 2000000;
-  CHECK(AdvancePaceDeadlineUs(2050000, 17500, &deadline) == 0);
-  CHECK(deadline == 2050000);
+  CHECK(AdvancePaceDeadlineUs(2050000, 17167, &deadline) == 0);
+  CHECK(deadline == 2050000 - 16667);
+  // Small overrun while braking (5 ms late) keeps exact phase and recovers on the next fast frame.
+  deadline = 3000000;
+  CHECK(AdvancePaceDeadlineUs(3022167, 17167, &deadline) == 0);
+  CHECK(deadline == 3017167);
+  CHECK(AdvancePaceDeadlineUs(3025000, 17167, &deadline) == 9334);
+  CHECK(deadline == 3034334);
 
   // target_us <= 0 resets deadline so next round re-anchors cleanly.
   CHECK(AdvancePaceDeadlineUs(2060000, 0, &deadline) == 0);
@@ -796,7 +833,8 @@ void TestLoadRefusedClearsStalePredictionsAcrossRoundBoundary() {
   // Tick 11 arrives with misprediction -> rollback refused (e.g. kSitesDiffer).
   eng.OnRemoteInput(0xAB10u, 0x2222u, 11u, p1_new);
   CHECK(eng.CheckRollback(14u).has_value());
-  eng.NoteLoadRefused();
+  CHECK(eng.NoteLoadRefused(0, true) == LoadRefusal::kRetry);
+  CHECK(eng.NoteLoadRefused(kLoadRetryLimitUs, true) == LoadRefusal::kGaveUp);
   CHECK(eng.RoundFallback());
   CHECK(!eng.HasPendingMisprediction());
   CHECK(!eng.CheckRollback(14u).has_value());
@@ -838,11 +876,760 @@ void TestLoadRefusedClearsStalePredictionsAcrossRoundBoundary() {
   }
 }
 
+// Brings `eng` to the state after a rolled-back knockout. Ticks 97..100 are predicted and tick 100 shows a knockout;
+// the peer's real tick 97 (a guard) undoes it, and 97..100 are simulated again with 98..100 still predicted. The fight
+// state byte then goes "knockout" -> "round", which OnFrameHead reads as a new round and calls ClearRoundFallback().
+void RunToUndoneKnockout(RollbackEngine& eng, uint64_t match_id, const InputBytes& idle, const InputBytes& guard) {
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  for (uint32_t t = 1; t <= 102; ++t) eng.RecordLocalInput(t, idle);
+  for (uint32_t t = 1; t <= 96; ++t) eng.OnRemoteInput(match_id, 0x2222u, t, idle);
+  for (uint32_t t = 1; t <= 96; ++t) CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  for (uint32_t t = 97; t <= 100; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+  }
+  eng.OnRemoteInput(match_id, 0x2222u, 97u, guard);
+  const auto plan = eng.CheckRollback(100u);
+  CHECK(plan.has_value() && plan->load_cut_tick == 96u && plan->depth == 4u);
+  if (!plan) return;
+  eng.BeginResim(*plan);
+  for (uint32_t guard_steps = 0; eng.ResimActive() && guard_steps < 16u; ++guard_steps) {
+    (void)eng.PrepareTickInputs(eng.ResimNextTick(), true, out, &pred);
+    eng.CompleteResimTick();
+  }
+  CHECK(!eng.ResimActive());
+  CHECK(!eng.RoundFallback());
+}
+
+void TestUndoneKnockoutKeepsPredictedMarkers() {
+  // The re-simulated ticks 98..100 used predictions. If the "new round" call forgets that, a real input that differs
+  // from its prediction plans no rollback and the two copies stay apart for the rest of the match.
+  const InputBytes idle = MakeInput(0), guard = MakeInput(0x0004u), other = MakeInput(0x0008u);
+  RollbackEngine eng;
+  RunToUndoneKnockout(eng, 0xAB20u, idle, guard);
+
+  eng.ClearRoundFallback();
+
+  eng.OnRemoteInput(0xAB20u, 0x2222u, 98u, guard);  // as predicted
+  CHECK(!eng.HasPendingMisprediction());
+  eng.OnRemoteInput(0xAB20u, 0x2222u, 99u, other);  // not as predicted
+  const auto plan = eng.CheckRollback(100u);
+  CHECK(plan.has_value());
+  if (plan) {
+    CHECK(plan->load_cut_tick == 98u);
+    CHECK(plan->first_resim_tick == 99u);
+    CHECK(plan->depth == 2u);
+  }
+}
+
+void TestUndoneKnockoutKeepsPendingMisprediction() {
+  // The same, with the differing input already in before the "new round" call (it arrived inside the last match step).
+  const InputBytes idle = MakeInput(0), guard = MakeInput(0x0004u), other = MakeInput(0x0008u);
+  RollbackEngine eng;
+  RunToUndoneKnockout(eng, 0xAB21u, idle, guard);
+  eng.OnRemoteInput(0xAB21u, 0x2222u, 98u, other);
+  CHECK(eng.HasPendingMisprediction());
+
+  eng.ClearRoundFallback();
+
+  CHECK(eng.HasPendingMisprediction());
+  const auto plan = eng.CheckRollback(100u);
+  CHECK(plan.has_value() && plan->load_cut_tick == 97u && plan->depth == 3u);
+}
+
+// Ticks 1..10 real, 11..14 predicted, and the peer's real tick `wrong_tick` differs from its prediction. Local inputs are
+// sent through tick 20.
+void RunToMisprediction(RollbackEngine& eng, uint64_t match_id, uint32_t wrong_tick, const InputBytes& old_input,
+                        const InputBytes& new_input) {
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(0x0001u));
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.OnRemoteInput(match_id, 0x2222u, t, old_input);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+  for (uint32_t t = 11; t <= 14; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+  }
+  eng.OnRemoteInput(match_id, 0x2222u, wrong_tick, new_input);
+  CHECK(eng.CheckRollback(14u).has_value());
+}
+
+void TestRefusedLoadHoldsTheTickUntilItLoads() {
+  // The state after a refused load is the wrong one. Stepping it with real inputs (the old "lockstep this round") keeps
+  // the error for the rest of the match, so the tick is held and the same load is asked again.
+  const InputBytes old_input = MakeInput(0x0010u), new_input = MakeInput(0x0020u);
+  RollbackEngine eng;
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  RunToMisprediction(eng, 0xAC01u, 12u, old_input, new_input);
+  CHECK(!eng.LoadHeld());
+
+  constexpr int64_t kFrame = 16667;
+  const int64_t t0 = 7'000'000;  // a clock that does not start at 0
+  CHECK(eng.NoteLoadRefused(t0, true) == LoadRefusal::kRetry);
+  CHECK(eng.LoadHeld());
+  CHECK(!eng.RoundFallback());
+  // No step, whether tick 15's inputs are in or not, and whether prediction is allowed or not.
+  CHECK(eng.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kWaitWindow);
+  CHECK(eng.PrepareTickInputs(15u, false, out, &pred) == StepDecision::kWaitWindow);
+  for (uint32_t t = 13; t <= 15; ++t) eng.OnRemoteInput(0xAC01u, 0x2222u, t, new_input);
+  CHECK(eng.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kWaitWindow);
+  CHECK(eng.PrepareTickInputs(15u, false, out, &pred) == StepDecision::kWaitWindow);
+  CHECK(eng.Summary().window_stalls == 0u);  // not a stall for a late peer
+
+  // The next head asks for the same rollback. Tick 11 arrives during the hold and was wrong too: the plan reaches back.
+  auto plan = eng.CheckRollback(14u);
+  CHECK(plan.has_value() && plan->load_cut_tick == 11u && plan->depth == 3u);
+  CHECK(eng.NoteLoadRefused(t0 + kFrame, true) == LoadRefusal::kRetry);
+  eng.OnRemoteInput(0xAC01u, 0x2222u, 11u, new_input);
+  plan = eng.CheckRollback(14u);
+  CHECK(plan.has_value() && plan->load_cut_tick == 10u && plan->first_resim_tick == 11u && plan->depth == 4u);
+  CHECK(eng.LoadHeld());
+  CHECK(eng.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kWaitWindow);
+  // Every input to tick 15 is in, but ticks 11..14 ran on wrong ones: nothing past tick 10 may be published as final.
+  CHECK(eng.ConfirmedTick() == 15u && eng.SettledTick() == 10u);
+  CHECK(eng.Summary().load_refused == 1u);  // one refused rollback, however many tries it takes
+  if (!plan) return;
+
+  // The third try loads: the hold ends, and 11..14 run again on the real inputs.
+  eng.BeginResim(*plan);
+  CHECK(!eng.LoadHeld());
+  for (uint32_t t = 11; t <= 14; ++t) {
+    CHECK(eng.ResimActive() && eng.ResimNextTick() == t);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(out[1] == new_input);
+    eng.CompleteResimTick();
+  }
+  CHECK(!eng.ResimActive());
+  CHECK(!eng.HasPendingMisprediction());
+  CHECK(eng.SettledTick() == 15u);
+  CHECK(eng.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kAdvanceReal);
+
+  // A refusal much later is a new one with its own time limit.
+  CHECK(eng.PrepareTickInputs(16u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  eng.OnRemoteInput(0xAC01u, 0x2222u, 16u, old_input);
+  CHECK(eng.CheckRollback(16u).has_value());
+  CHECK(eng.NoteLoadRefused(t0 + 60'000'000, true) == LoadRefusal::kRetry);
+  CHECK(eng.LoadHeld());
+  CHECK(eng.Summary().load_refused == 2u);
+}
+
+void TestRefusedLoadGivesUpAtTheLimit() {
+  // A load that never succeeds must not freeze the match: at the limit the round goes on in lockstep, as before.
+  const InputBytes old_input = MakeInput(0x0010u), new_input = MakeInput(0x0020u);
+  RollbackEngine eng;
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  RunToMisprediction(eng, 0xAC02u, 11u, old_input, new_input);
+  const int64_t t0 = 7'000'000;
+  CHECK(eng.NoteLoadRefused(t0, true) == LoadRefusal::kRetry);
+  CHECK(eng.NoteLoadRefused(t0 + kLoadRetryLimitUs - 1, true) == LoadRefusal::kRetry);
+  CHECK(eng.LoadHeld() && !eng.RoundFallback());
+  CHECK(eng.CheckRollback(14u).has_value());
+  CHECK(eng.SettledTick() == 10u);
+  CHECK(eng.NoteLoadRefused(t0 + kLoadRetryLimitUs, true) == LoadRefusal::kGaveUp);
+  CHECK(eng.SettledTick() == eng.ConfirmedTick());
+  CHECK(!eng.LoadHeld() && eng.RoundFallback());
+  CHECK(!eng.HasPendingMisprediction());
+  CHECK(!eng.CheckRollback(14u).has_value());
+  CHECK(eng.Summary().load_refused == 1u);
+  // The match steps again on real inputs, and only on those.
+  CHECK(eng.PrepareTickInputs(15u, false, out, &pred) == StepDecision::kWaitLockstep);
+  for (uint32_t t = 12; t <= 15; ++t) eng.OnRemoteInput(0xAC02u, 0x2222u, t, new_input);
+  CHECK(!eng.HasPendingMisprediction());
+  CHECK(eng.PrepareTickInputs(15u, false, out, &pred) == StepDecision::kAdvanceReal);
+}
+
+void TestRefusedLoadLimitIsNotExtended() {
+  // An earlier wrong tick found during the hold deepens the plan; the time limit still runs from the first refusal.
+  const InputBytes old_input = MakeInput(0x0010u), new_input = MakeInput(0x0020u);
+  RollbackEngine eng;
+  RunToMisprediction(eng, 0xAC06u, 12u, old_input, new_input);
+  const int64_t t0 = 7'000'000;
+  CHECK(eng.NoteLoadRefused(t0, true) == LoadRefusal::kRetry);
+  eng.OnRemoteInput(0xAC06u, 0x2222u, 11u, new_input);
+  CHECK(eng.NoteLoadRefused(t0 + kLoadRetryLimitUs - 1, true) == LoadRefusal::kRetry);
+  CHECK(eng.NoteLoadRefused(t0 + kLoadRetryLimitUs, true) == LoadRefusal::kGaveUp);
+}
+
+void TestLostCutGivesUpAtOnce() {
+  // Holding everyone for a load that can never work only adds a freeze.
+  const InputBytes old_input = MakeInput(0x0010u), new_input = MakeInput(0x0020u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  {  // Lost at the first refusal.
+    RollbackEngine eng;
+    RunToMisprediction(eng, 0xAC07u, 11u, old_input, new_input);
+    CHECK(eng.NoteLoadRefused(7'000'000, false) == LoadRefusal::kGaveUp);
+    CHECK(!eng.LoadHeld() && eng.RoundFallback() && !eng.HasPendingMisprediction());
+    CHECK(eng.Summary().load_refused == 1u);
+    CHECK(eng.PrepareTickInputs(15u, false, out, &pred) == StepDecision::kWaitLockstep);
+  }
+  {  // Lost during the hold.
+    RollbackEngine eng;
+    RunToMisprediction(eng, 0xAC08u, 11u, old_input, new_input);
+    CHECK(eng.NoteLoadRefused(7'000'000, true) == LoadRefusal::kRetry);
+    CHECK(eng.NoteLoadRefused(7'016'667, false) == LoadRefusal::kGaveUp);
+    CHECK(!eng.LoadHeld() && eng.RoundFallback());
+    CHECK(eng.Summary().load_refused == 1u);
+  }
+}
+
+void TestRefusedLoadHoldEndsWithTheMatch() {
+  const InputBytes old_input = MakeInput(0x0010u), new_input = MakeInput(0x0020u);
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  {  // The match ends during the hold.
+    RollbackEngine eng;
+    RunToMisprediction(eng, 0xAC03u, 11u, old_input, new_input);
+    CHECK(eng.NoteLoadRefused(1000, true) == LoadRefusal::kRetry);
+    CHECK(eng.LoadHeld());
+    eng.SyncMatch(0u, 0u, 0u, xuids, 0u, 1u, 8u);
+    CHECK(!eng.Active() && !eng.LoadHeld());
+  }
+  {  // The next match (a new id with no gap) starts free, and its first refusal has the whole limit.
+    RollbackEngine eng;
+    RunToMisprediction(eng, 0xAC04u, 11u, old_input, new_input);
+    CHECK(eng.NoteLoadRefused(1000, true) == LoadRefusal::kRetry);
+    RunToMisprediction(eng, 0xAC05u, 11u, old_input, new_input);
+    CHECK(!eng.LoadHeld());
+    CHECK(eng.NoteLoadRefused(1000 + kLoadRetryLimitUs, true) == LoadRefusal::kRetry);
+  }
+}
+
+// DOA4_RPO_SIM_REFUSE_LOADS=every,tries: which load attempts are refused.
+void TestLoadRefuserPicksAttempts() {
+  using Act = LoadRefuser::Act;
+  {  // Off: nothing, and a rollback seen while off is not counted.
+    LoadRefuser r;
+    for (int i = 0; i < 5; ++i) CHECK(r.Next(0u, 3u, false) == Act::kNone);
+    CHECK(r.Next(2u, 1u, false) == Act::kNone);
+    CHECK(r.Next(2u, 1u, false) == Act::kRefuse);
+  }
+  {  // Every 3rd rollback, 2 attempts: the third attempt of that rollback goes through.
+    LoadRefuser r;
+    for (int round = 0; round < 2; ++round) {
+      CHECK(r.Next(3u, 2u, false) == Act::kNone);
+      CHECK(r.Next(3u, 2u, false) == Act::kNone);
+      CHECK(r.Next(3u, 2u, false) == Act::kRefuse);
+      CHECK(r.Next(3u, 2u, true) == Act::kRefuse);
+      CHECK(r.Next(3u, 2u, true) == Act::kNone);
+    }
+  }
+  {  // A real refusal's retry is no new rollback, and is not refused by the switch.
+    LoadRefuser r;
+    CHECK(r.Next(2u, 1u, false) == Act::kNone);
+    CHECK(r.Next(2u, 1u, true) == Act::kNone);
+    CHECK(r.Next(2u, 1u, false) == Act::kRefuse);
+  }
+  {  // Refusals left from a rollback that was given up do not reach the next one.
+    LoadRefuser r;
+    CHECK(r.Next(2u, 9u, false) == Act::kNone);
+    CHECK(r.Next(2u, 9u, false) == Act::kRefuse);
+    CHECK(r.Next(2u, 9u, false) == Act::kNone);
+    CHECK(r.Next(2u, 9u, true) == Act::kNone);
+  }
+  {  // tries 0: the cut is lost instead, once.
+    LoadRefuser r;
+    CHECK(r.Next(2u, 0u, false) == Act::kNone);
+    CHECK(r.Next(2u, 0u, false) == Act::kLoseCut);
+    CHECK(r.Next(2u, 0u, true) == Act::kNone);
+  }
+}
+
+void TestZeroDelayRollbackAndPacing() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xEE01, 3, 2, xuids, 0, 0, 7);
+  CHECK(eng.Active());
+  CHECK(eng.Delay() == 0u);
+  CHECK(eng.ConfirmedTick() == 0u);
+
+  const InputBytes p0_a = MakeInput(0x00001000, 1);
+  const InputBytes p1_a = MakeInput(0x00002000, 2);
+  const InputBytes p1_b = MakeInput(0x00004000, 3);
+
+  // Tick 1: local recorded for same tick (send_tick = next_tick + 0 = 1), remote arrives -> kAdvanceReal.
+  eng.RecordLocalInput(1u, p0_a);
+  eng.OnRemoteInput(0xEE01, 0x2002, 1u, p1_a);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  CHECK(eng.PrepareTickInputs(1u, true, out, &pred) == StepDecision::kAdvanceReal);
+  CHECK(!pred);
+  CHECK(out[0] == p0_a);
+  CHECK(out[1] == p1_a);
+  CHECK(eng.ConfirmedTick() == 1u);
+
+  // Tick 2: local input recorded immediately for tick 2; remote still in flight -> predicted p1_a, local is real p0_a.
+  eng.RecordLocalInput(2u, p0_a);
+  CHECK(eng.PrepareTickInputs(2u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(pred);
+  CHECK(out[0] == p0_a);
+  CHECK(out[1] == p1_a);
+
+  // Remote tick 2 arrives with p1_b != p1_a -> 1-frame rollback cleanly planned.
+  eng.OnRemoteInput(0xEE01, 0x2002, 2u, p1_b);
+  const auto plan = eng.CheckRollback(2u);
+  CHECK(plan.has_value());
+  if (plan) {
+    CHECK(plan->load_cut_tick == 1u);
+    CHECK(plan->first_resim_tick == 2u);
+    CHECK(plan->depth == 1u);
+  }
+
+  // Time-sync pacer at delay == 0: remote sends tick+1, so at local_tick=100, RTT=20 ms (~0.60f one-way),
+  // synced remote max frame is ~100 -> raw_ahead = 100 - (100 - 0) - 0.6 = -0.6 (inside deadband -> 16667 us).
+  float ema = 0.0f;
+  CHECK(ComputeFramePaceUs(100u, 100u, 0u, 20u, &ema) == 16667);
+}
+
+void TestLocalSendSpan() {
+  // lead == delay: exactly the one tick every build sent, and nothing when it went out before a rollback
+  SendSpan s = LocalSendSpan(/*next_tick=*/50, /*match_delay=*/1, /*lead=*/1, /*sent_max=*/50);
+  CHECK(!s.Empty() && s.first == 51 && s.last == 51);
+  CHECK(LocalSendSpan(50, 1, 1, 51).Empty());
+  CHECK(LocalSendSpan(50, 1, 1, 53).Empty());
+  // the first step of a match: ticks before next_tick + delay are not this step's
+  s = LocalSendSpan(1, 2, 2, 0);
+  CHECK(!s.Empty() && s.first == 3 && s.last == 3);
+  // the lead goes up: every tick in between, without a hole
+  s = LocalSendSpan(50, 1, 3, 50);
+  CHECK(!s.Empty() && s.first == 51 && s.last == 53);
+  // it stays up: one tick a step
+  s = LocalSendSpan(51, 1, 3, 53);
+  CHECK(!s.Empty() && s.first == 54 && s.last == 54);
+  // it goes down: nothing until the ticks sent ahead are used up, then the next one follows on
+  CHECK(LocalSendSpan(52, 1, 1, 54).Empty());
+  CHECK(LocalSendSpan(53, 1, 1, 54).Empty());
+  s = LocalSendSpan(54, 1, 1, 54);
+  CHECK(!s.Empty() && s.first == 55 && s.last == 55);
+  // a lead below the delay is not a thing: the delay counts
+  s = LocalSendSpan(50, 3, 1, 52);
+  CHECK(!s.Empty() && s.first == 53 && s.last == 53);
+}
+
+void TestSentInputsAreKept() {
+  SentInputs sent;
+  const InputBytes a = MakeInput(0x1000, 1), b = MakeInput(0x2000, 2);
+  CHECK(sent.Keep(0xAB, 7, b) == b);  // nothing sent yet
+  sent.Note(0xAB, 7, a);
+  CHECK(sent.Keep(0xAB, 7, b) == a);   // on its way already: it stays
+  CHECK(sent.Keep(0xAB, 8, b) == b);   // another tick
+  CHECK(sent.Keep(0xAB, 39, b) == b);  // the same slot, 32 ticks on
+  CHECK(sent.Keep(0xCD, 7, b) == b);   // another match
+  sent.Note(0xAB, 39, b);
+  CHECK(sent.Keep(0xAB, 39, a) == b);
+  CHECK(sent.Keep(0xAB, 7, b) == b);  // its slot is tick 39's now
+  CHECK(sent.MaxTick() == 39);
+  sent.Note(0xCD, 8, a);  // a new match forgets the old one's ticks
+  CHECK(sent.MaxTick() == 8);
+  CHECK(sent.Keep(0xAB, 39, a) == a);
+  CHECK(sent.Keep(0xCD, 39, a) == a);
+  CHECK(sent.Keep(0xCD, 8, b) == a);
+}
+
+void TestSentInputsAnswerAfterTheEnd() {
+  SentInputs sent;
+  for (uint32_t t = 60; t <= 105; ++t) sent.Note(0xAB, t, MakeInput(t, 1));
+  const auto is = [&sent](uint32_t t, uint32_t end) {
+    const InputBytes* b = sent.AnswerAfterEnd(0xAB, t, end);
+    return b && *b == MakeInput(t, 1);
+  };
+  CHECK(is(100, 100));  // the last tick played
+  CHECK(is(90, 100));   // as far behind as the largest lead allows
+  CHECK(is(74, 100));   // the oldest of the 32
+  CHECK(sent.AnswerAfterEnd(0xAB, 73, 100) == nullptr);   // not kept any more
+  CHECK(sent.AnswerAfterEnd(0xAB, 101, 100) == nullptr);  // sent, but beyond the end: the game says where it ended
+  CHECK(sent.AnswerAfterEnd(0xCD, 100, 100) == nullptr);  // another match
+}
+
+void TestSentInputsReachAResetEngine() {
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  SentInputs sent;
+  RollbackEngine eng;
+  eng.SyncMatch(0xAB, 3, 2, xuids, 0, 1, 8);
+  for (uint32_t t = 1; t <= 55; ++t) {
+    eng.RecordLocalInput(t, MakeInput(t, 1));
+    sent.Note(0xAB, t, MakeInput(t, 1));
+  }
+  const auto left = [&](uint32_t t) {
+    InputBytes b{};
+    return eng.GetLocalInput(t, &b) && b == MakeInput(t, 1);
+  };
+  eng.RecordLocalInput(56, MakeInput(56, 2));  // an engine that knows more keeps what it has
+  sent.GiveTo(eng, 0xAB, 51);
+  CHECK(eng.LocalSentMaxTick() == 56);
+  eng.Reset();
+  eng.SyncMatch(0xAB, 3, 2, xuids, 0, 1, 8);
+  CHECK(eng.LocalSentMaxTick() < 51);
+  sent.GiveTo(eng, 0xCD, 51);  // another match's
+  CHECK(eng.LocalSentMaxTick() < 51);
+  sent.GiveTo(eng, 0xAB, 51);
+  CHECK(eng.LocalSentMaxTick() == 55);
+  CHECK(left(51) && left(55) && !left(50));
+  // A tick that is not in the record (the game's own first send) stays unknown: it is not made up.
+  SentInputs gap;
+  gap.Note(0xAB, 51, MakeInput(51, 1));
+  gap.Note(0xAB, 53, MakeInput(53, 1));
+  eng.Reset();
+  eng.SyncMatch(0xAB, 3, 2, xuids, 0, 1, 8);
+  gap.GiveTo(eng, 0xAB, 51);
+  InputBytes none{};
+  CHECK(left(51) && left(53) && !eng.GetLocalInput(52, &none));
+  const SendSpan next = LocalSendSpan(51, 1, 7, eng.LocalSentMaxTick());
+  CHECK(next.first == 54 && next.last == 58);
+}
+
+// Two copies of one match, each with its own lead: intro, a fight, the break, a fight, the winner scene and the game's own
+// end. Copy 0 (the lead) stops at kEnd and tells copy 1, which plays up to kEnd with end_armed set: it stores the pad for
+// tick + delay but no longer sends. A time unit is a quarter of a frame, a step's own work two of them. Every pad sample is unique, so any tick the
+// copies play with different bytes shows.
+struct LeadModel {
+  static constexpr uint32_t kEnd = 440;
+  static bool Fight(uint32_t tick) { return (tick >= 60 && tick < 200) || (tick >= 260 && tick < 400); }
+
+  struct Packet {
+    int at;
+    uint32_t tick;
+    InputBytes bytes;
+    bool request = false;  // asks for the tick instead
+  };
+  struct Copy {
+    RollbackEngine eng;
+    SentInputs sent;
+    std::vector<Packet> in;
+    std::array<InputBytes, 32> ring{};  // this copy's own row of the guest's 32 slots
+    std::array<std::array<InputBytes, 2>, kEnd + 1> used{};
+    uint32_t tick = 0;
+    int next_time = 0;
+    int called = -1;  // when the step now waiting was first tried
+    int asked = 0;    // when it last asked for a tick
+    int intro_end = 0;
+    uint32_t most_ahead = 0;
+  };
+
+  Copy c[2];
+  uint64_t rng;
+  uint32_t samples = 0;
+  int end_at = INT_MAX;  // when copy 1 hears of the end
+  uint32_t armed_steps = 0;
+  uint64_t ended_rollbacks = 0;  // copy 0's, whose engine has let go of the match
+  uint32_t loss = 0;             // lost packets, in 100
+  bool answer_after_end = true;  // false: only the game's own handler answers once copy 0 has ended (the control)
+  uint32_t answered = 0;         // requests that only AnswerAfterEnd could serve
+  explicit LeadModel(uint64_t seed) : rng(seed * 2654435761u + 1) {}
+  uint32_t Rand(uint32_t n) {
+    rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+    return uint32_t(rng >> 33) % n;
+  }
+
+  void Send(Copy& to, int at, uint32_t tick, const InputBytes& bytes, bool request = false) {
+    if (loss != 0 && Rand(100) < loss) return;
+    to.in.push_back({at, tick, bytes, request});
+  }
+
+  // Copy i is asked for a tick: from the engine while it runs, after the end as OnType9Receive and the game's handler do
+  // (sub_8242FA90 state 2: from 2 * delay ticks before the end).
+  void Answer(uint32_t i, uint32_t tick, uint32_t delay, int at) {
+    InputBytes b{};
+    if (c[i].eng.Active()) {
+      if (c[i].eng.GetLocalInput(tick, &b)) Send(c[i ^ 1], at, tick, b);
+    } else if (tick <= kEnd && tick + 2 * delay >= kEnd && tick + 1 <= kEnd + delay) {
+      Send(c[i ^ 1], at, tick, c[i].ring[tick & 31u]);
+    } else if (const InputBytes* sent = answer_after_end ? c[i].sent.AnswerAfterEnd(kMatch, tick, kEnd) : nullptr) {
+      ++answered;
+      Send(c[i ^ 1], at, tick, *sent);
+    }
+  }
+
+  // A step that waits asks for the first missing tick, at most every 5 frames.
+  void Ask(uint32_t i, uint32_t next, int now, int one_way) {
+    if (now - c[i].asked < 20) return;
+    c[i].asked = now;
+    InputBytes b{};
+    for (uint32_t t = next > 16 ? next - 16 : 1; t <= next; ++t) {
+      if (c[i].eng.GetRealInput(i ^ 1, t, &b)) continue;
+      Send(c[i ^ 1], now + one_way, t, {}, /*request=*/true);
+      return;
+    }
+  }
+
+  static constexpr uint64_t kMatch = 0xF00D;
+
+  // `lead_of(copy, tick)` is the lead outside the fight; `keep` false leaves the sent bytes unprotected (the control).
+  template <typename LeadOf>
+  bool Run(uint32_t delay, int one_way, int jitter, int late, bool keep, LeadOf lead_of) {
+    const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+    for (uint32_t i = 0; i < 2; ++i) c[i].eng.SyncMatch(kMatch, 3, 2, xuids, i, delay, 8);
+    c[1].next_time = int(Rand(uint32_t(late) + 1));  // it starts later too
+    for (uint32_t i = 0; delay > 0 && i < 2; ++i) {  // the game's own first send, frame 0 + delay
+      const InputBytes b = MakeInput(++samples, uint8_t(i));
+      c[i].eng.RecordLocalInput(delay, b);
+      c[i].ring[delay & 31u] = b;
+      Send(c[i ^ 1], c[i].next_time + one_way, delay, b);
+    }
+    for (int now = 0; now < 40000 && (c[0].tick < kEnd || c[1].tick < kEnd); ++now) {
+      for (uint32_t i = 0; i < 2; ++i) {
+        Copy& me = c[i];
+        Copy& peer = c[i ^ 1];
+        for (size_t p = 0; p < me.in.size();) {
+          if (me.in[p].at > now) {
+            ++p;
+            continue;
+          }
+          const Packet got = me.in[p];
+          me.in.erase(me.in.begin() + long(p));
+          if (got.request) {
+            Answer(i, got.tick, delay, now + one_way);
+          } else {
+            me.eng.OnRemoteInput(kMatch, xuids[i ^ 1], got.tick, got.bytes);
+          }
+        }
+        if (now < me.next_time || me.tick >= kEnd) continue;
+        if (me.called < 0) me.called = now;
+        std::array<InputBytes, kMaxParticipants> inputs{};
+        bool pred = false;
+        if (const auto plan = me.eng.CheckRollback(me.tick)) {
+          me.eng.BeginResim(*plan);
+          while (me.eng.ResimActive()) {
+            const uint32_t r = me.eng.ResimNextTick();
+            (void)me.eng.PrepareTickInputs(r, true, inputs, &pred);
+            me.used[r] = {inputs[0], inputs[1]};
+            me.eng.CompleteResimTick();
+          }
+        }
+        const uint32_t next = me.tick + 1;
+        const bool fight = Fight(me.tick);
+        if (i == 1 && now >= end_at) {
+          if (!me.eng.HasAllRemoteReal(next)) {
+            Ask(i, next, now, one_way);
+            continue;
+          }
+          ++armed_steps;
+          for (uint32_t t = next; t <= std::max(next, me.eng.LocalSentMaxTick()); ++t) {
+            InputBytes b{};
+            if (me.eng.GetLocalInput(t, &b)) me.ring[t & 31u] = b;
+          }
+          InputBytes stored = MakeInput(++samples, uint8_t(i));
+          if (keep) stored = me.sent.Keep(kMatch, next + delay, stored);
+          me.ring[(next + delay) & 31u] = stored;
+          me.eng.RecordLocalInput(next + delay, stored);
+          InputBytes other{};
+          CHECK(me.eng.GetRealInput(i ^ 1, next, &other));
+          me.used[next][i] = me.ring[next & 31u];
+          me.used[next][i ^ 1] = other;
+        } else {
+          const bool low = fight || me.eng.HasUnconfirmed(me.tick);
+          const uint32_t lead = low ? delay : std::max(delay, lead_of(i, me.tick));
+          const SendSpan span = LocalSendSpan(next, delay, lead, me.eng.LocalSentMaxTick());
+          for (uint32_t t = span.first; !span.Empty() && t <= span.last; ++t) {
+            const InputBytes b = MakeInput(++samples, uint8_t(i));
+            me.eng.RecordLocalInput(t, b);
+            me.sent.Note(kMatch, t, b);
+            me.ring[t & 31u] = b;
+            Send(peer, now + one_way + int(Rand(uint32_t(jitter) + 1)), t, b);
+            me.most_ahead = std::max(me.most_ahead, t - next);
+          }
+          const StepDecision d = me.eng.PrepareTickInputs(next, fight && me.tick >= 10, inputs, &pred);
+          if (d != StepDecision::kAdvanceReal && d != StepDecision::kAdvancePredicted) {
+            Ask(i, next, now, one_way);
+            continue;
+          }
+          me.used[next] = {inputs[0], inputs[1]};
+        }
+        me.tick = next;
+        me.eng.NoteTickAdvanced(next);
+        me.next_time = std::max(me.called + 4, now + 2);
+        me.called = -1;
+        if (i == 1 && next == kEnd - 8) me.next_time += late;  // it hitches and falls behind copy 0
+        if (next == 60) me.intro_end = now;
+        if (i == 0 && next == kEnd) {
+          end_at = now + one_way;
+          if (const auto done = me.eng.SyncMatch(kMatch, 2, 2, xuids, i, delay, 8)) {  // state 2: the engine lets go of it
+            ended_rollbacks = done->rollbacks;
+          }
+        }
+      }
+    }
+    if (c[0].tick != kEnd || c[1].tick != kEnd) {
+      if (!answer_after_end) return false;
+      std::fprintf(stderr, "model stopped at ticks %u and %u, delay %u, one way %d\n", c[0].tick, c[1].tick, delay, one_way);
+      return false;
+    }
+    return true;
+  }
+  uint32_t Different() const {
+    uint32_t n = 0;
+    for (uint32_t t = 1; t <= kEnd; ++t) n += c[0].used[t] != c[1].used[t];
+    return n;
+  }
+};
+
+void TestLeadModelPlaysTheSameInputs() {
+  uint32_t unprotected_differ = 0, armed = 0;
+  for (uint64_t seed = 1; seed <= 200; ++seed) {
+    const uint32_t delay = uint32_t(seed % 4);
+    const int one_way = 1 + int(seed % 9), jitter = int(seed % 5);
+    // the wildest use: each copy's lead jumps at random, step by step
+    LeadModel m(seed);
+    CHECK(m.Run(delay, one_way, jitter, 40, true, [&m](uint32_t, uint32_t) { return m.Rand(11); }));
+    armed += m.armed_steps > 0;
+    CHECK(m.Different() == 0);
+    CHECK(m.c[0].most_ahead == 10 && m.c[1].most_ahead == 10);
+    CHECK(m.ended_rollbacks + m.c[1].eng.Summary().rollbacks > 0 || int(delay) * 4 >= one_way + jitter);
+    // the control: without keeping what was sent, the game's own store at the end changes a tick on one side only
+    LeadModel u(seed);
+    CHECK(u.Run(delay, one_way, jitter, 40, false, [&u](uint32_t, uint32_t) { return u.Rand(11); }));
+    unprotected_differ += u.Different() != 0;
+  }
+  g_armed = armed;
+  g_unprotected = unprotected_differ;
+  // The same with lost packets. The control answers requests after the end as the game does: copy 1 then waits for good in
+  // some matches (the review of 2026-12-24).
+  uint32_t hangs = 0, answered = 0;
+  for (uint64_t seed = 1; seed <= 200; ++seed) {
+    LeadModel m(seed), u(seed);
+    m.loss = u.loss = 30;
+    u.answer_after_end = false;
+    const uint32_t delay = m.Rand(3);
+    const int one_way = 2 + int(m.Rand(18));
+    (void)u.Rand(3), (void)u.Rand(18);
+    CHECK(m.Run(delay, one_way, 4, 40, true, [&m](uint32_t, uint32_t) { return m.Rand(11); }));
+    CHECK(m.Different() == 0);
+    answered += m.answered != 0;
+    hangs += !u.Run(delay, one_way, 4, 40, true, [&u](uint32_t, uint32_t) { return u.Rand(11); });
+  }
+  g_hangs = hangs;
+  g_answered = answered;
+  CHECK(answered >= 20);
+  CHECK(hangs >= 20);
+  CHECK(armed >= 150);
+  CHECK(unprotected_differ >= 120);
+}
+
+void TestPerPeerFramePaceMixedPingTag() {
+  // 4-player Tag scenario from log 229: peer A has 57 ms RTT (1.71f one-way) and is lagging 3.5 frames behind
+  // (est_remote = 94.8 -> max_remote_frame = 100 at delay=5 -> raw_ahead_A = 100 - 95 - 1.71 = +3.29).
+  // Peer B has 195 ms RTT (5.85f one-way) and is synced (max_remote_frame = 99 -> raw_ahead_B = 100 - 94 - 5.85 = +0.15).
+  // Old code combined min_remote_frame(99) with max_rtt(195) -> raw_ahead=+0.15, hiding peer A's +3.29f lag!
+  // Per-peer ComputeFramePaceUs takes max_i(ahead_i) = +3.29 and detects peer A's lag accurately.
+  const std::array<PeerPaceSample, 2> peers = {{
+      {100u, 57u},
+      {99u, 195u},
+  }};
+  float ema = 3.29f;
+  const int us = ComputeFramePaceUs(100u, peers, 5u, &ema);
+  CHECK(us > 16667 && us <= 17167);
+  CHECK(ema > 3.0f);
+
+  // Unknown RTT on ANY peer holds exact 16667 us without corrupting EMA.
+  const std::array<PeerPaceSample, 2> missing_rtt = {{
+      {100u, 57u},
+      {99u, std::nullopt},
+  }};
+  const float saved_ema = ema;
+  CHECK(ComputeFramePaceUs(100u, missing_rtt, 5u, &ema) == 16667);
+  CHECK(ema == saved_ema);
+
+  // Any peer with max_remote_frame == 0 returns 0 (no pacing yet).
+  const std::array<PeerPaceSample, 2> unstarted = {{
+      {100u, 57u},
+      {0u, 195u},
+  }};
+  CHECK(ComputeFramePaceUs(100u, unstarted, 5u, &ema) == 0);
+}
+
+void TestStallResendRangeCooldownAndDiag() {
+  // Stall cooldown is 0.75 * RTT clamped to [50 ms, 90 ms].
+  CHECK(StallResendCooldownUs(0) == 50000);
+  CHECK(StallResendCooldownUs(40) == 50000);
+  CHECK(StallResendCooldownUs(80) == 60000);
+  CHECK(StallResendCooldownUs(100) == 75000);
+  CHECK(StallResendCooldownUs(200) == 90000);
+
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0x3333u, 0};
+  eng.SyncMatch(0xBB01u, 3u, 3u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 1; t <= 5; ++t) {
+    eng.OnRemoteInput(0xBB01u, 0x2222u, t, MakeInput(2));
+    eng.OnRemoteInput(0xBB01u, 0x3333u, t, MakeInput(3));
+  }
+  // Peer 2 (0x3333) keeps sending up to tick 13; Peer 1 (0x2222) drops ticks 6, 7, 9 while tick 8 and 10 arrive (gap!).
+  for (uint32_t t = 6; t <= 13; ++t) eng.OnRemoteInput(0xBB01u, 0x3333u, t, MakeInput(3));
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 8u, MakeInput(2));
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 10u, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 5u);
+  CHECK(eng.ParticipantMaxRemoteFrame(1u) == 10u);
+  CHECK(eng.ParticipantMaxRemoteFrame(2u) == 13u);
+
+  const auto diag = eng.DiagnoseWindowStall(13u);
+  CHECK(diag.has_value());
+  if (diag) {
+    CHECK(diag->participant_idx == 1u);
+    CHECK(diag->earliest_missing_tick == 6u);
+    CHECK(diag->is_gap == true);
+  }
+
+  // CollectMissingTicksForStall returns earliest kMaxStallBurst (4) missing ticks in [6..13] for peer 1 (6, 7, 9, 11),
+  // skipping already-received ticks 8 & 10, keeping stall relay load below d4ro's 240/s UDP rate limit.
+  std::array<StallResendReq, kMaxWindow> reqs{};
+  bool any_gap = false;
+  const size_t n1 = eng.CollectMissingTicksForStall(13u, 1000000, 50000, reqs, &any_gap);
+  CHECK(any_gap == true);
+  CHECK(n1 == kMaxStallBurst);
+  CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 6u);
+  CHECK(reqs[1].tick == 7u && reqs[2].tick == 9u && reqs[3].tick == 11u);
+  CHECK(eng.Summary().proactive_resends == kMaxStallBurst);
+
+  // Within cooldown (40 ms < 50 ms): suppressed.
+  CHECK(eng.CollectMissingTicksForStall(13u, 1040000, 50000, reqs, &any_gap) == 0u);
+  // After cooldown (55 ms >= 50 ms): fires again.
+  CHECK(eng.CollectMissingTicksForStall(13u, 1055000, 50000, reqs, &any_gap) == kMaxStallBurst);
+
+  // Post-wait re-check semantics: PrepareTickInputs with count_stall=false returns kWaitWindow without incrementing
+  // window_stalls; once missing tick 6 arrives (matching prediction), re-check advances with 0 window_stalls!
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool used_pred = false;
+  for (uint32_t t = 6; t <= 13; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &used_pred) == StepDecision::kAdvancePredicted ||
+          eng.PrepareTickInputs(t, true, out, &used_pred) == StepDecision::kAdvanceReal);
+  }
+  CHECK(eng.Summary().window_stalls == 0u);
+  CHECK(eng.PrepareTickInputs(14u, true, out, &used_pred, /*count_stall=*/false) == StepDecision::kWaitWindow);
+  CHECK(eng.Summary().window_stalls == 0u);
+  // Missing tick 6 arrives during the 8 ms wait -> confirmed advances to 6 -> re-check for tick 14 advances!
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 6u, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 6u);
+  CHECK(!eng.HasPendingMisprediction());
+  const StepDecision recheck = eng.PrepareTickInputs(14u, true, out, &used_pred, /*count_stall=*/false);
+  CHECK(recheck == StepDecision::kAdvancePredicted);
+  CHECK(eng.Summary().window_stalls == 0u);
+}
+
+void TestLeadModelSpeed() {
+  // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
+  LeadModel slow(1), fast(1), one_sided(1);
+  CHECK(slow.Run(1, 9, 0, 0, true, [](uint32_t, uint32_t) { return 1u; }));
+  CHECK(fast.Run(1, 9, 0, 0, true, [](uint32_t, uint32_t) { return 2u; }));
+  CHECK(one_sided.Run(1, 9, 0, 0, true, [](uint32_t i, uint32_t) { return i == 0 ? 2u : 1u; }));
+  CHECK(slow.c[0].intro_end >= 60 * 4 + 20);
+  CHECK(fast.c[0].intro_end <= 60 * 4 + 12 && fast.c[1].intro_end <= 60 * 4 + 12);
+  CHECK(slow.Different() == 0 && fast.Different() == 0 && one_sided.Different() == 0);
+  // the fight itself runs on the match's delay again: as many ticks to roll back as before
+  CHECK(fast.c[0].eng.Summary().max_depth == slow.c[0].eng.Summary().max_depth);
+}
+
 }  // namespace
 
 int main() {
   TestSyncMatchAndCutKeys();
   TestPredictionHitAndMispredictionRollback();
+  TestLateInputKeepsNewerSlot();
   TestWindowCapAndResendHistory128();
   TestFourPlayerTagConfirmedTick();
   TestFramePaceAndRbCapWire();
@@ -858,6 +1645,27 @@ int main() {
   TestLiveSfxTickRollbackDedup();
   TestPrepareTickInputsStallsWhenMispredictionPending();
   TestLoadRefusedClearsStalePredictionsAcrossRoundBoundary();
+  TestUndoneKnockoutKeepsPredictedMarkers();
+  TestUndoneKnockoutKeepsPendingMisprediction();
+  TestRefusedLoadHoldsTheTickUntilItLoads();
+  TestRefusedLoadGivesUpAtTheLimit();
+  TestRefusedLoadLimitIsNotExtended();
+  TestLostCutGivesUpAtOnce();
+  TestRefusedLoadHoldEndsWithTheMatch();
+  TestLoadRefuserPicksAttempts();
+  TestZeroDelayRollbackAndPacing();
+  TestLocalSendSpan();
+  TestSentInputsAreKept();
+  TestSentInputsAnswerAfterTheEnd();
+  TestSentInputsReachAResetEngine();
+  TestLeadModelPlaysTheSameInputs();
+  TestLeadModelSpeed();
+  TestPerPeerFramePaceMixedPingTag();
+  TestStallResendRangeCooldownAndDiag();
+  std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
+              g_unprotected);
+  std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,
+              g_hangs);
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

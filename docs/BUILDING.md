@@ -6,7 +6,7 @@ files extracted from your own copy of *Dead or Alive 4*. Sections 1 to 11 are th
 Linux build is [section 12](#12-native-linux-build).
 
 The game is a static recompilation: the Xbox 360 code is translated ahead of time into C++
-(`generated/`, checked in), and the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) supplies the
+(`generated/`, not in this repository: section 8), and the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) supplies the
 runtime (kernel, GPU, audio, input). The port builds against the SDK fork
 [Dwreckgg/rexglue-sdk](https://github.com/Dwreckgg/rexglue-sdk) at the commit pinned in
 `netplay_sdk.txt`.
@@ -200,9 +200,18 @@ saved locations: `--game_data_root=<folder holding default.xex>` (the Game tab's
 off) and `--user_data_root=<folder>` (saves and the shader cache). Logs are in
 `out\build\win-amd64-release\logs\dead_or_alive_4_NNN.log`.
 
-## 8. Regenerating the recompiled code
+## 8. The recompiled code
 
-`generated/` is checked in, so a normal build does not need this. Only after adding a function address to
+`generated/` comes from the game's own program, so it is not in this repository. With your extracted game at
+`xex\DOA4` (the folder layout in section 3), the first build of section 6 makes it from your `default.xex`; git
+ignores the folder. When `sources.cmake` was still empty at the configure, run the configure and the build once more.
+
+The maintainers and the release workflow take the same files from a private repository, at the commit
+`generated_pin.txt` names: `py -3 -I tools\fetch_generated.py` (the workflow reads it with the Actions secret
+`GENERATED_READ_KEY`, a read-only key of that repository). After a change of the generated code: commit it in
+`generated/`, push that repository first, then put the new commit in `generated_pin.txt`.
+
+To regenerate it, for example after adding a function address to
 `hints.toml` (for example after a log line `Call to invalid or unregistered function at guest address
 0x...`), in the same `cmd` window as the build:
 
@@ -259,7 +268,9 @@ own DOAX2 disc and game files; each section whose variable is unset prints
 `<group>: SKIPPED (<VAR> unset)` and the rest still run. All are read-only:
 `DOA4_SUITCONV_DISC` (the DOAX2 ISO or an extracted folder), `DOA4_SUITCONV_GAME_DIR` (the DOA4 game
 folder), `DOA4_SUITCONV_ORACLE_DIR` (the reference converter's output: the 68 suit files and
-`manifest.txt`), `DOA4_SUITCONV_ORACLE040_DIR` (the same for the importer's current fixes level, 116 suit files, with a
+`manifest.txt`), `DOA4_SUITCONV_ORACLE040_DIR` (the 0.4.0 regression oracle, 116 suit files, with a `SHA1SUMS.txt`),
+`DOA4_SUITCONV_ORACLE041_DIR` (the 0.4.1 Stage 1 regression oracle, 116 suit files, with a `SHA1SUMS.txt`),
+`DOA4_SUITCONV_ORACLE042_DIR` (the same for the importer's current Stage 2 fixes level, 116 suit files, with a
 `SHA1SUMS.txt`), `DOA4_SUITCONV_LEVELS_DIR`, `DOA4_SUITCONV_TRACE_DIR` and `DOA4_SUITCONV_BUST_FILE`
 (the reference converter's per-level outputs, traces and bust strengths). `DOA4_SUITCONV_OUT` moves a
 runner's output folder, `DOA4_SUITCONV_ONLY` limits the all-suits sections to the designs it lists,

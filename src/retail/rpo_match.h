@@ -48,6 +48,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
@@ -71,6 +72,10 @@ struct InputInfo {  // from a type-9 input
 // nullopt: not a plain type-9 input. Accepts only: size >= 53; byte +2 == 9; BE16(+11) == 0; BE16(+0) == 28*count + 23
 // with count in 1..4; size == BE16(+0) + 2; the frame's top bit clear. Safe on any size, 0 bytes included.
 std::optional<InputInfo> ParseInput(std::span<const uint8_t> d);
+
+// The sender id a type-9 datagram claims (BE64 at +13): inputs, resend requests and the control codes alike. nullopt: not
+// a type-9, or too short to name one. The game always writes its own id there (sub_8242F368, sub_8242FA90, sub_824302F8).
+std::optional<uint64_t> InputSender(std::span<const uint8_t> d);
 
 // The first u16 (big-endian) is kBundleMagic. False for fewer than 2 bytes.
 bool IsBundle(std::span<const uint8_t> d);
@@ -430,13 +435,13 @@ bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v);
 
 // Task 7b (rulings MW-22, MW-23). The start's legal values. kStartDelayMin..kStartDelayMax is the game's own range, the
 // one delay::DelayInRange (rpo_delay.h) reports in; kReadyWishMax is the game's highest wish.
-inline constexpr int kStartDelayMin = 1;
+inline constexpr int kStartDelayMin = 0;
 inline constexpr int kStartDelayMax = 10;
 inline constexpr uint32_t kReadyWishMax = 10;
 
 // Precondition: a type-9 datagram with frame word 0xFFFFFFFF. True iff it holds 45 bytes or more, the BE u32 at +37 is
-// exactly 0x3F800000 (the float 1.0: the copy count) and the BE float at +41 (the delay) equals one of 1.0f .. 10.0f.
-// Reads nothing else. Longer ones pass by the same rule (the game makes 53 bytes).
+// exactly 0x3F800000 (the float 1.0: the copy count) and the BE u32 at +41 (the delay) equals the exact IEEE-754 bits
+// of one of +0.0f .. 10.0f (rejecting -0.0f). Reads nothing else. Longer ones pass by the same rule (the game makes 53 bytes).
 bool LegalStart(std::span<const uint8_t> d);
 
 // Precondition: a type-8 datagram (byte +2 == 8). With 26 bytes or more and byte +21 == 1 (the ready message): true iff
@@ -620,6 +625,22 @@ inline constexpr uint32_t ResendDelayOverride(uint32_t raw_frame, uint32_t tick,
   const uint32_t guest_max = delay > 0 ? (tick + delay - 1u) : 0u;
   if (delay > 0 && req <= guest_max) return 0;
   return req - tick + 1u;
+}
+
+// 1b. The first tick at an input delay of 0 (0-frame auto delay in rollback fights). Tick 0 has no input from anyone: the
+//    receiver drops a frame below tick + 1, so no player ever sees another's frame 0 and both must take it as neutral.
+//    With a delay of 1 or more nothing is stored for frame 0. At 0 the game's own store (sub_8242F270) writes this
+//    player's pad there, and the joiner, whose latch reads the sub-slot just written, would run tick 0 with a pad the
+//    host never got. Returns the guest address of the 28 bytes to clear after that store, or nothing for any other
+//    frame, state, player or sub-slot. store_sub = the block's word at kNmStoreSub.
+inline constexpr uint32_t kNmStoreSub = 60;             // the sub-slot (0..3) sub_8242F270 writes
+inline constexpr uint32_t kInputRingAt = 0x830C1CFCu;   // per member 32 slots of 4 sub-slots of 28 bytes
+inline constexpr uint32_t kInputSubBytes = 28;
+inline std::optional<uint32_t> FirstTickInputAt(const NetmatchView& v, uint64_t local_id, uint32_t store_sub) {
+  if (v.state != 3 || v.tick != 0 || v.delay != 0 || store_sub >= 4) return std::nullopt;
+  const LocalMember local = FindLocal(v, local_id);
+  if (!local.is_member) return std::nullopt;
+  return kInputRingAt + local.index * (32u * 4u * kInputSubBytes) + store_sub * kInputSubBytes;
 }
 
 // 2. sub_82434D48 (room_HostOnClientRequest) case 0x0F mode 3 OOB write: scans the roster at 0x833FBFA6
@@ -826,7 +847,62 @@ inline constexpr uint32_t kKeepaliveRefreshFrames = 600u;  // 10.0s (2.5 keepali
 inline constexpr uint32_t kKeepaliveGameFreshMs = 4000u;   // recent kChanGame packet proves peer's game loop is alive
 
 bool IsRoomKeepalivePacket(std::span<const uint8_t> d);
+
+// The two messages a join hangs on: the joiner's request (type 0, 43 bytes) and the host's accept (type 1: 0xDA bytes and
+// 0x3E per member, the count at +0xD5). The game sends each once and the joiner gives up after 10 s ("Could not join game
+// session"), so one lost datagram failed the join. Both carry the sender's system time in the match id field (sub_8242C418):
+// two datagrams with equal bytes are copies of one, never two joins. The host's refusal (type 2) carries none and is not one.
+bool IsJoinPacket(std::span<const uint8_t> d);
 bool ShouldRefreshKeepaliveSilence(uint32_t doa4_silence_frames, std::optional<uint32_t> game_silence_ms);
+
+// 10. Lobby datagrams and rollback. The game handles a lobby datagram (a join, a leave, a member list, room settings)
+//     inside the fight tick it came in, and what it writes (the member table 0x833F81D0 with its list version, the room
+//     state after it) lies in the memory a rollback rewinds. A rollback to before that tick undid the handling, and the
+//     datagram was gone: a player who joined during a fight was missing from the host's list, and the next list went out
+//     under a version the others already had. So what the game took in the undone ticks is given to it once more.
+//
+// Whether an undone datagram is given again. Not: a fight input (type 9: the rollback engine's own), a room keepalive (5)
+// and chat (22), whose guest state is put back after the load (rpo_rollback_runtime.cpp), voice (7: played already), and
+// the probes (4, 12, 13: a search's, which does nothing while a fight runs; a lost answer is asked for again).
+bool ReplaysAfterRollback(std::span<const uint8_t> d);
+
+// The datagrams the game took lately, each under the tick of the frame head before it, and the ones it is owed. The
+// savestate of tick T is made at the first frame head of T, so everything taken under T or later is undone by a load of T.
+// NOT thread-safe: the caller locks.
+class LobbyReplay {
+ public:
+  struct Datagram {
+    uint32_t from = 0;
+    Bytes d;
+  };
+  // A frame head of a fight under rollback (a re-simulated one too): what the game takes from now on belongs to `tick`.
+  void Head(uint32_t tick);
+  // The savestate of `cut_tick` was loaded: everything taken under it or later is owed again, in the order it came and
+  // before what is still owed. The packet types of those that became owed.
+  std::vector<uint8_t> Rewind(uint32_t cut_tick);
+  // No rollback any more (the fight's end, another match): nothing is noted; what is owed stays owed.
+  void Off();
+  // The game took this datagram (from the wire or from Next).
+  void Took(uint32_t from, std::span<const uint8_t> d);
+  // The next one owed.
+  std::optional<Datagram> Next();
+  void Clear();
+  size_t noted() const { return taken_.size(); }
+
+  // How far back a load can reach, with room to spare (the window is 8 ticks, the savestate at most a few before it).
+  static constexpr uint32_t kKeepTicks = 128;
+  static constexpr size_t kMaxNoted = 256;
+
+ private:
+  struct Taken {
+    uint32_t tick = 0;
+    Datagram g;
+  };
+  bool on_ = false;
+  uint32_t tick_ = 0;
+  std::deque<Taken> taken_;
+  std::deque<Datagram> owed_;
+};
 
 // Whether send-before-wait / frame-top wait applies to this match step: fights always, scope=1 everywhere,
 // and low-delay (1..2) select scenes so character/stage select runs at 60 Hz instead of stalling to ~40 Hz.

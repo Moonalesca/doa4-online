@@ -186,6 +186,93 @@ void TestSchedule() {
   }
 }
 
+// ---- the sweep: many windows in one replay ------------------------------------------------------------------------
+
+void TestSweepParse() {
+  {
+    const SweepConfig c = ParseSweep(nullptr, nullptr);
+    Check(c.every == 0 && c.masks.empty() && c.refused.empty(), "sweep parse off");
+  }
+  {
+    const SweepConfig c = ParseSweep("20", nullptr);
+    Check(c.every == 20 && c.masks.empty() && c.refused.empty(), "sweep parse every alone");
+  }
+  {
+    const SweepConfig c = ParseSweep("1", "0,0x1,0X3fF,16");
+    Check(c.refused.empty() && c.every == 1, "sweep parse masks: accepted");
+    Check(c.masks == std::vector<uint32_t>{0u, 1u, 0x3FFu, 16u}, "sweep parse masks: values and order");
+  }
+  Check(ParseSweep("100000", nullptr).every == 100000u, "sweep parse every: largest");
+  for (const char* v : {"0", "100001", "", "-1", "1x", "99999999999"}) {
+    const SweepConfig c = ParseSweep(v, nullptr);
+    Check(c.refused == "every not 1..100000" && c.every == 0, std::string("sweep parse every refused: '") + v + "'");
+  }
+  for (const char* v : {"", ",", "1,", ",1", "1,,2", "0x", "0xg", "1 ,2", "-1", "0x1FFFFFFFF", "4294967296"}) {
+    const SweepConfig c = ParseSweep("5", v);
+    Check(c.refused == "masks not a list" && c.every == 0 && c.masks.empty(),
+          std::string("sweep parse masks refused: '") + v + "'");
+  }
+  Check(ParseSweep("5", "4294967295").masks == std::vector<uint32_t>{0xFFFFFFFFu}, "sweep parse masks: largest");
+  Check(ParseSweep(nullptr, "1").refused == "masks without every", "sweep parse masks without every");
+}
+
+// The next start frame, or -1 when the schedule stays.
+int64_t Next(const Schedule& s, int64_t np, uint32_t every) {
+  uint32_t f = 77;
+  if (!SweepNext(s, np, every, &f)) return f == 77 ? -1 : -2;  // -2: a refusal wrote its output
+  return int64_t(f);
+}
+
+void TestSweepNext() {
+  {
+    Schedule s(100);
+    Check(Next(s, 99, 20) == -1 && Next(s, 100, 20) == -1, "sweep waits for F");
+    Check(Next(s, 101, 20) == 101, "sweep F passed unseen: starts at this cut");
+    Check(Next(s, -1, 20) == -1, "sweep np -1: nothing");
+  }
+  {
+    Schedule s(100);
+    Run(s, Range(100, 103));
+    Check(Next(s, 104, 20) == -1 && Next(s, 108, 20) == -1, "sweep first pass: stays up to F + 8");
+    Check(Next(s, 109, 20) == 129, "sweep F + 8 passed unseen: a new window later");
+  }
+  {
+    Schedule s(100);
+    Run(s, Range(100, 108));
+    Check(Next(s, 109, 20) == -1, "sweep load issued, no answer yet: stays");
+    s.Loaded();
+    Check(Next(s, 101, 20) == -1, "sweep re-run start: stays");
+    Run(s, Range(101, 107));
+    Check(Next(s, 108, 20) == -1, "sweep re-run's last frame: stays");
+    Run(s, {108});
+    Check(Next(s, 109, 20) == 128, "sweep done: F + 8 + every");
+    Check(Next(s, 200, 20) == 200, "sweep done, that frame already passed: this cut");
+    Check(Next(s, 109, 0) == -1, "sweep off: a done window stays the only one");
+    Check(Next(s, -1, 20) == -1, "sweep done, a cut without a frame number: nothing");
+  }
+  {
+    Schedule s(100);
+    Run(s, Range(100, 108));
+    s.Refused("audio callback pending");
+    Check(Next(s, 109, 20) == 129, "sweep refused load: tried again later");
+    Check(Next(s, -1, 20) == -1, "sweep refused, a cut without a frame number: nothing");
+  }
+  {
+    Schedule s(100);
+    Run(s, Range(100, 108));
+    s.Loaded();
+    Run(s, {101, 103});
+    Check(Next(s, 104, 20) == -1, "sweep lost: no further window, the state is not known");
+  }
+  {
+    Schedule s(100);
+    Run(s, Range(100, 108));
+    s.Refused("x");
+    Check(Next(s, int64_t(kMaxF), 1) == -1, "sweep past the largest F: ends");
+    Check(Next(s, int64_t(kMaxF) - 1, 1) == int64_t(kMaxF), "sweep at the largest F: allowed");
+  }
+}
+
 // ---- the refusals before a load -----------------------------------------------------------------------------------
 
 PreLoad Good() {
@@ -609,6 +696,8 @@ int main() {
   TestParse();
   TestD3dPins();
   TestSchedule();
+  TestSweepParse();
+  TestSweepNext();
   TestPreLoad();
   TestRunLoad();
   TestCompare();

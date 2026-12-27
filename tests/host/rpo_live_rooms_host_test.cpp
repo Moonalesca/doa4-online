@@ -23,6 +23,7 @@
 #include "../../src/retail/rpo_carrier.h"  // match-wait Task 8a: the carrier's counters
 #include "../../src/retail/rpo_conn_type.h"
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
+#include "../../src/retail/rpo_desync.h"
 #include "../../src/retail/rpo_live.h"
 #include "../../src/retail/rpo_max_ping.h"
 #include "../../src/retail/rpo_net.h"
@@ -252,6 +253,7 @@ struct Q {
 // ---- part 1: before any start ----
 static void InitialValues() {
   CHECK(live::CurrentSid() == 0 && !live::Hosting() && !live::CurrentMembers().has_value());
+  CHECK(!live::CreateAlpha152() && !live::CurrentRoomAlpha152() && !live::RoomHasAlpha152(kRoomSid));
   const live::RoomCounters c = live::Counters();
   CHECK(c.late_deleted == 0 && c.expired == 0 && c.heartbeats == 0 && c.set_tickets == 0 && c.rtt_reports == 0);
   CHECK(!live::Ready(1) && live::BeginSearch() == 0 && live::HeldUntil(1) == 0);
@@ -1683,8 +1685,11 @@ static void RoomStartedHookOnce() {
 // buffer given to SetMatchBlock, its offsets literals (+0 state, +4 members, +8 match id, +24 the ids, big-endian;
 // rpo_match.h's table, the game's step sub_8242F6E0). Inputs are built by hand from rpo_match.h's layout.
 static constexpr uint64_t kMwMatchA = 0x00000A11CE000077ull, kMwMatchB = 0x00000B0B0B000099ull;
-static constexpr uint64_t kMwMe = 0x00000C0C0C000011ull, kMwOther = 0x00000D0D0D000022ull;
-static constexpr uint64_t kMwStranger = 0x00000E0E0E000033ull;  // in no match table
+// The host is the other fighter; the stranger is the room's third member, in no match table. Their ids are their numbers'
+// own (rpo_addr.h XuidOf, by hand): the live carrier drops a type-9 that names anyone but its sender.
+static constexpr uint32_t kMwStrangerNumber = 0x0D0E0F;
+static constexpr uint64_t kMwMe = 0x00000C0C0C000011ull, kMwOther = 0x00090000000A0B0Cull;
+static constexpr uint64_t kMwStranger = 0x00090000000D0E0Full;
 static uint8_t g_mw_block[14616];  // match::kNetmatchReadSize; static: a block must outlive every Recv
 
 static void MwPut(uint8_t* p, uint64_t v, int n) {
@@ -1700,8 +1705,9 @@ static Bytes MwInput(uint64_t match_id, uint64_t sender, uint32_t frame) {  // 5
   MwPut(b.data() + 21, frame, 4);
   return b;
 }
-// An online start that is in the room kRoomSid with the host as its other member; true once the carrier has the room.
-static bool MwJoin(FakeServer& fake, const Env& extra = {}) {
+// An online start that is in the room kRoomSid with the host as its other member (and the stranger as a third when
+// asked for); true once the carrier has the room.
+static bool MwJoin(FakeServer& fake, const Env& extra = {}, bool with_stranger = false) {
   if (!fake.Start() || !StartOnline(fake, extra)) return false;
   At(2000);
   const uint32_t t = live::BeginJoin(kRoomSid);
@@ -1710,27 +1716,28 @@ static bool MwJoin(FakeServer& fake, const Env& extra = {}) {
   ms.sid = live::SidBytes(kRoomSid);
   ms.token = Tok77();
   ms.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0)};
+  if (with_stranger) ms.members.push_back(M(kMwStrangerNumber, "THIRD", 0));
   fake.PushMembers(ms);
   return WaitUntil([&] { Frame(2100); return live::CurrentMembers().has_value(); }, 500) &&
          WaitUntil([&] { return fake.udp_count(wire::kKindHello0) >= 1; }, 500) && live::MatchCarrier() != nullptr;
 }
-// The host's `payload` into the carrier's ring; true once the carrier delivered it.
-static bool MwFeed(FakeServer& fake, const Bytes& payload) {
+// Member `from`'s `payload` into the carrier's ring; true once the carrier delivered it.
+static bool MwFeed(FakeServer& fake, const Bytes& payload, uint32_t from = kHostNumber) {
   doa4::rpo::Carrier* k = live::MatchCarrier();
   if (k == nullptr) return false;
   const uint32_t d0 = k->counters().delivered;
   wire::Relay r;
   r.token = Tok77();
-  r.from = kHostNumber;
+  r.from = from;
   r.to = 0x010203;
   r.chan = 0;
   r.payload = payload;
   return fake.SendUdp(wire::Encode(r)) && WaitUntil([&] { return k->counters().delivered == d0 + 1; }, 500);
 }
-static bool MwRecvIs(const Bytes& want) {
+static bool MwRecvIs(const Bytes& want, uint32_t want_from = kHostNumber) {
   Bytes d;
   uint32_t from = 0;
-  return live::GamePort().Recv(&d, &from) && d == want && from == kHostNumber;
+  return live::GamePort().Recv(&d, &from) && d == want && from == want_from;
 }
 static bool MwRecvNone() {
   Bytes d;
@@ -1747,7 +1754,7 @@ static void InputsOnlyRecv() {
   short21[2] = 4;  // not a type-9 (the guard refuses a short one): a steady small datagram of the game
   {
     FakeServer fake({});
-    CHECK(MwJoin(fake));
+    CHECK(MwJoin(fake, {}, true));
     MwPut(g_mw_block + 0, 3, 4);
     MwPut(g_mw_block + 4, 2, 4);
     MwPut(g_mw_block + 8, kMwMatchA, 8);
@@ -1755,7 +1762,8 @@ static void InputsOnlyRecv() {
     MwPut(g_mw_block + 32, kMwOther, 8);
     CHECK(!live::MatchGuardOn() && live::NonmemberInputs() == 0);
     live::SetMatchBlock(g_mw_block);
-    for (const Bytes& b : {ctl, a5, strange, a6, short21, b7}) CHECK(MwFeed(fake, b));
+    CHECK(MwFeed(fake, ctl) && MwFeed(fake, a5) && MwFeed(fake, strange, kMwStrangerNumber));
+    for (const Bytes& b : {a6, short21, b7}) CHECK(MwFeed(fake, b));
     {
       live::InputsOnly only(kMwMatchA);
       CHECK(MwRecvIs(a5));
@@ -1780,10 +1788,23 @@ static void InputsOnlyRecv() {
   }
   {  // m6: after the reset no block is set (a stranger's input passes, the guard stays off) and K is 4 again
     FakeServer fake({});
-    CHECK(MwJoin(fake));
-    CHECK(MwFeed(fake, strange));
-    CHECK(MwRecvIs(strange));
+    CHECK(MwJoin(fake, {}, true));
+    CHECK(MwFeed(fake, strange, kMwStrangerNumber));
+    CHECK(MwRecvIs(strange, kMwStrangerNumber));
     CHECK(!live::MatchGuardOn() && live::NonmemberInputs() == 0);
+    {  // the wiring of owns_sender: the third member plays the host's input; the host's own one after it arrives
+      const uint32_t f0 = live::MatchCarrier()->counters().input_forged;
+      wire::Relay forged;
+      forged.token = Tok77();
+      forged.from = kMwStrangerNumber;
+      forged.to = 0x010203;
+      forged.chan = 0;
+      forged.payload = a6;
+      CHECK(fake.SendUdp(wire::Encode(forged)));
+      CHECK(MwFeed(fake, a5));
+      CHECK(live::MatchCarrier()->counters().input_forged == f0 + 1);
+      CHECK(MwRecvIs(a5) && MwRecvNone());
+    }
     const Bytes s1 = MwInput(kMwMatchA, kMwMe, 1), s2 = MwInput(kMwMatchA, kMwMe, 2);
     CHECK(live::GamePort().Send(kHostNumber, s1) && live::GamePort().Send(kHostNumber, s2));
     std::vector<Bytes> sent;
@@ -1802,6 +1823,159 @@ static void InputsOnlyRecv() {
     CHECK(sent.size() == 2 && sent[1].size() > 4 && sent[1][0] == 0xFF && sent[1][1] == 0xB1 && sent[1][3] == 2);
     live::ResetForTest();
   }
+}
+
+// ---- the in-match desync check: OnFightRow, the packets of the other fighter, the line and the notice ----
+// The rule itself is rpo_desync_host_test.cpp's; here: who sends to whom, what reaches the rule, and what a finding does.
+static constexpr uint64_t kMwOwn = 0x0009000000010203ull;  // the id of our own number, 0x010203
+static Bytes MwDigest(uint64_t match, uint32_t tick, uint64_t s0, uint64_t s1, uint64_t rn) {
+  namespace ds = doa4::rpo::desync;
+  const auto d = ds::Pack({ds::MatchKey(match), tick, ds::PackState(s0, s1, rn)});
+  return Bytes(d.begin(), d.end());
+}
+// A digest from `from`, then a plain game datagram behind it on the same socket: once the game has that one, the digest
+// was handled too, and it did not reach the game.
+static bool MwDigestIn(FakeServer& fake, const Bytes& digest, uint32_t from = kHostNumber) {
+  static uint32_t frame = 1000;
+  wire::Relay r;
+  r.token = Tok77();
+  r.from = from;
+  r.to = 0x010203;
+  r.chan = 0;
+  r.payload = digest;
+  const Bytes after = MwInput(kMwMatchA, kMwOther, ++frame);
+  return fake.SendUdp(wire::Encode(r)) && MwFeed(fake, after) && MwRecvIs(after) && MwRecvNone();
+}
+static bool MwSentIs(FakeServer& fake, const std::vector<Bytes>& want);  // below
+static size_t MwCountTo(FakeServer& fake, uint32_t to) {
+  size_t n = 0;
+  for (const auto& d : fake.udp_received()) {
+    const auto m = wire::DecodeRelay(d);
+    n += m && m->chan == 0 && m->to == to;
+  }
+  return n;
+}
+static void MwFight(uint64_t match, std::initializer_list<uint64_t> ids) {
+  std::memset(g_mw_block, 0, 64);
+  MwPut(g_mw_block + 0, 3, 4);
+  MwPut(g_mw_block + 4, ids.size(), 4);
+  MwPut(g_mw_block + 8, match, 8);
+  int i = 0;
+  for (const uint64_t id : ids) MwPut(g_mw_block + 24 + 8 * i++, id, 8);
+  live::SetMatchBlock(g_mw_block);
+}
+
+static void FightDesync() {
+  const uint64_t h = 1ull << 60;  // the digest carries the high bits
+  const std::string notice =
+      "This match is out of sync: your game and HOST's no longer agree. If the results differ, it won't count.";
+  auto said = [&](const std::string& part) {  // how many lines of the log hold `part`
+    std::lock_guard<std::mutex> lock(g_log.mu);
+    int lines_with = 0;
+    for (const auto& l : g_log.lines) lines_with += l.find(part) != std::string::npos;
+    return lines_with;
+  };
+  {
+    FakeServer fake({});
+    CHECK(MwJoin(fake, {}, true));
+    live::SetMatchRepeats(0);
+    MwFight(kMwMatchA, {kMwOwn, kMwOther});
+    for (uint32_t t = 1; t <= 60; ++t) live::OnFightRow(kMwMatchA, t, t * h, 0, 0);
+    // one digest every 30 ticks, to the other fighter only
+    CHECK(MwSentIs(fake, {MwDigest(kMwMatchA, 30, 30 * h, 0, 0), MwDigest(kMwMatchA, 60, 60 * h, 0, 0)}));
+    CHECK(MwCountTo(fake, kMwStrangerNumber) == 0);
+    // the same digest back: in sync; a third member's digests are not looked at
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 60, 60 * h, 0, 0)));
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 60, 1 * h, 0, 0), kMwStrangerNumber));
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 90, 1 * h, 0, 0), kMwStrangerNumber));
+    CHECK(MwDigestIn(fake, Bytes{0xFF, 0xB4, 1}));  // a bad one is kept from the game too
+    live::OnFightRow(kMwMatchA, 90, 2 * h, 0, 0);
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 90, 2 * h, 1 * h, 0)));  // the first tick that differs
+    live::OnFightRow(kMwMatchA, 91, 0, 0, 0);
+    CHECK(said("desync: match ") == 1 && said(": checked 1 times, no difference") == 1);
+    CHECK(said("out of sync") == 0 && live::CurrentFriendToast().empty());
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 120, 2 * h, 1 * h, 0)));
+    live::OnFightRow(kMwMatchA, 120, 2 * h, 0, 0);  // the second one
+    CHECK(said("desync: out of sync with HOST (number 658188): match ") == 1);
+    CHECK(said(" tick 120, side 1 differs (ours ") == 1);
+    CHECK(live::CurrentFriendToast() == notice);
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, 150, 2 * h, 1 * h, 0)));
+    live::OnFightRow(kMwMatchA, 150, 2 * h, 0, 0);
+    CHECK(said("out of sync") == 1);  // told once
+    // the next match, and this time their digest is there first: its line is said too
+    CHECK(MwDigestIn(fake, MwDigest(kMwMatchB, 30, 5 * h, 0, 0)));
+    MwFight(kMwMatchB, {kMwOwn, kMwOther});
+    live::OnFightRow(kMwMatchB, 30, 5 * h, 0, 0);
+    CHECK(said(": checked 1 times, no difference") == 2);
+    live::ResetForTest();
+  }
+  {  // a copy that only watches: nothing sent, nothing found; the same with a match table of another match, or none
+    FakeServer fake({});
+    CHECK(MwJoin(fake, {}, true));
+    live::SetMatchRepeats(0);
+    auto differ = [&](uint32_t from_tick) {
+      for (uint32_t t = from_tick; t < from_tick + 120; t += 30) {
+        live::OnFightRow(kMwMatchA, t, h, 0, 0);
+        CHECK(MwDigestIn(fake, MwDigest(kMwMatchA, t, 2 * h, 0, 0)));
+      }
+      live::OnFightRow(kMwMatchA, from_tick + 121, h, 0, 0);
+    };
+    live::OnFightRow(kMwMatchA, 30, h, 0, 0);  // no table yet
+    MwFight(kMwMatchA, {kMwOther, kMwStranger});
+    differ(60);
+    MwFight(kMwMatchB, {kMwOwn, kMwOther});
+    differ(210);
+    CHECK(MwCountTo(fake, kHostNumber) == 0 && MwCountTo(fake, kMwStrangerNumber) == 0);
+    CHECK(said("out of sync") == 0 && live::CurrentFriendToast().empty());
+    MwFight(kMwMatchA, {kMwOwn, kMwOther});  // and as a fighter it is all looked at
+    differ(360);
+    CHECK(said("out of sync") == 1);
+    live::ResetForTest();
+  }
+  live::SetMatchBlock(nullptr);
+  live::OnFightRow(kMwMatchA, 30, h, 0, 0);  // offline: nothing to do, no crash
+}
+
+// ---- lobby datagrams and rollback: what GamePort().Recv gives after a load (the rule is rpo_match_host_test.cpp's) ----
+static void LobbyReplayRecv() {
+  const auto lobby = [](uint8_t type, uint8_t mark) {
+    Bytes b(43, mark);
+    MwPut(b.data(), 41, 2);
+    b[2] = type;
+    MwPut(b.data() + 11, 0, 2);
+    return b;
+  };
+  const Bytes join = lobby(0, 1), list = lobby(10, 2), later = lobby(6, 3), beat = lobby(8, 4);
+  const Bytes a5 = MwInput(kMwMatchA, kMwOther, 5);
+  FakeServer fake({});
+  CHECK(MwJoin(fake, {}, true));
+  CHECK(MwFeed(fake, beat) && MwRecvIs(beat));  // no fight yet: not noted
+  live::LobbyReplayHead(20);
+  CHECK(MwFeed(fake, join, kMwStrangerNumber) && MwRecvIs(join, kMwStrangerNumber));
+  live::LobbyReplayHead(21);
+  CHECK(MwFeed(fake, list) && MwRecvIs(list));
+  CHECK(MwRecvNone());
+  CHECK(MwFeed(fake, later) && MwFeed(fake, a5));  // came, not taken yet
+  CHECK(live::LobbyReplayRewind(20).size() == 2);
+  {
+    live::InputsOnly only(kMwMatchA);  // the fight's own wait for inputs gets none of them
+    CHECK(MwRecvIs(a5));
+  }
+  CHECK(MwRecvIs(join, kMwStrangerNumber));  // the undone ones first, then what is new
+  CHECK(MwRecvIs(list));
+  CHECK(MwRecvIs(later));
+  CHECK(MwRecvNone());
+  CHECK(live::LobbyReplayRewind(20).size() == 3);  // a second load undoes them all
+  live::LobbyReplayOff();                   // the fight ends: they are still given
+  CHECK(MwRecvIs(join, kMwStrangerNumber) && MwRecvIs(list) && MwRecvIs(later) && MwRecvNone());
+  live::LobbyReplayHead(5);
+  CHECK(MwFeed(fake, join) && MwRecvIs(join));
+  CHECK(live::LobbyReplayRewind(5).size() == 1);
+  live::ResetForTest();  // out of the room: nothing is owed to the next one
+  FakeServer next({});
+  CHECK(MwJoin(next));
+  CHECK(MwRecvNone());
+  live::ResetForTest();
 }
 
 // ---- match-wait Task 8b, Part 1: the test switch DOA4_RPO_SIM_DROP_END_ACKS, from the start to GamePort().Send ----
@@ -3201,9 +3375,16 @@ static void LookupFailureDoesNotQueueNotify() {
     const char* want_notice;
   };
   const Case cases[] = {
-      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 2, 4, "That lobby is full."},
-      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 0, 4, "That lobby has private slots only."},
+      // Not invited: the public slots are taken, whether the private ones are too or not.
+      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 2, 4, "No public slots are available in that lobby."},
+      {wire::kRoomLookupStatusFull, 0, 2, 2, 2, 0, 4, "No public slots are available in that lobby."},
+      // Not invited, a lobby made without a public slot.
+      {wire::kRoomLookupStatusFull, 0, 0, 4, 0, 1, 4, "That lobby has private slots only."},
+      {wire::kRoomLookupStatusFull, 0, 0, 4, 0, 4, 4, "That lobby is full."},
+      // Invited: every slot is taken.
       {wire::kRoomLookupStatusFull, wire::kLookupFlagHasInvite, 2, 2, 2, 0, 4, "That lobby is full."},
+      {wire::kRoomLookupStatusFull, wire::kLookupFlagHasInvite, 2, 2, 2, 2, 4, "That lobby is full."},
+      {wire::kRoomLookupStatusFull, wire::kLookupFlagHasInvite, 0, 4, 0, 4, 4, "That lobby is full."},
       {wire::kRoomLookupStatusInviteOnly, wire::kLookupFlagInviteOnly, 2, 2, 1, 0, 4, "That lobby is invite-only."},
       {wire::kRoomLookupStatusNoRoom, 0, 0, 0, 0, 0, 0, "That lobby is no longer open."},
   };
@@ -3644,7 +3825,7 @@ static void InOnlineMatchTracksRoomStartAndPresenceCtx() {
 }
 
 // Task 6: ConnType auto-posting on sign-in/reconnect, MEMBERS flag decoding, Max Ping join & probe flows,
-// StatusProbeRequired fallback, TakePingRefusal, Step 6 TypeRoomRejoin, and Friends preflight probe.
+// StatusProbeRequired fallback, TakeJoinRefusal, Step 6 TypeRoomRejoin, and Friends preflight probe.
 struct ProbeResponder {
   SOCKET s = INVALID_SOCKET;
   uint16_t port = 0;
@@ -3779,6 +3960,161 @@ static void ConnTypeAutoPostAndMembersFlags() {
   live::ResetForTest();
 }
 
+// The room's Max Ping survives a host change also where the server cannot re-add it: in the claim's own record, which the
+// fallback create and a re-create after a server restart reuse. The new host's own setting for rooms it creates (200) is
+// not it. Wrong versions: no cap in the claim; the new host's setting. Then an uncapped room: no cap is invented. Then two
+// joins whose listing does not say the cap a claim needs: a stale list (the server's probe grant tells it) and an invited
+// friend, who joins without a probe.
+static void ClaimKeepsTheRoomsMaxPing() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  struct Case {
+    uint16_t cap, listed_cap;
+    bool invited;
+  };
+  for (const Case& cs : {Case{100, 100, false}, Case{0, 0, false}, Case{100, 0, false}, Case{100, 0, true}}) {
+    const uint16_t cap = cs.cap;
+    ProbeResponder host_udp;
+    CHECK(host_udp.Start(true, 0));
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch)
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{
+                     r.seq, {Entry(kRoomSid, kHostNumber, RecordForMaxPing(kHostNumber, cs.listed_cap))}})}};
+      if (r.type == wire::kTypeRoomLookup) {
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        res.status = wire::kRoomLookupStatusOk;
+        res.flags = uint8_t(wire::kLookupFlagHasRoom | wire::kLookupFlagHasInvite);
+        res.pub_slots = 8;
+        res.effective_cap = 8;
+        res.room = Entry(kRoomSid, kHostNumber, RecordForMaxPing(kHostNumber, cap));
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomJoin && cap != 0 && !cs.invited)
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+      if (r.type == wire::kTypeRoomProbeReq)
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, 0, cap, kHostNumber, {127, 0, 0, 1},
+                                                                              host_udp.port, Tok77()})}};
+      if (r.type == wire::kTypeRoomJoinPing)
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      if (r.type == wire::kTypeRoomClaim)  // refused for good: the client creates a fresh room
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 3, {}})}};
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetCreateMaxPing(200);
+    At(1000);
+    uint32_t now = 1010;
+    if (cs.invited) {
+      live::SetLiveNotifyReady(true);
+      std::atomic<bool> closed{false};
+      live::FriendsBeginJoin(kRoomSid, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+      CHECK(WaitUntil([&] {
+        Frame(now);
+        now += 5;
+        return closed.load();
+      }, 500));
+    } else {
+      const uint32_t st = live::BeginSearch();
+      CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+      uint32_t scode = 99;
+      live::FinishSearch(st, &scode);
+      CHECK(scode == 0);
+    }
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] {
+            Frame(now);
+            now += 5;
+            return live::Ready(jt);
+          }, 1500));
+    CHECK(live::FinishJoin(jt) == 0);
+    const auto call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7777, 0x8888, kRoomSid);
+    CHECK(call.ticket != 0 && WaitUntil([&] {
+            Frame(now);
+            now += 5;
+            return live::Ready(call.ticket);
+          }, 500));
+    const auto cap_in = [](const std::optional<doa4::rp::meet::Record>& rec) {
+      return rec ? int(doa4::rpo::ReadRecordMaxPing(*rec)) : -1;
+    };
+    const auto claims = fake.received_of(wire::kTypeRoomClaim), creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(claims.size() == 1 && creates.size() == 1);
+    if (claims.size() == 1 && creates.size() == 1) {
+      const auto cl = wire::DecodeRoomClaim(claims[0].body);
+      const auto cr = wire::DecodeRoomCreate(creates[0].body);
+      CHECK(cl && cap_in(wire::DecodeRecord(cl->record)) == cap);
+      CHECK(cr && cap_in(wire::DecodeRecord(cr->record)) == cap);
+    }
+    CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+    live::SetCreateMaxPing(0);
+    live::ResetForTest();
+  }
+}
+
+// The Friends join's ping probe is polled by two threads (the overlay's tick and the session's frame): a good measurement
+// joins, whichever of them sees it first. A guard for a race: it goes red reliably only with the window between the cancel
+// and the taking of the preflight widened (wrong version: cancel first, so the other thread reads "no answer").
+static void FriendsProbeWithTwoPollers() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+  int joined = 0, refused = 0;
+  constexpr int kRounds = 6;
+  for (int round = 0; round < kRounds; ++round) {
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        wire::RoomEntry room;
+        room.sid = live::SidBytes(kRoomSid);
+        room.host_number = kHostNumber;
+        room.filled = 1;
+        room.total = 8;
+        room.record = RecordForMaxPing(kHostNumber, 100);
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        res.status = wire::kRoomLookupStatusOk;
+        res.flags = wire::kLookupFlagHasRoom;
+        res.pub_slots = 8;
+        res.effective_cap = 8;
+        res.room = room;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq)
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1},
+                                                                              host_udp.port, Tok77()})}};
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+    At(1000);
+    std::atomic<bool> closed{false}, stop{false};
+    live::FriendsBeginJoin(kRoomSid, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+    std::thread overlay([&] {
+      while (!stop.load()) live::PollFriends();
+    });
+    uint32_t now = 1000;
+    WaitUntil([&] {
+      Frame(now);
+      now += 5;
+      return !live::FriendsSnapshot().join_busy;
+    }, 1500);
+    stop = true;
+    overlay.join();
+    const auto snap = live::FriendsSnapshot();
+    joined += closed.load() && !snap.notice_is_error;
+    refused += snap.notice_is_error;
+    live::ResetForTest();
+  }
+  CHECK(joined == kRounds && refused == 0);
+}
+
 static void CreateMaxPingAndJoinPaths() {
   using doa4::rpo::fake::Received;
   using doa4::rpo::fake::Reply;
@@ -3901,17 +4237,17 @@ static void CreateMaxPingAndJoinPaths() {
   CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 2);
   live::Report(wire::kTypeRoomLeave, kSidStale);
 
-  // 4. StatusPingTooHigh (11) latches one-shot TakePingRefusal().
+  // 4. StatusPingTooHigh (11) latches one-shot TakeJoinRefusal().
   At(7000);
   const uint32_t j_high = live::BeginJoin(kSidHigh);
   CHECK(j_high != 0);
   CHECK(drive_join(j_high, 7000));
   CHECK(live::FinishJoin(j_high) == live::kRefusedResult);
-  const auto refusal = live::TakePingRefusal();
+  const auto refusal = live::TakeJoinRefusal();
   CHECK(refusal.has_value() && refusal->max_ping_ms == 100 && refusal->measured_rtt_ms != 0xFFFF);
-  CHECK(!live::TakePingRefusal().has_value());
+  CHECK(!live::TakeJoinRefusal().has_value());
 
-  // 5. A ping refusal on a stale/superseded join (r.sid != h.sid) must not latch TakePingRefusal().
+  // 5. A ping refusal on a stale/superseded join (r.sid != h.sid) must not latch TakeJoinRefusal().
   At(9000);
   const uint32_t j_sup = live::BeginJoin(kSidHigh);
   CHECK(j_sup != 0);
@@ -3920,10 +4256,240 @@ static void CreateMaxPingAndJoinPaths() {
   CHECK(j_new != 0 && WaitUntil([&] { return live::Ready(j_new); }, 500));
   CHECK(live::FinishJoin(j_new) == 0);
   CHECK(live::FinishJoin(j_sup) == live::kRefusedResult);
-  CHECK(!live::TakePingRefusal().has_value());
+  CHECK(!live::TakeJoinRefusal().has_value());
   live::Report(wire::kTypeRoomLeave, kSidOff);
 
   host_udp.Stop();
+  live::ResetForTest();
+}
+
+// A join refused because no public slot is free (status 4) keeps that reason for the game's notice, at whichever step of
+// the join the server says it: the plain join, the ping permit, the join with the ping. No other refusal does.
+static void FullLobbyJoinRefusal() {
+  using doa4::rpo::JoinRefusal;
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+  constexpr uint64_t kSid = 0x8000000000000111ull, kSidFree = 0x8000000000000112ull;
+  struct Case {
+    const char* what;
+    uint16_t cap;           // the lobby's ping limit as the search listed it
+    uint8_t join, grant, ping;  // the statuses of ROOM_JOINED, ROOM_PROBE_GRANT and ROOM_JOINED after the ping
+    enum { kNothing, kNoSlot, kPing } want;
+  };
+  const Case cases[] = {
+      {"plain join, full", 0, 4, 0, 0, Case::kNoSlot},
+      {"permit, full", 100, 0, 4, 0, Case::kNoSlot},
+      {"join with the ping, full", 100, 0, 0, 4, Case::kNoSlot},
+      {"stale list, then the permit, full", 0, wire::kStatusProbeRequired, 4, 0, Case::kNoSlot},
+      {"plain join, refused", 0, 2, 0, 0, Case::kNothing},
+      {"plain join, no such room", 0, 3, 0, 0, Case::kNothing},
+      {"plain join, in a room", 0, 5, 0, 0, Case::kNothing},
+      {"permit, no such room", 100, 0, 3, 0, Case::kNothing},
+      {"join with the ping, no such room", 100, 0, 0, 3, Case::kNothing},
+      {"join with the ping, too high", 100, 0, 0, wire::kStatusPingTooHigh, Case::kPing},
+  };
+  std::mutex mu;
+  Case cs = cases[0];
+  bool invite = false;  // the search's answer comes with an invitation to kSid
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    std::lock_guard<std::mutex> l(mu);
+    if (r.type == wire::kTypeRoomSearch) {
+      wire::RoomEntry full = Entry(kSid, kHostNumber, RecordForMaxPing(kHostNumber, cs.cap));
+      full.filled = full.total;
+      std::vector<Reply> out;
+      if (invite) {
+        wire::FriendInvitePush push;
+        push.invite.sid = live::SidBytes(kSid);
+        push.invite.inviter_number = kHostNumber;
+        push.invite.inviter_name = "HOST";
+        push.invite.expires_s = 300;
+        out.push_back({wire::kTypeFriendInvitePush, wire::Encode(push)});
+      }
+      out.push_back({wire::kTypeRoomList,
+                     wire::Encode(wire::RoomList{
+                         r.seq, {full, Entry(kSidFree, kHostNumber, RecordForMaxPing(kHostNumber, 0))}})});
+      return out;
+    }
+    if (r.type == wire::kTypeRoomLookup) {  // the invited player's lookup, a moment before the last slot went
+      wire::RoomLookupResult res;
+      res.req = r.seq;
+      res.status = wire::kRoomLookupStatusOk;
+      res.flags = uint8_t(wire::kLookupFlagHasRoom | wire::kLookupFlagHasInvite);
+      res.priv_slots = res.effective_cap = 6;
+      res.room = Entry(kSid, kHostNumber, RecordForMaxPing(kHostNumber, 0));
+      return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      const auto j = wire::DecodeRoomJoin(r.body);
+      if (!j || live::SidValue(j->sid) != kSid) return FakeServer::DefaultReply(r);
+      return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, cs.join, {}})}};
+    }
+    if (r.type == wire::kTypeRoomProbeReq) {
+      if (cs.grant != 0) return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, cs.grant})}};
+      return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1},
+                                                                            host_udp.port, Tok77()})}};
+    }
+    if (r.type == wire::kTypeRoomJoinPing)
+      return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, cs.ping, {}})}};
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+
+  uint32_t now = 1000;
+  // Searches and joins kSid under `c`; true when the refused join's answer is in. The frame after Ready takes the answer
+  // on OnFrame's side; without it FinishJoin takes a plain join's answer itself.
+  auto refused_join = [&](const Case& c, bool last_frame) -> uint32_t {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      cs = c;
+    }
+    now += 2000;
+    At(now);
+    const uint32_t s = live::BeginSearch();
+    CHECK(s != 0 && WaitUntil([&] { return live::Ready(s); }, 500));
+    const auto list = live::FinishSearch(s, nullptr);
+    // A lobby with every slot taken stays in the list the game gets.
+    CHECK(list.size() == 2 && list[0].id == kSid && list[0].record.at("open_public") == "0");
+    const uint32_t j = live::BeginJoin(kSid);
+    CHECK(j != 0);
+    if (last_frame || c.cap != 0 || c.join == wire::kStatusProbeRequired) {
+      CHECK(WaitUntil([&] {
+        Frame(now += 15);
+        return live::Ready(j);
+      }, 500));
+      Frame(now);
+    }
+    CHECK(WaitUntil([&] { return live::Ready(j); }, 500));
+    return j;
+  };
+  const JoinRefusal no_slot{0xFFFF, 0, true};
+  for (const Case& c : cases) {
+    for (const bool last_frame : {true, false}) {
+      const uint32_t j = refused_join(c, last_frame);
+      CHECK(!live::TakeJoinRefusal());  // not before the game has the join's result
+      CHECK(live::FinishJoin(j) == live::kRefusedResult);
+      const std::optional<JoinRefusal> got = live::TakeJoinRefusal();
+      const bool ok = c.want == Case::kNothing  ? !got
+                      : c.want == Case::kNoSlot ? got == no_slot
+                                                : got && !got->no_public_slot && got->max_ping_ms == 100;
+      if (!ok) std::printf("full lobby join: %s (last frame %d)\n", c.what, int(last_frame));
+      CHECK(ok);
+      CHECK(!live::TakeJoinRefusal());  // one shot
+    }
+  }
+
+  // One nobody read is gone with the next join, before that one has any answer.
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  const uint32_t next = live::BeginJoin(kSidFree);
+  CHECK(next != 0 && !live::TakeJoinRefusal());
+  CHECK(WaitUntil([&] { return live::Ready(next); }, 500));
+  CHECK(live::FinishJoin(next) == 0 && !live::TakeJoinRefusal());
+  live::Report(wire::kTypeRoomLeave, kSidFree);
+
+  // So it is with a join that cannot even start, a new search and a lobby of the player's own.
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  CHECK(live::BeginJoin(0) == 0 && !live::TakeJoinRefusal());
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  const uint32_t search = live::BeginSearch();
+  CHECK(search != 0 && !live::TakeJoinRefusal());
+  CHECK(WaitUntil([&] { return live::Ready(search); }, 500));
+  live::FinishSearch(search);
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  const auto own = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7301, 1);
+  CHECK(own.ticket != 0 && !live::TakeJoinRefusal());
+  CHECK(WaitUntil([&] { return live::Ready(own.ticket); }, 500));
+  CHECK(live::FinishGameCreate(own.ticket) == 0);
+  live::Report(wire::kTypeRoomDelete, own.sid);
+
+  // The later refusal's reason replaces an unread one: a ping refusal, then a full lobby.
+  CHECK(live::FinishJoin(refused_join(cases[9], true)) == live::kRefusedResult);
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  CHECK(live::TakeJoinRefusal() == no_slot);
+
+  // A join the player has already replaced by another leaves nothing behind.
+  const uint32_t old = refused_join(cases[0], true);
+  const uint32_t newer = live::BeginJoin(kSidFree);
+  CHECK(newer != 0 && WaitUntil([&] { return live::Ready(newer); }, 500));
+  CHECK(live::FinishJoin(newer) == 0);
+  CHECK(live::FinishJoin(old) == live::kRefusedResult && !live::TakeJoinRefusal());
+  live::Report(wire::kTypeRoomLeave, kSidFree);
+
+  // An invitation opens the private slots too: who holds one is refused by a full lobby only, and reads that, whether he
+  // picks the lobby in the search or takes the invitation in the Friends menu (which uses it up on this side).
+  const JoinRefusal lobby_full{.lobby_full = true};
+  {
+    std::lock_guard<std::mutex> l(mu);
+    invite = true;
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    CHECK(live::FinishJoin(refused_join(cases[i], true)) == live::kRefusedResult);
+    CHECK(live::TakeJoinRefusal() == lobby_full);
+  }
+  {
+    std::lock_guard<std::mutex> l(mu);
+    invite = false;
+    cs = cases[0];
+  }
+  bool closed = false;
+  live::SetLiveNotifyReady(true);
+  live::FriendsBeginJoin(kSid, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+  CHECK(WaitUntil([&] {
+    Frame(now += 10);
+    return closed;
+  }, 500));
+  CHECK(live::TakeInviteAcceptedNotify() && !live::InvitedTo(kSid));
+  const uint32_t taken = live::BeginJoin(kSid);
+  CHECK(taken != 0 && WaitUntil([&] { return live::Ready(taken); }, 500));
+  CHECK(live::FinishJoin(taken) == live::kRefusedResult && live::TakeJoinRefusal() == lobby_full);
+  // The next search lists the lobby for a player without an invitation again.
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  CHECK(live::TakeJoinRefusal() == no_slot);
+
+  // The online session ends (the server closes the connection): the reason goes with it. A frame before that keeps it.
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  Frame(now += 15);
+  CHECK(live::TakeJoinRefusal() == no_slot);
+  CHECK(live::FinishJoin(refused_join(cases[0], true)) == live::kRefusedResult);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->link() != doa4::rpo::Client::Link::kUp; }, 500));
+  Frame(now += 15);
+  CHECK(!live::TakeJoinRefusal());
+
+  host_udp.Stop();
+  live::ResetForTest();
+}
+
+// The invitation the server pushed is known by its lobby until it runs out or is dismissed.
+static void InvitedToKnowsTheHeldInvitation() {
+  FakeServer fake({});
+  fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type != wire::kTypeRoomSearch) return FakeServer::DefaultReply(r);
+    wire::FriendInvitePush push;
+    push.invite.sid = live::SidBytes(kRoomSid);
+    push.invite.inviter_number = kHostNumber;
+    push.invite.inviter_name = "HOST";
+    push.invite.expires_s = 300;
+    return {{wire::kTypeFriendInvitePush, wire::Encode(push)},
+            {wire::kTypeRoomList, wire::Encode(wire::RoomList{r.seq, {}})}};
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  CHECK(!live::InvitedTo(kRoomSid));
+  const uint32_t t = live::BeginSearch();
+  CHECK(t != 0 && WaitUntil([&] { return live::Ready(t); }, 500));
+  live::FinishSearch(t);
+  CHECK(live::InvitedTo(kRoomSid) && !live::InvitedTo(kRoomSid + 1));
+  At(1000 + 299000);
+  CHECK(live::InvitedTo(kRoomSid));
+  At(1000 + 301000);
+  CHECK(!live::InvitedTo(kRoomSid));
   live::ResetForTest();
 }
 
@@ -3994,6 +4560,35 @@ static void FriendsPreflightProbeAndInviteBypass() {
     const auto snap = live::FriendsSnapshot();
     CHECK(!snap.join_busy && snap.notice_is_error &&
           snap.notice_text == doa4::rpo::FormatPingRefusalMessage(0xFFFF, 50));
+    live::ResetForTest();
+  }
+
+  // The lobby filled up between the lookup and the ping permit: the permit's refusal says so; another one stays general.
+  for (const uint8_t status : {wire::kStatusFull, uint8_t(3)}) {
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup)
+        return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, kRoomSid, 50, 0))}};
+      if (r.type == wire::kTypeRoomProbeReq)
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, status})}};
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+    uint32_t now = 1000;
+    At(now);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] {
+      Frame(now += 10);
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+    const auto snap = live::FriendsSnapshot();
+    CHECK(!closed && !live::TakeInviteAcceptedNotify() && snap.notice_is_error);
+    CHECK(snap.notice_text == (status == wire::kStatusFull ? "No public slots are available in that lobby."
+                                                           : "Could not join that lobby."));
     live::ResetForTest();
   }
 
@@ -4485,6 +5080,145 @@ static void ReviewFixJoinAndPreflightCases() {
   }
 }
 
+static void CreateAlpha152SearchJoinClaimAndClear() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  constexpr uint64_t kSidAlpha = 0x8000000000000401ull;
+  constexpr uint64_t kSidNormal = 0x8000000000000402ull;
+
+  auto make_record = [](uint32_t host_num, bool alpha) {
+    doa4::rp::meet::Record rec = session::SessionRecord(host_num, HostCreate(), 0x42, SomeSettings());
+    doa4::rpo::WriteRecordAlpha152(&rec, alpha);
+    return wire::EncodeRecord(rec);
+  };
+
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeRoomSearch) {
+      return {{wire::kTypeRoomList,
+               wire::Encode(wire::RoomList{r.seq,
+                                           {Entry(kSidAlpha, kHostNumber, make_record(kHostNumber, true)),
+                                            Entry(kSidNormal, kHostNumber, make_record(kHostNumber, false))}})}};
+    }
+    if (r.type == wire::kTypeRoomClaim) {
+      // Force fallback ROOM_CREATE so we inspect both ROOM_CLAIM and fallback ROOM_CREATE records.
+      return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 3, {}})}};
+    }
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  std::vector<std::pair<bool, bool>> alpha_events;
+  doa4::rpo::gate::SetRoomAlphaCallback(
+      [&](bool in_room, bool alpha152) { alpha_events.emplace_back(in_room, alpha152); });
+
+  // 1. Hosting with CreateAlpha152(true) writes rpo_alpha152="1", sets CurrentRoomAlpha152() & gate::RoomAlpha152().
+  live::SetCreateAlpha152(true);
+  CHECK(live::CreateAlpha152());
+  At(1000);
+  const auto c_alpha = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xA101, 0x11);
+  CHECK(c_alpha.ticket != 0 && WaitUntil([&] { return live::Ready(c_alpha.ticket); }, 500));
+  CHECK(!live::CurrentRoomAlpha152() && !doa4::rpo::gate::RoomAlpha152());  // not active until FinishCreate succeeds
+  CHECK(live::FinishGameCreate(c_alpha.ticket) == 0);
+  CHECK(live::Hosting() && live::CurrentRoomAlpha152() && doa4::rpo::gate::RoomAlpha152());
+  CHECK(alpha_events.size() == 1 && alpha_events.back() == std::make_pair(true, true));
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 1);
+    if (creates.size() == 1) {
+      const auto m = wire::DecodeRoomCreate(creates[0].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && doa4::rpo::ReadRecordAlpha152(*rec));
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_alpha.sid);
+  CHECK(!live::CurrentRoomAlpha152() && !doa4::rpo::gate::RoomAlpha152());
+  CHECK(alpha_events.size() == 2 && alpha_events.back() == std::make_pair(false, false));
+
+  // 2. Hosting with CreateAlpha152(false) omits rpo_alpha152 and keeps CurrentRoomAlpha152() & gate::RoomAlpha152() false.
+  live::SetCreateAlpha152(false);
+  CHECK(!live::CreateAlpha152());
+  At(2000);
+  const auto c_norm = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xA102, 0x12);
+  CHECK(c_norm.ticket != 0 && WaitUntil([&] { return live::Ready(c_norm.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c_norm.ticket) == 0);
+  CHECK(live::Hosting() && !live::CurrentRoomAlpha152() && !doa4::rpo::gate::RoomAlpha152());
+  CHECK(alpha_events.size() == 3 && alpha_events.back() == std::make_pair(true, false));
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 2);
+    if (creates.size() == 2) {
+      const auto m = wire::DecodeRoomCreate(creates[1].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && !doa4::rpo::ReadRecordAlpha152(*rec) && rec->find(doa4::rpo::kRecordKeyAlpha152) == rec->end());
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_norm.sid);
+  CHECK(alpha_events.size() == 4 && alpha_events.back() == std::make_pair(false, false));
+
+  // 3. Search populates RoomHasAlpha152(sid); joining an Alpha-152 room sets CurrentRoomAlpha152() & gate::RoomAlpha152().
+  const uint32_t st = live::BeginSearch();
+  CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+  uint32_t scode = 99;
+  CHECK(live::FinishSearch(st, &scode).size() == 2 && scode == 0);
+  CHECK(live::RoomHasAlpha152(kSidAlpha));
+  CHECK(!live::RoomHasAlpha152(kSidNormal));
+  CHECK(!live::RoomHasAlpha152(0x80000000000004FFull));
+
+  At(3000);
+  const uint32_t jt = live::BeginJoin(kSidAlpha);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(live::CurrentRoomAlpha152() && doa4::rpo::gate::RoomAlpha152());
+  CHECK(alpha_events.size() == 5 && alpha_events.back() == std::make_pair(true, true));
+
+  // 4. Host migration (ROOM_CLAIM + fallback ROOM_CREATE) preserves rpo_alpha152 even when CreateAlpha152() is false.
+  uint32_t now = 3100;
+  const auto claim = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xA103, 0x13, kSidAlpha);
+  CHECK(claim.ticket != 0 && WaitUntil([&] {
+          Frame(now);
+          now += 10;
+          return live::Ready(claim.ticket);
+        }, 500));
+  {
+    const auto claims = fake.received_of(wire::kTypeRoomClaim);
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(claims.size() == 1 && creates.size() == 3);
+    if (claims.size() == 1 && creates.size() == 3) {
+      const auto cl = wire::DecodeRoomClaim(claims[0].body);
+      const auto cr = wire::DecodeRoomCreate(creates[2].body);
+      const auto cl_rec = cl ? wire::DecodeRecord(cl->record) : std::nullopt;
+      const auto cr_rec = cr ? wire::DecodeRecord(cr->record) : std::nullopt;
+      CHECK(cl_rec && doa4::rpo::ReadRecordAlpha152(*cl_rec));
+      CHECK(cr_rec && doa4::rpo::ReadRecordAlpha152(*cr_rec));
+    }
+  }
+  CHECK(live::FinishGameCreate(claim.ticket) == 0 && live::Hosting() && live::CurrentRoomAlpha152() &&
+        doa4::rpo::gate::RoomAlpha152());
+  CHECK(alpha_events.back() == std::make_pair(true, true));
+
+  // 5. ROOM_GONE (reason 2 = host deleted) clears CurrentRoomAlpha152(), and ResetForTest clears both flags.
+  live::Report(wire::kTypeRoomDelete, live::CurrentSid());
+  CHECK(!live::CurrentRoomAlpha152() && !doa4::rpo::gate::RoomAlpha152());
+  const uint32_t jt2 = live::BeginJoin(kSidAlpha);
+  CHECK(jt2 != 0 && WaitUntil([&] { return live::Ready(jt2); }, 500));
+  CHECK(live::FinishJoin(jt2) == 0 && live::CurrentRoomAlpha152() && doa4::rpo::gate::RoomAlpha152());
+  fake.PushRoomGone(live::SidBytes(kSidAlpha), 2);
+  CHECK(WaitUntil([&] {
+    Frame(now);
+    now += 10;
+    return live::Counters().rooms_gone >= 1;
+  }, 500));
+  CHECK(!live::CurrentRoomAlpha152());
+
+  doa4::rpo::gate::SetRoomAlphaCallback({});
+  live::SetCreateAlpha152(true);
+  live::ResetForTest();
+  CHECK(!live::CreateAlpha152() && !live::CurrentRoomAlpha152());
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -4532,6 +5266,8 @@ int main() {
   OwnXuid();
   RoomStartedHookOnce();  // release plan Task 3
   InputsOnlyRecv();       // match-wait Task 8a
+  FightDesync();
+  LobbyReplayRecv();
   DropEndAcks();          // match-wait Task 8b
   EndNoticeKeptAndResent();        // match-wait Task 8b Part 2
   EndNoticeKeptOnlyWhenCurrent();
@@ -4558,9 +5294,14 @@ int main() {
   PresenceSetSentOnlyOnActivityChange();
   InOnlineMatchTracksRoomStartAndPresenceCtx();
   ConnTypeAutoPostAndMembersFlags();
+  ClaimKeepsTheRoomsMaxPing();
+  FriendsProbeWithTwoPollers();
   CreateMaxPingAndJoinPaths();
+  FullLobbyJoinRefusal();
+  InvitedToKnowsTheHeldInvitation();
   FriendsPreflightProbeAndInviteBypass();
   ReviewFixJoinAndPreflightCases();
+  CreateAlpha152SearchJoinClaimAndClear();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

@@ -356,8 +356,10 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_vanilla_only",
                                               // never sent: offline only; a session runs the game's rule on its own save copy
                                               "doa4_earned_extra_costumes",
-                                              // never sent: lobby-only imported costume deduplication (DOA4 > DOA2U > DOA3)
+                                              // never sent: the lobby's own view of the imported costumes
                                               "doa4_hide_duplicate_costumes",
+                                              // host-only DOAX2 accessories toggle in Extras; never carried
+                                              "doa4_doax2_accessories",
                                               // never sent: the button pictures of this PC (doa4_button_prompts.h)
                                               "doa4_button_prompts",
                                               // never sent: lobby-only settings (doa4_ultrawide.h); a match process runs 16:9
@@ -386,7 +388,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // DOA ONLINE lobby rollback (Option A): local lobby-rollback toggle & window cap, never carried
                                               "rpo_rollback", "rpo_rollback_window",
                                               // DOA ONLINE Create Lobby Max Ping preference: local room-creation UI setting, never carried
-                                              "online_create_max_ping"};
+                                              "online_create_max_ping",
+                                              // DOA ONLINE Create Lobby one-time Alpha-152 notice seen flag: local UI setting, never carried
+                                              "online_alpha152_notice_seen"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;
@@ -1149,6 +1153,7 @@ static void TestFieldLimits() {
     const Bytes b = ho::Pack(h);
     Raw r;
     r.delay = uint8_t(d);
+    r.rollback_window = 0;  // match Full() (lockstep): delay 0 is refused without rollback
     g_ctx = "delay " + std::to_string(d);
     if (d >= 1 && d <= 8) {
       CHECK(!b.empty() && ho::Unpack(S(b), &out).empty() && out.delay == d);
@@ -1159,6 +1164,18 @@ static void TestFieldLimits() {
     }
   }
   g_ctx.clear();
+  {  // delay 0 accepted when rollback_window > 0, still refused when rollback_window == 0 (lockstep)
+    ho::Handoff h = Full();
+    h.delay = 0;
+    h.rollback_window = 7;
+    ho::Handoff out;
+    const Bytes b = ho::Pack(h);
+    CHECK(!b.empty() && ho::Unpack(S(b), &out).empty() && out.delay == 0 && out.rollback_window == 7);
+    Raw r;
+    r.delay = 0;
+    r.rollback_window = 7;
+    CHECK(ho::Unpack(S(Encode(r)), &out).empty() && out.delay == 0 && out.rollback_window == 7);
+  }
   {
     ho::Handoff h = Full();
     h.session_token = 1;
@@ -2181,13 +2198,13 @@ static void TestVanillaNotCarried() {
   }
   g_ctx.clear();
   bool listed_not_carried = false;
+  for (const char* n : kPortNotCarried) listed_not_carried = listed_not_carried || std::string(n) == "doa4_vanilla_only";
+  CHECK(listed_not_carried);  // classified in the census as host-only (R-i)
   bool hide_dups_not_carried = false;
   for (const char* n : kPortNotCarried) {
-    listed_not_carried = listed_not_carried || std::string(n) == "doa4_vanilla_only";
     hide_dups_not_carried = hide_dups_not_carried || std::string(n) == "doa4_hide_duplicate_costumes";
   }
-  CHECK(listed_not_carried);     // classified in the census as host-only (R-i)
-  CHECK(hide_dups_not_carried);  // classified in the census as host-only
+  CHECK(hide_dups_not_carried);  // the same class
 }
 
 static void TestApply() {

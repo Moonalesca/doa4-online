@@ -337,6 +337,7 @@ struct Rig {
   // Match-wait Task 4: set before Up (empty = the carrier's defaults: K 4, no simulator)
   std::function<int()> repeats;
   std::function<void(uint32_t, std::span<const uint8_t>)> on_rb_cap;
+  std::function<bool(uint32_t, uint64_t)> owns_sender;
   std::string sim;
   // Task 24b: the direct tests pass allow_private (loopback members usable), block_direct, their own number and a log
   // of their own (each carrier's log is grepped on its own: a carrier's start line names its own port, which is another
@@ -352,6 +353,7 @@ struct Rig {
     c.block_direct = block_direct;
     c.repeats = repeats;
     c.on_rb_cap = on_rb_cap;
+    c.owns_sender = owns_sender;
     c.sim = sim;
     c.now_ms = [this] {
       ++reads;
@@ -2233,7 +2235,7 @@ Bytes SendWire(Rig& r, uint32_t to, const Bytes& d) {
   return p ? *p : Bytes{};
 }
 // Every game datagram the carrier takes off the wire moves exactly one of these.
-uint32_t Taken(const CarrierCounters& c) { return c.delivered + c.in_full + c.bundles_bad; }
+uint32_t Taken(const CarrierCounters& c) { return c.delivered + c.in_full + c.bundles_bad + c.input_forged; }
 // The fake server relays `payload` from member `from` to r's carrier (number `to`); true once the carrier took it.
 bool Feed(Rig& r, const wire::Token& tok, uint32_t from, const Bytes& payload, uint32_t to = kMe) {
   const uint32_t t0 = Taken(r.car.counters());
@@ -2421,6 +2423,50 @@ void HostileBundleDeliversNothing() {
   CHECK(c2.repeats_used == c0.repeats_used + 1 && c2.delivered == c0.delivered + 1 && c2.bundles_bad == c1.bundles_bad);
   CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 2) && r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1));
   r.car.Stop();
+}
+
+// Member 3 (a spectator) names member 2 in a type-9: dropped whole and counted, plain, bundled, as a resend request and as
+// a control code, before the ring, the arrival table and the game see it, so member 2's own input for the same frame still
+// arrives. What names its real sender, and every datagram that is no type-9, passes as before. Wrong versions: only plain
+// inputs checked; only bundles; a control code let through; every datagram of another type refused; the frame noted.
+void ForgedInputSenderIsDropped() {
+  Lines* log = OwnLog();
+  Rig r;
+  r.owns_sender = [](uint32_t from, uint64_t sender) {
+    return (from == kMwFrom && sender == kMwSender) || (from == kMwThird && sender == kMwSender3);
+  };
+  const wire::Token tok = Tok(0xAE);
+  CHECK(r.Up(false, false, log));
+  r.car.SetRoom(Room(tok, {kMe, kMwFrom, kMwThird}));
+  const CarrierCounters c0 = r.car.counters();
+  Bytes request = In(5), ended = In(5);
+  request[21] = 0x80;                                        // a resend request for the same frame
+  for (size_t i = 21; i < 25; ++i) ended[i] = 0xFF;          // a control code
+  CHECK(Feed(r, tok, kMwThird, In(5)));
+  CHECK(Feed(r, tok, kMwThird, Bundle(In(6), {In(5)})));
+  CHECK(Feed(r, tok, kMwThird, request));
+  CHECK(Feed(r, tok, kMwThird, ended));
+  CHECK(GameDrain(r).empty());
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.input_forged == c0.input_forged + 4 && c1.delivered == c0.delivered && c1.bundles_bad == c0.bundles_bad);
+  CHECK(c1.DroppedTotal() == c0.DroppedTotal() + 4);
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.LastInputSeq(kMwSender) == 0);
+  // the real ones, in any form
+  const Bytes own3 = In(5, kMwMatch, kMwSender3);
+  Bytes chat = In(5);
+  chat[2] = 4;  // another type of the game's, naming whoever it likes
+  Bytes small = {0, 3, 9, 1, 2};  // too short to name a sender: the game's own size check has it
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(6), {In(5)})));
+  CHECK(Feed(r, tok, kMwFrom, request));
+  CHECK(Feed(r, tok, kMwThird, own3));
+  CHECK(Feed(r, tok, kMwThird, chat));
+  CHECK(Feed(r, tok, kMwThird, small));
+  const auto got = GameDrain(r);
+  CHECK(got == (std::vector<Bytes>{In(5), In(6), request, own3, chat, small}));
+  CHECK(r.car.counters().input_forged == c1.input_forged);
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.InputArrived(kMwMatch, kMwSender, kMwF + 6));
+  r.car.Stop();
+  CHECK(Count(log, "carrier: input refused: member 3 named another player") == 1);  // four in one second: one line
 }
 
 // The same three datagrams through each inbound point (a plain input; a bundle with one seen and one new repeat; a
@@ -3506,12 +3552,18 @@ void PreJoinProbeGroup() {
       CHECK(dm && dm->probe_token == tok && dm->from == kB && dm->to == kMe && dm->t_ms == 100000u + id);
     }
     peer.Pump(60);
-    size_t direct_punches = 0;
+    size_t direct_punches = 0, as_answers = 0;
     for (const auto& b : peer.got) {
       auto m = wire::DecodePrePong(b);
-      if (m && m->probe_token == tok && m->from == kB && m->to == kMe) ++direct_punches;
+      if (m && m->probe_token == tok && m->from == kB && m->to == kMe) {
+        ++direct_punches;
+        if (m->id < 5) ++as_answers;  // the planner's probes are 0..4
+      }
     }
     CHECK(direct_punches == 2);
+    // A punch opens the NAT and answers nothing: with a probe's own id the joiner took it as that probe's direct answer
+    // and measured the way out over the server plus the way back direct (145 ms shown for a true 20).
+    CHECK(as_answers == 0);
 
     // Direct KindPreProbe from peer echoes back to peer only (not server).
     wire::PreProbe direct_req{tok, kMe, kB, 42u, 100050u, {}, 0};
@@ -3652,6 +3704,94 @@ void PreJoinProbeGroup() {
     creator.car.Stop();
   }
 
+  // 3b. Junk direct probes cannot starve the joiners: 60 with tokens nobody was granted, then a probe the server relayed
+  //     and that joiner's direct one, all within the same second, are both answered. Each kind has its own cap of 30.
+  //     Wrong versions: one shared cap; the direct probes of a relayed token under the strangers' cap.
+  {
+    Rig creator;
+    Fake stranger, peer;
+    CHECK(stranger.u.Open() && peer.u.Open() && creator.Up(true, false, nullptr, kB));
+    creator.Set(310000);
+    for (uint32_t i = 0; i < 60; ++i) {
+      wire::Token junk = Tok(uint8_t(i + 1));
+      junk[0] = 0x77;
+      stranger.u.Send(creator.car.port(), wire::Encode(wire::PreProbe{junk, kMe, kB, i, 310000u, {}, 0}));
+    }
+    CHECK(W([&] {
+      const auto c = creator.car.counters();
+      return c.pre_probes_answered + c.pre_probes_dropped == 60;
+    }));
+    CHECK(creator.car.counters().pre_probes_answered == 30 && stranger.Drain(wire::kKindPrePong, 60) == 30);
+    const wire::Token tok = Tok(0xE9);
+    creator.To(wire::Encode(wire::PreProbe{tok, kMe, kB, 0u, 310000u, {127, 0, 0, 1}, peer.u.port}));
+    CHECK(creator.fake.Take(wire::kKindPrePong).has_value());
+    peer.u.Send(creator.car.port(), wire::Encode(wire::PreProbe{tok, kMe, kB, 1u, 310000u, {}, 0}));
+    CHECK(peer.Take(wire::kKindPrePong, [](const Bytes& b) {
+      auto m = wire::DecodePrePong(b);
+      return m && m->id == 1u;
+    }).has_value());
+    // a granted joiner's direct probes have a cap too
+    for (uint32_t i = 0; i < 40; ++i)
+      peer.u.Send(creator.car.port(), wire::Encode(wire::PreProbe{tok, kMe, kB, 100u + i, 310000u, {}, 0}));
+    CHECK(W([&] {
+      const auto c = creator.car.counters();
+      return c.pre_probes_answered + c.pre_probes_dropped == 102;
+    }));
+    CHECK(creator.car.counters().pre_probes_answered == 30 + 1 + 30);
+    creator.car.Stop();
+  }
+
+  // 3c. The creator's NAT gives us another port than the server saw (symmetric NAT): its punch arrives from the same IP and
+  //     another port with our token, and from then on our direct probes go there and its answers count. Another IP never
+  //     counts. Wrong versions: only the granted endpoint accepted (relay ping measured); any IP accepted.
+  {
+    Rig joiner;
+    Fake granted, real;
+    CHECK(granted.u.Open() && real.u.Open() && joiner.Up(true, false, nullptr, kMe));
+    const wire::Token tok = Tok(0xEC);
+    const uint32_t t0 = 320000;
+    const auto probe = [&](Fake& at, uint32_t id) {
+      return at.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+        auto m = wire::DecodePreProbe(b);
+        return m && m->probe_token == tok && m->id == id;
+      }).has_value();
+    };
+    joiner.Set(t0);
+    joiner.car.BeginPreJoinProbe(kB, granted.u.Ep(), tok);
+    CHECK(probe(granted, 0));
+    joiner.Set(t0 + 60);
+    real.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 0xFFFFFFFFu, t0}));  // the punch
+    Quiet(30);
+    CHECK(!joiner.car.PollPreJoinProbe(tok).done);
+    const uint32_t rtt[3] = {20, 24, 28};
+    for (uint32_t id = 1; id <= 3; ++id) {
+      joiner.Set(t0 + 120 * id);
+      CHECK(probe(real, id));
+      joiner.Set(t0 + 120 * id + rtt[id - 1]);
+      real.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, id, t0}));
+      Quiet(30);
+    }
+    const PreJoinProbeResult res = joiner.car.PollPreJoinProbe(tok);
+    CHECK(res.done && res.path == PreJoinProbePlanner::kPathDirect && res.rtt_ms == 24u);
+    // the granted IP is another machine: this one's answers do not count, whatever token they carry
+    const wire::Token other = Tok(0xED);
+    joiner.Set(t0 + 2000);
+    joiner.car.BeginPreJoinProbe(kB, doa4::np::rules::Endpoint{{127, 0, 0, 2}, real.u.port}, other);
+    for (uint32_t id = 0; id < 5; ++id) {
+      joiner.Set(t0 + 2000 + 120 * id);
+      real.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{other, kB, kMe, id, t0}));
+      Quiet(15);
+    }
+    joiner.Set(t0 + 3000);
+    PreJoinProbeResult none;
+    CHECK(W([&] {
+      none = joiner.car.PollPreJoinProbe(other);
+      return none.done;
+    }));
+    CHECK(none.path == PreJoinProbePlanner::kPathNone);
+    joiner.car.Stop();
+  }
+
   // 4. Review fix coverage: relay fallback when direct blocked, zero/unusable host_ep, invalid KindPreProbe drops,
   //    spoofed KindPrePong rejection, and two concurrent keyed pre-join probes completing independently.
   {
@@ -3670,11 +3810,10 @@ void PreJoinProbeGroup() {
     }).has_value());
     joiner.Set(t0 + 40);
     joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, kMe, 0u, t0}));
-    // (d) Spoofed KindPrePong: wrong token, wrong from, wrong to, wrong source endpoint -> all ignored.
+    // (d) Spoofed KindPrePong: wrong token, wrong from, wrong to -> all ignored (another machine's IP: 3c).
     joiner.To(wire::Encode(wire::PrePong{Tok(0xEE), kB, kMe, 0u, t0}));
     joiner.To(wire::Encode(wire::PrePong{tok_relay, 0x9999u, kMe, 0u, t0}));
     joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, 0x9999u, 0u, t0}));
-    impostor.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok_relay, kB, kMe, 0u, t0}));
     Quiet(30);
     joiner.Set(t0 + 120);
     CHECK(joiner.fake.Take(wire::kKindPreProbe, [&](const Bytes& b) {
@@ -3827,6 +3966,7 @@ int main() {
   RepeatNotDeliveredTwice();
   PrimaryDeliveredEvenIfSeen();
   HostileBundleDeliversNothing();
+  ForgedInputSenderIsDropped();
   BundleAppliesOnDirectAndRelay();
   HistoryClearedOnNewMatch();
   InputArrivedAndWaitInputWake();
@@ -3942,6 +4082,110 @@ int main() {
 
     r.car.Stop();
   }
+  {  // A join survives lost datagrams: the request and the accept leave again 200, 500, 1000 and 2000 ms later, the game on
+     // the other side sees each once, whatever the carrier's K. Wrong versions: sent once; copies handed to the game (its
+     // host removes and adds the player again, and an old accept would put back an old member list); any type repeated.
+    const auto packet = [](uint8_t type, size_t size, uint8_t stamp) {
+      Bytes d(size, 0);
+      d[0] = uint8_t((size - 2) >> 8);
+      d[1] = uint8_t(size - 2);
+      d[2] = type;
+      d[10] = stamp;
+      return d;
+    };
+    const Bytes request = packet(0, 43, 1), later_request = packet(0, 43, 2);
+    Bytes accept = packet(1, 0xDA + 0x3E * 2, 3);
+    accept[0xD5] = 2;
+    for (const int k : {4, 0}) {
+      Rig r;
+      r.repeats = [k] { return k; };
+      const wire::Token tok = Tok(0xBA);
+      constexpr uint32_t kThird = kMwFrom + 1u;
+      CHECK(MwUp(r, tok, {kMe, kMwFrom, kThird}));
+      const auto next_copy = [&](uint32_t at) {
+        r.Set(at);
+        std::optional<Bytes> got;
+        CHECK(W([&] {
+          got = TakeRelayTo(r, kMwFrom);
+          return got.has_value();
+        }));
+        const auto relay = got ? wire::DecodeRelay(*got) : std::nullopt;
+        return relay ? relay->payload : Bytes{};
+      };
+      for (const Bytes& d : {request, accept}) {
+        const uint32_t t0 = r.clock.load();
+        CHECK(SendWire(r, kMwFrom, d) == d);
+        for (const uint32_t at : {200u, 500u, 1000u, 2000u}) {
+          r.Set(t0 + at - 10);
+          Quiet();
+          CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+          CHECK(next_copy(t0 + at) == d);
+        }
+        r.Set(t0 + 6000);
+        Quiet();
+        CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+      }
+      CHECK(r.car.counters().join_resends == 8);
+      // the host's refusal and a member list are not repeated
+      for (const Bytes& d : {packet(2, 0x16, 4), packet(10, 0x1A + 0x3E, 5)}) CHECK(SendWire(r, kMwFrom, d) == d);
+      r.Set(r.clock.load() + 2500);
+      Quiet();
+      CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+      // received: each once and in order; a later join by the same player is news, and so is the same datagram from another
+      const auto to_game = [&](uint32_t from, const Bytes& d) { r.To(RelayB(tok, from, kMe, Carrier::kChanGame, d)); };
+      for (const Bytes& d : {request, request, accept, request, accept, later_request}) to_game(kMwFrom, d);
+      to_game(kThird, request);
+      CHECK(W([&] {
+        const auto c = r.car.counters();
+        return c.delivered + c.join_dups == 7;
+      }));
+      CHECK(r.car.counters().join_dups == 3 && r.car.counters().DroppedTotal() == 0);
+      Bytes d;
+      uint32_t from = 0;
+      for (const Bytes* want : std::initializer_list<const Bytes*>{&request, &accept, &later_request}) CHECK(r.car.RecvForGame(&d, &from) && d == *want);
+      CHECK(r.car.RecvForGame(&d, &from) && d == request && from == kThird);
+      CHECK(!r.car.RecvForGame(&d, &from));
+      // a copy the full ring refused was not seen: the next one is taken
+      const Bytes third_request = packet(0, 43, 6);
+      for (int i = 0; i < 256; ++i) to_game(kMwFrom, Bytes{1, 2, 3});
+      to_game(kMwFrom, third_request);
+      CHECK(W([&] { return r.car.counters().in_full == 1; }));
+      while (r.car.RecvForGame(&d, &from)) {
+      }
+      to_game(kMwFrom, third_request);
+      CHECK(W([&] { return r.car.RecvForGame(&d, &from); }) && d == third_request);
+      // a newer accept to the same player takes the place of the older one's copies: an old one behind it would put back an
+      // old member list. Another player's copies stay.
+      const Bytes old_accept = [&] { Bytes a = accept; a[10] = 7; return a; }();
+      const Bytes new_accept = [&] { Bytes a = accept; a[10] = 8; return a; }();
+      const Bytes third_accept = [&] { Bytes a = accept; a[10] = 9; return a; }();
+      const uint32_t t0 = r.clock.load();
+      CHECK(SendWire(r, kThird, third_accept) == third_accept);
+      CHECK(SendWire(r, kMwFrom, old_accept) == old_accept);
+      CHECK(next_copy(t0 + 200) == old_accept);
+      r.Set(t0 + 250);
+      CHECK(SendWire(r, kMwFrom, new_accept) == new_accept);
+      for (const uint32_t at : {200u, 500u, 1000u, 2000u}) {
+        r.Set(t0 + 250 + at - 10);
+        Quiet();
+        CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+        CHECK(next_copy(t0 + 250 + at) == new_accept);
+      }
+      size_t to_third = 0;
+      while (TakeRelayTo(r, kThird)) ++to_third;
+      CHECK(to_third == 4);
+      // a player who left the room asks no more, not in the next room either
+      const uint32_t copies = r.car.counters().join_resends;
+      CHECK(SendWire(r, kMwFrom, later_request) == later_request);
+      r.car.ClearRoom();
+      r.car.SetRoom(Room(Tok(0xBB), {kMe, kMwFrom}));
+      r.Set(r.clock.load() + 2500);
+      Quiet();
+      CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+      CHECK(r.car.counters().join_resends == copies);
+      r.car.Stop();
+    }
+  }
   {
     // 0xFFB3 RB_CAP packet intercepted via on_rb_cap and never delivered to DOA4's inbound game ring.
     Rig r;
@@ -3963,6 +4207,57 @@ int main() {
     uint32_t from = 0;
     CHECK(!r.car.RecvForGame(&d, &from));
     r.car.Stop();
+  }
+  {
+    // SendFromGameBothPaths: while on kRelay sends a single RELAY; once on kDirect duplicates over BOTH DIRECT and RELAY.
+    Lines* log = OwnLog();
+    Rig r;
+    Fake peer;
+    CHECK(peer.u.Open() && r.Up(true, false, log) && r.Hello());
+    const wire::Token tok = Tok(0xB4);
+    const uint32_t c = 2000000;
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+    // Still on kRelay: SendFromGameBothPaths emits one RELAY copy only.
+    const Bytes req1 = {0, 23, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x80, 0, 0, 7};
+    CHECK(r.car.SendFromGameBothPaths(2, req1));
+    const auto rel1 = TakeRelayTo(r, 2);
+    const auto dec1 = rel1 ? wire::DecodeRelay(*rel1) : std::nullopt;
+    CHECK(dec1 && dec1->payload == req1);
+    peer.Pump(40);
+    bool got_direct_on_relay = false;
+    for (const Bytes& b : peer.got) {
+      auto x = wire::DecodeDirect(b);
+      if (x && x->chan == 0) got_direct_on_relay = true;
+    }
+    CHECK(!got_direct_on_relay);
+    // Promote member 2 to kDirect via 3 direct probes + answers.
+    for (uint32_t x : {0u, 250u, 500u}) {
+      if (x > 0) r.Set(c + x);
+      auto p = TakeProbe(peer, tok, 2, c + x);
+      CHECK(p && Answer(r, peer, tok, 2, *p));
+    }
+    CHECK(r.car.counters().switches == 1);
+    const uint32_t dir_before = r.car.counters().direct_sent;
+    const uint32_t rel_before = r.car.counters().relays_queued;
+    const Bytes req2 = {0, 23, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x80, 0, 0, 8};
+    CHECK(r.car.SendFromGameBothPaths(2, req2));
+    // Relay copy arrives at server AND direct copy arrives at peer!
+    const auto rel2 = TakeRelayTo(r, 2);
+    const auto dec2 = rel2 ? wire::DecodeRelay(*rel2) : std::nullopt;
+    CHECK(dec2 && dec2->payload == req2);
+    CHECK(W([&] {
+      peer.Pump(20);
+      for (const Bytes& b : peer.got) {
+        auto x = wire::DecodeDirect(b);
+        if (x && x->chan == 0 && x->payload == req2) return true;
+      }
+      return false;
+    }));
+    CHECK(r.car.counters().direct_sent == dir_before + 1);
+    CHECK(r.car.counters().relays_queued == rel_before + 1);
+    r.car.Stop();
+    g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "send both paths"});
   }
   PreJoinProbeGroup();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)

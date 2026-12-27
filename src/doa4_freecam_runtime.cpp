@@ -18,6 +18,10 @@
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
+#include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 extern "C" {
 REX_EXTERN(__imp__sub_8231A4D8);
@@ -897,7 +901,15 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
 }
 
 void OnRenderHudFrame(PPCContext& ctx, uint8_t* base) {
-  if (!g_hide_game_hud.load(std::memory_order_acquire)) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kHudDraw, discard);
+  const bool skip_hud = g_hide_game_hud.load(std::memory_order_acquire) ||
+                        doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kHudDraw);
+  if (!skip_hud) {
     __imp__sub_823886D8(ctx, base);
     return;
   }

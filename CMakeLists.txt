@@ -64,6 +64,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_online_chat.cpp
     src/doa4_chat_overlay.cpp
     src/doa4_config.cpp
+    src/doa4_durable.cpp
     src/doa4_menu.cpp
     src/doa4_online_view.cpp
     src/doa4_online_tab.cpp
@@ -101,6 +102,10 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_discord_proto.cpp
     src/doa4_update_notice.cpp
     src/doa4_suits_manifest.cpp
+    src/doa4_acc_manifest.cpp
+    src/doa4_acc_runtime.cpp
+    src/doa4_acc_select.cpp
+    src/doa4_acc_overlay.cpp
     src/doa4_costumes.cpp
     src/doa4_file_rows.cpp
     src/doa4_library.cpp
@@ -116,6 +121,12 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_ultrawide_copies.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
+    src/doa4_costume_art.cpp
+    src/doa4_costume_art_data.cpp
+    src/doa4_costume_art_texture.cpp
+    src/doa4_costume_moves.cpp
+    src/doa4_costume_moves_hooks.cpp
+    src/doa4_suit_pack.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
     src/doa4_suits_labels.cpp
@@ -260,6 +271,7 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_chat_hooks.cpp
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
+    src/retail/rpo_desync.cpp
     src/retail/rpo_ping.cpp
     src/retail/rpo_paths.cpp
     src/retail/rpo_unsent.cpp
@@ -431,6 +443,8 @@ if(DOA4_UNIFIED_ROLLBACK)
         src/rollback/rb_rung2_glue.cpp
         src/rollback/rb_owner_table.cpp
         src/rollback/rb_host_ring.cpp
+        src/rollback/rb_render_skip.cpp
+        src/rollback/rb_render_skip_hooks.cpp
         src/rollback/rb_sfx.cpp)
 
     # Pre-create dead_or_alive_4_recompiled from the patched sources so rexglue_setup_target links it directly.
@@ -475,7 +489,7 @@ set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of 
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
-set(DOA4_NETPLAY_VERSION "0.4.45" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.48" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE
     DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
@@ -491,6 +505,14 @@ set_source_files_properties(
     src/net/np_session.cpp
     PROPERTIES COMPILE_DEFINITIONS
     "DOA4_RELEASE_TAG=\"${DOA4_RELEASE_TAG}\";DOA4_RELEASE_REPO=\"${DOA4_RELEASE_REPO}\";DOA4_RELEASE_CHANNEL=\"${DOA4_RELEASE_CHANNEL}\";DOA4_RELEASE_PORT_COMMIT=\"${DOA4_RELEASE_PORT_COMMIT}\";DOA4_RELEASE_SDK_COMMIT=\"${DOA4_RELEASE_SDK_COMMIT}\"")
+
+# The art pack comes into doa4_costume_art_data.cpp by #embed, which ccache (the release workflow's) does not look at:
+# without the pack's SHA-1 on that file's command line it answers a changed pack with the old one's object.
+set(DOA4_ART_PACK ${CMAKE_CURRENT_SOURCE_DIR}/assets/costume_art/christmas.d4art)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DOA4_ART_PACK})
+file(SHA1 ${DOA4_ART_PACK} _doa4_art_pack_sha1)
+set_source_files_properties(src/doa4_costume_art_data.cpp PROPERTIES
+    COMPILE_DEFINITIONS "DOA4_ART_PACK_SHA1=${_doa4_art_pack_sha1}")
 
 # ---- rpo test build (begin) ----
 # Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an
@@ -639,6 +661,22 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
             DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
             DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
     endforeach()
+    # The conversion_version of this tree's two importers, for the "import them again" notes (Pin in
+    # doa4_doa2u_importer_get.h). The pin file has no line for them: doa2u_asset.py --check-pin takes its seven keys only.
+    foreach(_doa4_game doa2u doa3)
+        set(_doa4_version_file "${CMAKE_CURRENT_SOURCE_DIR}/tools/${_doa4_game}_importer/data/version.json")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_doa4_version_file}")
+        file(READ "${_doa4_version_file}" _doa4_version_text)
+        if(NOT _doa4_version_text MATCHES "\"conversion_version\"[ \t]*:[ \t]*([0-9]+)")
+            message(FATAL_ERROR "${_doa4_version_file}: conversion_version missing")
+        endif()
+        set(_doa4_version "${CMAKE_MATCH_1}")
+        string(TOUPPER "${_doa4_game}" _doa4_game_upper)
+        foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
+            target_compile_definitions(${_doa4_t} PRIVATE
+                DOA4_${_doa4_game_upper}_CONVERSION_VERSION=${_doa4_version})
+        endforeach()
+    endforeach()
     message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
 else()
     # A pin added later is read only at the next configure (the file is a configure dependency only once it exists).
@@ -764,6 +802,16 @@ set(DOA4_SUITCONV_SOURCES
     src/doa4_suitconv_slimgrid.cpp
     src/doa4_suitconv_slimscan.cpp
     src/doa4_suitconv_slimwrite.cpp
+    src/doa4_suitconv_skirt.cpp
+    src/doa4_suitconv_bustcover.cpp
+    src/doa4_suitconv_sarong.cpp
+    src/doa4_suitconv_sheet.cpp
+    src/doa4_suitconv_leisheet.cpp
+    src/doa4_suitconv_ayanesheet.cpp
+    src/doa4_acc_recipe.cpp
+    src/doa4_accconv.cpp
+    src/doa4_accconv_job.cpp
+    src/doa4_acc_splice.cpp
 )
 target_sources(dead_or_alive_4_common PRIVATE ${DOA4_SUITCONV_SOURCES})
 # Extras copies (the start-up builder that calls the slim core): not a converter file, so not in the list above; the

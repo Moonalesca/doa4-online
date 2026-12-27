@@ -50,6 +50,10 @@ class Schedule {
   uint32_t F() const { return f_; }
   bool Done() const { return done_; }
   bool Kept() const { return kept_; }
+  bool Snapped() const { return snap_; }
+  bool LoadIssued() const { return load_issued_; }
+  bool IsRefused() const { return refused_; }
+  bool Lost() const { return lost_; }
   uint32_t RerunSeen() const { return rerun_seen_; }
   const std::string& RefusedReason() const { return reason_; }
   int64_t Expected() const { return next_; }  // the re-run's next expected np (kLost's line)
@@ -65,6 +69,22 @@ class Schedule {
   uint32_t rerun_seen_ = 0;
   std::string reason_;
 };
+
+// ---- the sweep (DOA4_RB_RUNG2_EVERY, DOA4_RB_RUNG2_MASKS): many windows in one replay ----
+// every: decimal 1..100000, the frames between one window's F + 8 and the next window's F. masks: a comma list of
+// decimal or 0x numbers up to 32 bits; the windows use them in turn (each window's render-skip mask, so mask 0 windows
+// stand between the others as the control). Off (null, null): one window, as before. refused: "every not 1..100000",
+// "masks not a list", "masks without every"; every is 0 and masks empty then.
+struct SweepConfig {
+  uint32_t every = 0;
+  std::vector<uint32_t> masks;
+  std::string refused;
+};
+SweepConfig ParseSweep(const char* every, const char* masks);
+// Asked at every cut before OnCut(np): true = start a new Schedule(*next_f). A done window: F + 8 + every, or np when that
+// has passed. A refused one, or one whose F + 8 was skipped (the round ended): np + every. F itself skipped: np. A window
+// under way, one whose load has no answer yet, and a lost one (the re-run left its order): false.
+bool SweepNext(const Schedule& s, int64_t np, uint32_t every, uint32_t* next_f);
 
 // ---- the refusals before a load (G4-R5, G4-F B8) ----
 // The device word's accepted range: [0x40000000, 0x40100000 - 11412], so device + 11408 + 4 <= 0x40100000.

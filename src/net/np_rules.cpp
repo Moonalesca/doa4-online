@@ -677,6 +677,12 @@ int RbTargetFrameUs(float frames_ahead) {
   return kRbFrameUs + clamped;
 }
 
+// The delay outside a fight, from the one in use (0: none yet): up at once, down only by more than one step.
+static int StepSceneDelay(int cur, int base, int wanted) {
+  const bool keep = cur != 0 && cur >= base && wanted <= cur && wanted + 1 >= cur;
+  return keep ? cur : wanted;
+}
+
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay) {
   const uint8_t clamped_base = uint8_t(std::clamp(int(base_delay), 0, kManualDelayMax));
   if (fight_or_unconfirmed) {
@@ -689,27 +695,37 @@ uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float p
   const int rtt = int(std::lround(double(ping_ms)));
   const uint8_t wanted = uint8_t(std::clamp(DelayFromRtt(rtt), int(clamped_base), kManualDelayMax));
   if (!cur_menu_delay) return wanted;
-  uint8_t cur = *cur_menu_delay;
-  if (cur == 0 || cur < clamped_base) {
-    cur = wanted;
-  } else if (wanted > cur) {
-    cur = wanted;
-  } else if (int(wanted) + 1 < int(cur)) {
-    cur = wanted;
+  *cur_menu_delay = uint8_t(StepSceneDelay(*cur_menu_delay, clamped_base, wanted));
+  return *cur_menu_delay;
+}
+
+int RoomSceneLead(int match_delay, bool fight_or_unconfirmed, int ping_ms, int* cur) {
+  const int base = std::clamp(match_delay, 0, kRoomAutoDelayMax);
+  if (fight_or_unconfirmed) {
+    *cur = 0;
+    return base;
   }
-  *cur_menu_delay = cur;
-  return cur;
+  if (ping_ms < 0) return std::max(base, *cur);
+  *cur = StepSceneDelay(*cur, base, std::max(base, RoomAutoDelay(ping_ms)));
+  return *cur;
 }
 
 int RollbackDelayFromRtt(int rtt_ms) {
   if (rtt_ms < 0) return 2;
-  if (rtt_ms <= 40) return 1;
+  if (rtt_ms <= kRollbackZeroDelayMaxMs) return 0;
+  if (rtt_ms <= 55) return 1;
   if (rtt_ms <= 100) return 2;
   if (rtt_ms <= 155) return 3;
   if (rtt_ms <= 180) return 4;
   if (rtt_ms <= 215) return 5;
   if (rtt_ms <= 250) return 6;
   return 7;
+}
+
+int RollbackDelayFromPing(int median_ms, int p90_ms) {
+  const int delay = RollbackDelayFromRtt(median_ms);
+  const bool steady = p90_ms >= 0 && p90_ms <= kRollbackZeroDelayMaxMs;
+  return delay == 0 && !steady ? 1 : delay;
 }
 
 bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {
@@ -774,6 +790,8 @@ void NormalizeStick(int16_t* x, int16_t* y, int16_t deadzone, bool snap_octant) 
   }
 }
 }  // namespace
+
+int RumblePad(int user, int local_slot, bool resim) { return user == local_slot && !resim ? 0 : -1; }
 
 void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
                               bool snap_sticks) {

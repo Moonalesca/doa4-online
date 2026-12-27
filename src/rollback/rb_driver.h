@@ -210,6 +210,7 @@ struct FrameLine {
   // T15f fix 2 (plan R-34, ledger R271, Y5): the time BuildBlock's copy loop took (two now_us readings around it, only
   // when the loop runs, at a parked cut; 0 otherwise). Not in boundary_us, which times Boundary(n) only.
   uint64_t nv_us = 0;
+  uint64_t block_us = 0;  // BuildBlock's whole time (nv_us is part of it)
   uint64_t ctx_bytes = 0, stack_bytes = 0, record_bytes = 0;
   uint64_t nv_bytes = 0;  // T15f (fix 2, R-34): the sets copied at this cut, kind 1 and host kind 2 rows (kNvSetBytes
                           // each), in the bytes sum; not the memory the saved rows' nv arrays hold (1636 bytes in every
@@ -340,8 +341,11 @@ struct DriverOps {
   // The fatal exit (M2, M10): TerminateProcess(GetCurrentProcess(), code). The test's fake returns; the driver then
   // makes no further call.
   void (*terminate)(uint32_t code);
-  // Optional batched NV register copy (acquires ThreadRegistry lock once for all parked rows).
+  // Optional batched NV register copy/write (acquires ThreadRegistry lock once for all parked rows).
   void (*copy_nv_batch)(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t count) = nullptr;
+  void (*write_nv_batch)(const uint32_t* ids, const uint8_t* const* ins, bool* oks, size_t count) = nullptr;
+  // Optional predicate: when non-null and returning false, skips per-thread "[rb] nv restored" formatting in LoadFrame.
+  bool (*verbose_log)() = nullptr;
   // Optional Mode 2 guest stack collector: enumerates live [addr, size) stack slices to snapshot into HostBlock
   // and restore directly in LoadFrame (allowing REX_STACK_STORE_* to skip the store-map test).
   bool (*collect_guest_stacks)(const void* ctx, size_t ctx_bytes, const rex::savestate::ThreadRow* rows,
@@ -503,8 +507,12 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
 // DOA ONLINE lobby rollback helpers: same savestate/host checks & restores as LoadNpFrame, without requiring
 // np::Active() or rex_audio_lockstep (audio check runs only when lockstep audio is active). Main guest thread only.
 bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why = nullptr);
+// After LoadRpoCut refused target_cut_key: can the same load work later if no cut is taken until then? False once the
+// driver is off or the cut is lost (out of the ring, marked not loadable, or the window changed since the last cut).
+bool RpoLoadCanRetry(int64_t target_cut_key, RbLoad refused);
+// refuse_for_test: the driver is asked for a frame it never has, so its own refusal path runs (a test switch's).
 RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int64_t current_cut_key, bool discard_gpu,
-                  std::string* why = nullptr);
+                  std::string* why = nullptr, bool refuse_for_test = false);
 // The close sequence (K3, P6): the rollback exe's window listener (dead_or_alive_4_app.h RbCloseListener, put ahead of
 // rex::ReXApp's OnClosing and its TerminateTitle; R216) and OnShutdown's first rollback step. UI thread only; idempotent.
 void Close();

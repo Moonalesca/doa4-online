@@ -29,6 +29,7 @@
 // differ with the guest state right; T19 reads block_differ knowing it.
 
 #include "doa4_alpha_colours.h"
+#include "doa4_costume_moves.h"
 #include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_rung2_glue.h"
 
@@ -37,6 +38,7 @@
 #include "rollback/rb_judge_glue.h"
 #include "rollback/rb_judge_point.h"
 #include "rollback/rb_list.h"
+#include "rollback/rb_render_skip_hooks.h"
 #include "rollback/rb_rewind.h"
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_spans.h"
@@ -67,6 +69,8 @@ namespace {
 
 constexpr size_t kMaskBytes = 512;
 constexpr uint32_t kPage = 0x1000u;
+// The image's .data, 0x82B70000 .. 0x835B0000 (tools/np_dumpdiff.py), as page keys.
+constexpr uint32_t kDataFirstKey = 0x82B70000u >> 12, kDataEndKey = 0x835B0000u >> 12;
 
 // rb_driver_glue.cpp's LogOp and FlushLog, copied (as rb_judge_glue.cpp does).
 void FlushLog() {
@@ -97,8 +101,8 @@ std::string ClockText(const rewind::ClockResult& r) {
 
 class Rung2Hook final : public JudgeHook {
  public:
-  Rung2Hook(const rung2::Rung2Config& c, void (*terminate)(uint32_t))
-      : cfg_(c), sched_(c.F), ops_(judge::MakeJudgeOps()), terminate_(terminate) {
+  Rung2Hook(const rung2::Rung2Config& c, rung2::SweepConfig sweep, void (*terminate)(uint32_t))
+      : cfg_(c), sweep_(std::move(sweep)), f_(c.F), sched_(c.F), ops_(judge::MakeJudgeOps()), terminate_(terminate) {
     const char* dir = std::getenv("DOA4_NP_DIR");
     if (dir != nullptr) keys_dir_ = dir;
     const char* disc = std::getenv("DOA4_RB_RUNG2_DISCARD");
@@ -120,18 +124,24 @@ class Rung2Hook final : public JudgeHook {
   void Snapshot(uint32_t n, Driver& d);
   void LoadAt(uint32_t n, int64_t np, Driver& d);
   void Totals();
+  bool KeepsBytes(int64_t np) const;
+  void KeepBytes(int64_t np, const rung2::StateSet& s);
+  void AppendBytes(int64_t np, const std::vector<uint32_t>& keys);
+  void NewWindow(uint32_t F);
+  void EndDiscard();
 
   // RunLoad's bindings (ctx = this).
   static Rung2Hook* H(void* c) { return static_cast<Rung2Hook*>(c); }
   static int OpLoad(void* c, uint32_t n);
-  static bool OpRewind(void* c) { return ::doa4::np::RewindForLoad(H(c)->cfg_.F); }
+  static bool OpRewind(void* c) { return ::doa4::np::RewindForLoad(H(c)->f_); }
   static const char* OpClocks(void* c);
   static bool OpCounters(void* c) {
     ::doa4::alpha_colours::RestoreTrailState(H(c)->alpha_trail_);
+    ::doa4::costume_moves::Restore(H(c)->moves_);
     return ::doa4::np::det::CountersSet(H(c)->counters_.values.data(), ::doa4::np::det::kGlueCounterCount);
   }
   // T19 Step 6a (ledger R430 (2)): the re-run hold, in place of the audio units' and the SDK values' restore.
-  static void OpHold(void* c) { rewind::TheHold().Arm(H(c)->cfg_.F); }
+  static void OpHold(void* c) { rewind::TheHold().Arm(H(c)->f_); }
   // The declaration word back as raw guest bytes (G4-T: no byte swap, no InvalidateGpu, no count).
   static bool OpDecl(void* c) { return H(c)->WriteBytes(H(c)->device_ + rung2::kDeclOffset, H(c)->decl_, 4); }
   // The D3D per-present counters + ring 1 slots back as raw guest bytes (ledger A13 + main-thread ring 1 timestamps;
@@ -157,11 +167,15 @@ class Rung2Hook final : public JudgeHook {
     }
     return true;
   }
-  static void OpPad(void* c) { rewind::ThePad().Arm(H(c)->cfg_.F, H(c)->cfg_.pad); }
+  static void OpPad(void* c) { rewind::ThePad().Arm(H(c)->f_, H(c)->cfg_.pad); }
   static void OpLog(void*, int level, const char* text) { LogOp(level, text); }
   static void OpTerminate(void* c, uint32_t code) { H(c)->terminate_(code); }
 
   const rung2::Rung2Config cfg_;
+  const rung2::SweepConfig sweep_;
+  uint32_t f_ = 0;  // the current window's F (cfg_.F without a sweep)
+  uint32_t window_mask_ = 0, window_pages_max_ = 0, windows_done_ = 0, windows_refused_ = 0, windows_skipped_ = 0;
+  std::map<int64_t, std::vector<uint8_t>> bytes_;  // the sweep's whole .data pages of the first pass
   rung2::Schedule sched_;
   const judge::JudgeOps ops_;
   void (*const terminate_)(uint32_t);
@@ -175,6 +189,7 @@ class Rung2Hook final : public JudgeHook {
   rewind::ClockSnapshot clocks_;
   ::doa4::np::det::GlueCounters counters_;
   ::doa4::alpha_colours::TrailArray alpha_trail_{};
+  ::doa4::costume_moves::State moves_{};
   rewind::UnitsSnap units_;
   rewind::AudioSnap audio_;
   uint32_t device_ = 0;
@@ -334,8 +349,10 @@ void Rung2Hook::Report(int64_t np, const rung2::StateSet* ref, const rung2::Stat
     return;
   }
   if (rerun) pages_max_ = std::max(pages_max_, r.pages_differ);
+  if (rerun) window_pages_max_ = std::max(window_pages_max_, r.pages_differ);
   LogOp(0, rung2::ReportLine(np, r, t, ref->failed || now.failed, false).c_str());
   AppendKeys(np, r.keys, t);
+  if (rerun) AppendBytes(np, r.keys);
 }
 
 // G4-F M6 (1): every differing key, one line each, to rung2_keys.txt in DOA4_NP_DIR (appended).
@@ -363,6 +380,89 @@ void Rung2Hook::AppendKeys(int64_t np, const std::vector<uint32_t>& keys, const 
   std::fclose(f);
 }
 
+// The sweep: the .data pages of F + 1, F + 7 and F + 8 of the first pass are kept whole, so a difference is written as byte
+// ranges ("F mask np address length first re-run", hex, ranges closer than 8 bytes joined) to rung2_bytes.txt.
+bool Rung2Hook::KeepsBytes(int64_t np) const {
+  const int64_t k = np - int64_t(f_);
+  return sweep_.every != 0 && (k == 1 || k == 7 || k == 8);
+}
+
+void Rung2Hook::KeepBytes(int64_t np, const rung2::StateSet& s) {
+  if (!KeepsBytes(np)) return;
+  std::vector<uint8_t>& to = bytes_[np];
+  to.assign(size_t(kDataEndKey - kDataFirstKey) * kPage, 0);
+  for (const uint32_t key : s.keys) {
+    if (key < kDataFirstKey || key >= kDataEndKey) continue;
+    uint8_t comm = 0;
+    ops_.committed_keys(&key, 1, &comm);
+    const uint8_t* const p = comm != 0 ? ops_.page_ptr(key) : nullptr;
+    if (p != nullptr) std::memcpy(to.data() + size_t(key - kDataFirstKey) * kPage, p, kPage);
+  }
+}
+
+void Rung2Hook::AppendBytes(int64_t np, const std::vector<uint32_t>& keys) {
+  const auto it = bytes_.find(np);
+  if (it == bytes_.end() || keys_dir_.empty()) return;
+  FILE* f = nullptr;
+  uint8_t mask[kMaskBytes];
+  for (const uint32_t key : keys) {
+    if (key < kDataFirstKey || key >= kDataEndKey) continue;
+    const uint8_t* const now = ops_.page_ptr(key);
+    if (now == nullptr) continue;
+    const uint8_t* const ref = it->second.data() + size_t(key - kDataFirstKey) * kPage;
+    const bool masked = ops_.listed_mask(key, mask);
+    size_t at = kPage, last = 0;
+    const auto flush = [&] {
+      if (at == kPage) return;
+      if (f == nullptr) f = std::fopen((keys_dir_ + "/rung2_bytes.txt").c_str(), "a");
+      if (f == nullptr) return;
+      std::fprintf(f, "%u 0x%03X %lld %08X %u ", f_, window_mask_, static_cast<long long>(np), unsigned((key << 12) + at),
+                   unsigned(last - at + 1));
+      for (size_t i = at; i <= last && i < at + 16; ++i) std::fprintf(f, "%02X", ref[i]);
+      std::fputc(' ', f);
+      for (size_t i = at; i <= last && i < at + 16; ++i) std::fprintf(f, "%02X", now[i]);
+      std::fputc(10, f);
+    };
+    for (size_t i = 0; i < kPage; ++i) {
+      if (ref[i] == now[i] || (masked && ((mask[i >> 3] >> (i & 7)) & 1) == 0)) continue;
+      if (at != kPage && i - last > 8) {
+        flush();
+        at = kPage;
+      }
+      if (at == kPage) at = i;
+      last = i;
+    }
+    flush();
+  }
+  if (f != nullptr) std::fclose(f);
+}
+
+// The next window (SweepNext said so): everything of the last one goes, the next mask is used from a finished window on.
+void Rung2Hook::NewWindow(uint32_t F) {
+  if (sched_.Done()) {
+    ++windows_done_;
+  } else if (sched_.IsRefused()) {
+    ++windows_refused_;
+  } else {
+    ++windows_skipped_;
+  }
+  EndDiscard();
+  f_ = F;
+  sched_ = rung2::Schedule(F);
+  first_.clear();
+  bytes_.clear();
+  f_set_ = rung2::StateSet{};
+  window_pages_max_ = 0;
+  rerun_start_us_ = 0;
+}
+
+void Rung2Hook::EndDiscard() {
+  if (!discard_active_) return;
+  rex::savestate::EndGpuDiscard();
+  discard_active_ = false;
+  if (!sweep_.masks.empty()) render_skip::hooks::ClearMaskOverrideForTest();
+}
+
 // F's cut (G4-R4, G4-R5, G4-F B1): the snapshot, in this order, then F's set; any refusal ends rung 2 for the run.
 void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   clocks_ = rewind::TheClocks().Snapshot();
@@ -374,6 +474,7 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   const uint32_t frames = ::doa4::np::ReplayFrames();
   const bool device_ok = ReadBe32(judge::kD3dDevicePtr, &device_);
   alpha_trail_ = ::doa4::alpha_colours::SnapshotTrailState();
+  moves_ = ::doa4::costume_moves::Snapshot();
   const bool decl_ok =
       device_ok && rung2::DeviceInRange(device_) && ReadBytes(device_ + rung2::kDeclOffset, decl_, sizeof decl_);
   auto read_fn = [this](uint32_t a, uint8_t* o, uint32_t n) { return ReadBytes(a, o, n); };
@@ -384,7 +485,7 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
                       ReadBytes(rung2::kD3dRing2Index, d3d_ + 12, 8);  // ledger A13 + ring 1 slots: raw, no byte swap
   Capture(d.BlockOf(n), d, &f_set_);
   rung2::PreLoad in;
-  in.F = cfg_.F;
+  in.F = f_;
   in.replay_frames = frames;
   in.audio_ok = audio_ok;
   in.done = audio_.done;
@@ -407,13 +508,13 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   }
   if (!why.empty()) {
     sched_.Refused(why);
-    Linef(1, "[rb] rung2 snapshot np=%u refused: %s", cfg_.F, why.c_str());
+    Linef(1, "[rb] rung2 snapshot np=%u refused: %s", f_, why.c_str());
     return;
   }
   Linef(0,
         "[rb] rung2 snapshot np=%u clocks=%u (k1=%u k2=%u k3=%u) counters=%d audio done=%llu/budget=%llu/base=%llu "
         "units=%llu decl=%02X%02X%02X%02X",
-        cfg_.F, clocks_.n, clocks_.k1, clocks_.k2, clocks_.k3, ::doa4::np::det::kGlueCounterCount,
+        f_, clocks_.n, clocks_.k1, clocks_.k2, clocks_.k3, ::doa4::np::det::kGlueCounterCount,
         static_cast<unsigned long long>(audio_.done), static_cast<unsigned long long>(audio_.budget),
         static_cast<unsigned long long>(audio_.lock_base), static_cast<unsigned long long>(units_.units), decl_[0],
         decl_[1], decl_[2], decl_[3]);
@@ -423,15 +524,15 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
     for (size_t i = 0; i < len; ++i) v = (v << 8) | d3d_[at + i];
     return v;
   };
-  Linef(0, "[rb] rung2 d3d np=%u present=%08llX ring1=%016llX ring2=%016llX", cfg_.F, be(0, 4), be(4, 8), be(12, 8));
+  Linef(0, "[rb] rung2 d3d np=%u present=%08llX ring1=%016llX ring2=%016llX", f_, be(0, 4), be(4, 8), be(12, 8));
 }
 
 int Rung2Hook::OpLoad(void* c, uint32_t n) {
   Rung2Hook* const h = H(c);
   const RbLoad r = h->d_->LoadFrame(n);
   // Right after LoadFrame returns, before any restore (the driver's own "[rb] load %u ok:" line came first).
-  Linef(r == RbLoad::kOk ? 0 : 1, "[rb] rung2 load np=%u at np=%llu n=%u -> %s", h->cfg_.F,
-        static_cast<unsigned long long>(h->cfg_.F) + 8, n, RbLoadName(r));
+  Linef(r == RbLoad::kOk ? 0 : 1, "[rb] rung2 load np=%u at np=%llu n=%u -> %s", h->f_,
+        static_cast<unsigned long long>(h->f_) + 8, n, RbLoadName(r));
   return int(r);
 }
 
@@ -449,6 +550,7 @@ void Rung2Hook::LoadAt(uint32_t n, int64_t np, Driver& d) {
     rung2::StateSet s;
     Capture(d.BlockOf(n), d, &s);
     KeyCheck(np, s);
+    KeepBytes(np, s);
     first_[np] = std::move(s);
   }
   rewind::AudioSnap audio_now;
@@ -456,9 +558,9 @@ void Rung2Hook::LoadAt(uint32_t n, int64_t np, Driver& d) {
   uint32_t device_now = 0;
   const bool device_ok = ReadBe32(judge::kD3dDevicePtr, &device_now);
   const rewind::ClockResult cr = rewind::TheClocks().Check(clocks_);
-  n_f_ = d.SaveOfNpFrame(int64_t(cfg_.F));
+  n_f_ = d.SaveOfNpFrame(int64_t(f_));
   rung2::PreLoad in;
-  in.F = cfg_.F;
+  in.F = f_;
   in.replay_frames = ::doa4::np::ReplayFrames();
   in.audio_ok = audio_ok;
   in.done = audio_now.done;
@@ -479,7 +581,7 @@ void Rung2Hook::LoadAt(uint32_t n, int64_t np, Driver& d) {
   }
   if (!why.empty()) {
     sched_.Refused(why);
-    Linef(1, "[rb] rung2 load np=%u at np=%lld n=%u -> refused %s", cfg_.F, static_cast<long long>(np), n_f_,
+    Linef(1, "[rb] rung2 load np=%u at np=%lld n=%u -> refused %s", f_, static_cast<long long>(np), n_f_,
           why.c_str());
     return;
   }
@@ -504,6 +606,12 @@ void Rung2Hook::LoadAt(uint32_t n, int64_t np, Driver& d) {
   if (o.kind == rung2::LoadKind::kFatal) return;  // terminate(71) was called
   sched_.Loaded();  // after RunLoad returned kept
   if (discard_gpu_) {
+    if (!sweep_.masks.empty()) {
+      window_mask_ = sweep_.masks[windows_done_ % sweep_.masks.size()];
+      render_skip::hooks::SetMaskOverrideForTest(window_mask_);
+    } else {
+      window_mask_ = render_skip::hooks::ActiveSkipMask();
+    }
     rex::savestate::BeginGpuDiscard();
     discard_active_ = true;
     rerun_start_us_ = ops_.now_us();
@@ -512,14 +620,11 @@ void Rung2Hook::LoadAt(uint32_t n, int64_t np, Driver& d) {
   // LoadFrame wrote back. Printed as np=F (not counted in report_pages_differ_max).
   rung2::StateSet after;
   Capture(d.BlockOf(n_f_), d, &after);
-  Report(int64_t(cfg_.F), &f_set_, after, false);
+  Report(int64_t(f_), &f_set_, after, false);
 }
 
 void Rung2Hook::Totals() {
-  if (discard_active_) {
-    rex::savestate::EndGpuDiscard();
-    discard_active_ = false;
-  }
+  EndDiscard();
   if (totals_printed_) return;
   totals_printed_ = true;
   if (discard_gpu_) {
@@ -527,6 +632,10 @@ void Rung2Hook::Totals() {
     Linef(0, "[rb] rung2 gpu_discard frames=%llu draws=%llu waits=%llu rerun_ms=%.2f",
           static_cast<unsigned long long>(st.frames), static_cast<unsigned long long>(st.draws),
           static_cast<unsigned long long>(st.waits), double(rerun_elapsed_us_) / 1000.0);
+  }
+  if (sweep_.every != 0) {
+    Linef(0, "[rb] rung2 sweep totals: windows=%u refused=%u skipped=%u pages_differ_max=%u", windows_done_ + (sched_.Done() ? 1u : 0u),
+          windows_refused_ + (sched_.IsRefused() ? 1u : 0u), windows_skipped_, pages_max_);
   }
   LogOp(0, rung2::TotalsLine(sched_, pages_max_).c_str());
   FlushLog();
@@ -537,6 +646,7 @@ void Rung2Hook::AtCut(uint32_t n, uint64_t /*fight_boundary*/, Driver& d) {
   if (finished_) return;
   const HostBlock* const blk = d.BlockOf(n);
   const int64_t np = blk != nullptr ? blk->np_frame : -1;
+  if (uint32_t next = 0; rung2::SweepNext(sched_, np, sweep_.every, &next)) NewWindow(next);
   switch (sched_.OnCut(np)) {
     case rung2::Step::kNone:
       return;
@@ -547,6 +657,7 @@ void Rung2Hook::AtCut(uint32_t n, uint64_t /*fight_boundary*/, Driver& d) {
       rung2::StateSet s;
       Capture(blk, d, &s);
       KeyCheck(np, s);
+      KeepBytes(np, s);
       first_[np] = std::move(s);
       return;
     }
@@ -554,11 +665,10 @@ void Rung2Hook::AtCut(uint32_t n, uint64_t /*fight_boundary*/, Driver& d) {
       LoadAt(n, np, d);
       return;
     case rung2::Step::kRerun: {
-      if (discard_active_ && np >= int64_t(cfg_.F) + 7) {
-        rex::savestate::EndGpuDiscard();
-        discard_active_ = false;
+      if (discard_active_ && np >= int64_t(f_) + 7) {
+        EndDiscard();
       }
-      if (discard_gpu_ && np == int64_t(cfg_.F) + 8 && rerun_start_us_ != 0) {
+      if (discard_gpu_ && np == int64_t(f_) + 8 && rerun_start_us_ != 0) {
         rerun_elapsed_us_ = ops_.now_us() - rerun_start_us_;
       }
       rung2::StateSet now;
@@ -566,7 +676,11 @@ void Rung2Hook::AtCut(uint32_t n, uint64_t /*fight_boundary*/, Driver& d) {
       KeyCheck(np, now);
       const auto it = first_.find(np);
       Report(np, it != first_.end() ? &it->second : nullptr, now, true);
-      if (sched_.Done()) Totals();
+      if (sched_.Done() && sweep_.every == 0) Totals();
+      if (sched_.Done() && sweep_.every != 0) {
+        Linef(0, "[rb] rung2 window F=%u mask=0x%03X rerun=%u pages_differ_max=%u", f_, window_mask_, sched_.RerunSeen(),
+              window_pages_max_);
+      }
       return;
     }
     case rung2::Step::kLost:
@@ -607,8 +721,14 @@ JudgeHook* MakeRung2(bool driver_on, void (*terminate)(uint32_t)) {
     LogOp(2, "[rb] rung2 refused: driver off");
     return nullptr;
   }
+  rung2::SweepConfig sweep = rung2::ParseSweep(std::getenv("DOA4_RB_RUNG2_EVERY"), std::getenv("DOA4_RB_RUNG2_MASKS"));
+  if (!sweep.refused.empty()) {
+    Linef(2, "[rb] rung2 refused: %s", sweep.refused.c_str());
+    return nullptr;
+  }
   LogOp(0, rung2::OnLine(c).c_str());
-  return new Rung2Hook(c, terminate);
+  if (sweep.every != 0) Linef(0, "[rb] rung2 sweep on: every=%u masks=%zu", sweep.every, sweep.masks.size());
+  return new Rung2Hook(c, std::move(sweep), terminate);
 }
 
 void FinishRung2(JudgeHook* hook, const Driver& /*d*/) {

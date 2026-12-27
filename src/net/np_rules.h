@@ -212,11 +212,24 @@ int RbTargetFrameUs(float frames_ahead);
 // ~30 fps. Outside fights (and once all fight frames are confirmed), raise local delay to RTT-safe lockstep delay
 // [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
+// The same for a rollback match in a DOA ONLINE room: how many ticks ahead of the tick being played this copy sends its own
+// input. In the fight, and while a tick is unconfirmed: match_delay (0..10), and *cur = 0. Outside it at least what a
+// scene that waits for the other copies needs at this ping (RoomAutoDelay of the p90 ping, up to 10): up at once, down
+// only by more than one step. ping_ms < 0 (no measurement): *cur as it is, never below match_delay.
+int RoomSceneLead(int match_delay, bool fight_or_unconfirmed, int ping_ms, int* cur);
 
 // Rollback-mode Auto input delay from measured ping (RTT ms): accounts for ~15 ms lobby-to-fight RTT rise so both
 // fast and slower/Proton peers hold a locked 60 fps while still saving 1-3 frames vs lockstep
-// (1f <=65 ms, 2f <=100 ms, 3f <=155 ms, 4f <=180 ms, 5f <=215 ms, 6f <=250 ms, 7f >250 ms; 2f when unmeasured).
+// (0f <=30 ms, 1f <=55 ms, 2f <=100 ms, 3f <=155 ms, 4f <=180 ms, 5f <=215 ms, 6f <=250 ms, 7f >250 ms; 2f when
+// unmeasured).
 int RollbackDelayFromRtt(int rtt_ms);
+// The largest ping for 0 frames. The intro, the breaks and the winner scene no longer set it: each copy sends further
+// ahead there (RoomSceneLead; RollbackMenuDelay in a direct match). What is left is how far back a correction goes in the
+// fight. Matches on 2026-12-25 at 0 frames: 60 in the fight and 2 frames at most at 16, 20, 24 and 28 ms of ping; 3 frames
+// at 32 ms, and 59 to 60, beside a build on the same PC (1 frame at most with a delay of 1 at 24 ms).
+inline constexpr int kRollbackZeroDelayMaxMs = 30;
+// The same from a median and a p90 ping: 0 frames only when the p90 is inside the limit too (a negative one is not).
+int RollbackDelayFromPing(int median_ms, int p90_ms);
 
 // True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the
 // pre-fight CRI loading / intro phase (fight_phase >= 2; phase 1 still streams stage/character assets via CRI).
@@ -248,6 +261,11 @@ inline constexpr int16_t kPadRightThumbDeadzone = 8689;
 inline constexpr uint8_t kPadTriggerThreshold = 30;
 void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
                               bool snap_sticks);
+
+// Vibration in a private match. The game's users 0 and 1 are the two players' slots there, while this PC's pad is always
+// its user 0. Returns the pad that gets the vibration the game sends to `user`, or -1 for none: the other player's, a port
+// without a player, and every frame a rollback runs again (its last one is followed by the real frame's own).
+int RumblePad(int user, int local_slot, bool resim);
 
 // ---- Release channel (DOA2U release_channel.c) ----
 // A tag is "<channel>-v<a.b.c>"; each number has at most 9 digits.

@@ -424,7 +424,9 @@ void ResendAfterLoss(const fs::path& root) {
   }
   CHECK(WaitUntil([&] { return SizeOf(live::UnsentFile(ud)) == 0; }, 3000));
   const Client* c = live::ProcessClient();
-  CHECK(c && c->counters().stats_resent == 1 && c->counters().stats_acked == 1);
+  // the client empties the file first and counts the ACK after it (Client::StatsAck): wait for the count
+  CHECK(c && WaitUntil([&] { return c->counters().stats_acked == 1; }, 3000));
+  CHECK(c && c->counters().stats_resent == 1);
   live::ResetForTest();
   live::SetReconnectForTest(std::nullopt);
 }
@@ -1447,6 +1449,50 @@ void StatsWriteStrips0x2018(const fs::path& root) {
   live::ResetForTest();
 }
 
+// Task 7: SuppressStatsWrite toggle & SendMatchStartEx delivery with kMatchStartFlagUnrankedAlpha.
+void SuppressStatsWriteAndMatchStartEx(const fs::path& root) {
+  const fs::path ud = root / "alpha_unranked_match";
+  FakeServer fake(Opts());
+  CHECK(fake.Start());
+  Lines log;
+  CHECK(!live::SuppressStatsWrite());
+  live::SetSuppressStatsWrite(true);
+  CHECK(live::SuppressStatsWrite());
+  live::SetSuppressStatsWrite(false);
+  CHECK(!live::SuppressStatsWrite());
+
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+
+  wire::MatchStartEx ms;
+  ms.sid = {0x80, 0, 0, 0, 0, 0, 0, 0x42};
+  ms.match_seq = 9;
+  ms.track = 1;
+  ms.mode = 4;
+  ms.rounds = 3;
+  ms.team_a = {kOwn};
+  ms.team_b = {kOther};
+  ms.flags = wire::kMatchStartFlagUnrankedAlpha;
+  CHECK(live::SendMatchStartEx(ms));
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeMatchStartEx) == 1; }, 2000));
+  const auto got = fake.received_of(wire::kTypeMatchStartEx);
+  CHECK(got.size() == 1);
+  if (got.size() == 1) {
+    const auto dec = wire::DecodeMatchStartEx(got[0].body);
+    CHECK(dec.has_value());
+    if (dec) {
+      CHECK(dec->sid == ms.sid && dec->match_seq == 9 && dec->track == 1 && dec->mode == 4 && dec->rounds == 3);
+      CHECK(dec->team_a == ms.team_a && dec->team_b == ms.team_b);
+      CHECK(dec->flags == wire::kMatchStartFlagUnrankedAlpha);
+    }
+  }
+
+  live::SetSuppressStatsWrite(true);
+  CHECK(live::SuppressStatsWrite());
+  live::ResetForTest();
+  CHECK(!live::SuppressStatsWrite());
+}
+
 }  // namespace
 
 int main() {
@@ -1487,6 +1533,7 @@ int main() {
   EconomySyncAndMigration(root);
   MatchAttestationAndSettledQueue(root);
   StatsWriteStrips0x2018(root);
+  SuppressStatsWriteAndMatchStartEx(root);
   live::ResetForTest();
   CHECK(g_unexpected_stops == 0);
   fs::remove_all(root, ec);

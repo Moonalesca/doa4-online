@@ -5,6 +5,8 @@
 // - rpo_promo_hooks.cpp keeps ownership of sub_823EA018, sub_824A6BC8, sub_824C0548, sub_824EC208
 //   (calling shared helpers in doa4::rpo::economy_hooks).
 // - This file owns:
+//     sub_8239F198 (post-match result rating display setup: unranked Alpha-152 GP/delta suppression),
+//     sub_8239F550 (post-match result rating points draw: unranked Alpha-152 "Unofficial Match" label),
 //     sub_823E95E0 (match start attestation),
 //     sub_823E98D8 (match result attestation),
 //     sub_824B0298 (room bonus claim: Tournament / Team Battle / Survival 100),
@@ -93,11 +95,15 @@
 #include <rex/ppc/hook.h>
 
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "rollback/rb_announce.h"
 #include "rpo_economy.h"
 #include "rpo_live.h"
 #include "rpo_max_ping_hooks.h"
+#include "rpo_promo_hooks.h"
 #include "rpo_promos.h"
 
+REX_EXTERN(__imp__sub_8239F198);
+REX_EXTERN(__imp__sub_8239F550);
 REX_EXTERN(__imp__sub_823E95E0);
 REX_EXTERN(__imp__sub_823E98D8);
 REX_EXTERN(__imp__sub_824B0298);
@@ -124,9 +130,23 @@ constexpr uint32_t kSaveLoadingAddr = 0x82FE0508u;         // u32 DAT_82fe0508 !
 constexpr uint32_t kOnlineMenuTransitionAddr = 0x830CA810u; // u32 DAT_830ca810 == 0 when online menu is settled
 
 constexpr uint32_t kOnlinePhaseAddr = 0x833FDB40u;
+constexpr uint32_t kLocalStatsBlockAddr = 0x833FDBA8u;
+constexpr size_t kLocalStatsBlockSize = 0x158u;  // 0x833FDBA8..0x833FDCFF (counts, streaks, GP Single/Tag)
+constexpr uint32_t kStatsRingIdxAddr = 0x833FE720u;
+constexpr uint32_t kStatsRingBufAddr = 0x833FE728u;
+constexpr size_t kStatsRingBufSize = 0x20u * 24u;  // 0x300 bytes
 constexpr uint32_t kGpSingleAddr = 0x833FDC08u;
 constexpr uint32_t kGpTagAddr = 0x833FDC28u;
 constexpr uint32_t kCashEarnedDisplayAddr = 0x8303DB44u;
+constexpr uint32_t kResultHandicapAddr = 0x8303DB48u;
+constexpr uint32_t kResultRankPointsAddr = 0x8303DB4Cu;
+constexpr uint32_t kResultBaseChangeAddr = 0x8303DB50u;
+constexpr uint32_t kResultStreakBonusAddr = 0x8303DB58u;
+constexpr uint32_t kRatingRecordPtrAddr = 0x830AD1CCu;
+constexpr uint32_t kRatingRecordFallbackAddr = 0x8303DB5Cu;
+constexpr uint32_t kRatingRecordWinBaseOff = 0x1Cu;
+constexpr uint32_t kLocalPlayerWonAddr = 0x83036917u;
+constexpr uint32_t kRoundResultWinnerSideAddr = 0x830ACFB9u;
 
 constexpr uint32_t kMgrPtrAddr = 0x82E6EC10u;
 constexpr uint32_t kMgrTrackOff = 0x01DCu;
@@ -168,16 +188,50 @@ struct ActiveMatchInfo {
   std::array<uint8_t, 8> sid{};
   uint32_t match_seq = 0;
   uint8_t local_team = 0;
+  bool unranked_alpha = false;
+};
+
+struct LocalOnlineStatsSnapshot {
+  std::array<uint8_t, kLocalStatsBlockSize> stats_block{};
+  uint32_t ring_idx = 0;
+  std::array<uint8_t, kStatsRingBufSize> ring_buf{};
+  uint64_t gp_single = 0;
+  uint64_t gp_tag = 0;
 };
 
 std::mutex g_mu;
 ActiveMatchInfo g_active_match;
+bool g_last_match_unranked_alpha = false;
+std::array<uint8_t, 8> g_last_match_unranked_sid{};
 uint32_t g_next_match_seq = 0;
 bool g_has_last_equip = false;
 std::array<uint8_t, economy::kEquipSize> g_last_equip{};
 std::atomic<bool> g_shop_modal_open{false};
 std::atomic<bool> g_rehydrate_after_entry{false};
 std::atomic<bool> g_pending_profile_save{false};
+
+LocalOnlineStatsSnapshot SnapshotLocalOnlineStats(uint8_t* base) {
+  LocalOnlineStatsSnapshot snap;
+  std::memcpy(snap.stats_block.data(), base + kLocalStatsBlockAddr, kLocalStatsBlockSize);
+  snap.ring_idx = LoadU32(base, kStatsRingIdxAddr);
+  std::memcpy(snap.ring_buf.data(), base + kStatsRingBufAddr, kStatsRingBufSize);
+  snap.gp_single = LoadU64(base, kGpSingleAddr);
+  snap.gp_tag = LoadU64(base, kGpTagAddr);
+  return snap;
+}
+
+void RestoreLocalOnlineStats(uint8_t* base, const LocalOnlineStatsSnapshot& snap) {
+  DOA4_RB_ANNOUNCE(base + kLocalStatsBlockAddr, kLocalStatsBlockSize);
+  std::memcpy(base + kLocalStatsBlockAddr, snap.stats_block.data(), kLocalStatsBlockSize);
+  DOA4_RB_ANNOUNCE(base + kStatsRingIdxAddr, 4);
+  StoreU32(base, kStatsRingIdxAddr, snap.ring_idx);
+  DOA4_RB_ANNOUNCE(base + kStatsRingBufAddr, kStatsRingBufSize);
+  std::memcpy(base + kStatsRingBufAddr, snap.ring_buf.data(), kStatsRingBufSize);
+  DOA4_RB_ANNOUNCE(base + kGpSingleAddr, 8);
+  StoreU64(base, kGpSingleAddr, snap.gp_single);
+  DOA4_RB_ANNOUNCE(base + kGpTagAddr, 8);
+  StoreU64(base, kGpTagAddr, snap.gp_tag);
+}
 
 bool IsProfileLoaded(uint8_t* base) {
   const uint32_t user_slot = LoadU32(base, kActiveUserSlotAddr);
@@ -249,6 +303,15 @@ int32_t CallPendingRoomPoints(PPCContext& ctx, uint8_t* base) {
   ctx = saved;
   ctx.fpscr.SetCSR(host_csr);
   return pending;
+}
+
+void CallPostMatchCashDisplay(PPCContext& ctx, uint8_t* base) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  ctx.lr = 0;
+  sub_823EA018(ctx, base);
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
 }
 
 uint64_t RosterXuidForSlot(uint8_t* base, uint8_t slot, uint8_t side0, bool tag, uint8_t side0_human_tag,
@@ -359,6 +422,58 @@ void HandleMilestoneAfterRun(PPCContext& ctx, uint8_t* base, const ShopPurchaseS
 
   ApplyAuthoritativeStateToGuest(base, profile, *ack_state);
   TriggerProfileSave(ctx, base);
+}
+
+void HandlePromoPresentAfterRun(PPCContext& ctx, uint8_t* base, const ShopPurchaseSnapshot& snap,
+                                std::string_view present_id) {
+  struct ClearActivePresentGuard {
+    ~ClearActivePresentGuard() { promos::ClearActivePresentPromo(); }
+  } clear_present_guard;
+
+  if (!snap.valid) {
+    return;
+  }
+  const uint32_t profile = snap.profile;
+  // Immediately restore rewardedPlayTime so promo presents never consume normal playtime milestones.
+  StoreU64(base, profile + economy::kMilestoneOff, snap.milestone_sec);
+
+  std::vector<uint8_t> owned_z =
+      economy::CompressBlob(std::span<const uint8_t>(base + profile + economy::kOwnedOff, economy::kOwnedSize));
+  if (owned_z.empty()) {
+    RestoreShopSnapshot(base, snap);
+    OpenShopErrorModal(ctx, base, "Present could not be verified by the server.\nPlease try again later.",
+                       "The server could not confirm that gift right now.");
+    return;
+  }
+
+  const auto ack_state = live::SyncCompletePromoPresent(present_id, std::move(owned_z));
+  if (!ack_state) {
+    RestoreShopSnapshot(base, snap);
+    OpenShopErrorModal(ctx, base, "Present could not be verified by the server.\nPlease try again later.",
+                       "The server could not confirm that gift right now.");
+    return;
+  }
+
+  ApplyAuthoritativeStateToGuest(base, profile, *ack_state);
+  TriggerProfileSave(ctx, base);
+}
+
+bool IsLastMatchUnrankedAlphaForCurrentRoom() {
+  const auto cur_sid = live::CurrentRoomSid();
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!cur_sid || !g_last_match_unranked_alpha || g_last_match_unranked_sid != *cur_sid) {
+    return false;
+  }
+  return true;
+}
+
+uint8_t FirstLocalPlayerTeam(uint8_t* base) {
+  for (uint8_t s = 0; s < 4u; ++s) {
+    if (LoadU8(base, kSlotToPadAddr + s) != 0xFFu) {
+      return s & 1u;
+    }
+  }
+  return 0u;
 }
 
 }  // namespace
@@ -473,6 +588,8 @@ bool PollButtonA(PPCContext& ctx, uint8_t* base) {
 void ResetHookState() {
   std::lock_guard<std::mutex> lock(g_mu);
   g_active_match = {};
+  g_last_match_unranked_alpha = false;
+  g_last_match_unranked_sid.fill(0);
   g_next_match_seq = 0;
   g_has_last_equip = false;
   g_last_equip.fill(0);
@@ -695,12 +812,26 @@ void FinishShopBuy(PPCContext& ctx, uint8_t* base, const ShopPurchaseSnapshot& s
 
 // 1. Online match start attestation (sub_823E95E0).
 REX_HOOK_RAW(sub_823E95E0) {
-  __imp__sub_823E95E0(ctx, base);
   if (!doa4::rpo::live::Online()) {
+    __imp__sub_823E95E0(ctx, base);
     return;
   }
 
   using namespace doa4::rpo::economy_hooks;
+  const bool tag_pre = (LoadU8(base, kMatchTagFlagAddr) != 0u);
+  const bool unranked_alpha =
+      doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag_pre);
+  LocalOnlineStatsSnapshot pre_stats{};
+  if (unranked_alpha) {
+    pre_stats = SnapshotLocalOnlineStats(base);
+  }
+
+  __imp__sub_823E95E0(ctx, base);
+
+  if (unranked_alpha) {
+    RestoreLocalOnlineStats(base, pre_stats);
+  }
+
   const int32_t leader_state = static_cast<int32_t>(LoadU32(base, kLocalLeaderStateAddr));
   const auto sid = doa4::rpo::live::CurrentRoomSid();
   const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
@@ -760,18 +891,35 @@ REX_HOOK_RAW(sub_823E95E0) {
       g_next_match_seq = 1u;
     }
     seq = g_next_match_seq;
-    g_active_match = {true, *sid, seq, local_team};
+    g_active_match = {true, *sid, seq, local_team, unranked_alpha};
+    if (!unranked_alpha) {
+      g_last_match_unranked_alpha = false;
+      g_last_match_unranked_sid.fill(0);
+    }
   }
 
-  doa4::rpo::wire::MatchStart msg{};
-  msg.sid = *sid;
-  msg.match_seq = seq;
-  msg.track = track;
-  msg.mode = mode;
-  msg.rounds = rounds;
-  msg.team_a = std::move(team_a);
-  msg.team_b = std::move(team_b);
-  doa4::rpo::live::SendMatchStart(msg);
+  if (unranked_alpha) {
+    doa4::rpo::wire::MatchStartEx msg{};
+    msg.sid = *sid;
+    msg.match_seq = seq;
+    msg.track = track;
+    msg.mode = mode;
+    msg.rounds = rounds;
+    msg.team_a = std::move(team_a);
+    msg.team_b = std::move(team_b);
+    msg.flags = doa4::rpo::wire::kMatchStartFlagUnrankedAlpha;
+    doa4::rpo::live::SendMatchStartEx(msg);
+  } else {
+    doa4::rpo::wire::MatchStart msg{};
+    msg.sid = *sid;
+    msg.match_seq = seq;
+    msg.track = track;
+    msg.mode = mode;
+    msg.rounds = rounds;
+    msg.team_a = std::move(team_a);
+    msg.team_b = std::move(team_b);
+    doa4::rpo::live::SendMatchStart(msg);
+  }
 }
 
 // 2. Online match result attestation (sub_823E98D8).
@@ -788,6 +936,7 @@ REX_HOOK_RAW(sub_823E98D8) {
   const uint32_t drop_mask = LoadU32(base, kMatchParticipantDropMaskAddr);
   const uint32_t remote_abort = LoadU32(base, kMatchRemoteAbortAddr);
   const uint8_t winner_side = LoadU8(base, kMatchWinnerSideAddr);
+  const bool tag = (LoadU8(base, kMatchTagFlagAddr) != 0u);
 
   ActiveMatchInfo match_info;
   if (active_flag != 0u) {
@@ -796,7 +945,36 @@ REX_HOOK_RAW(sub_823E98D8) {
     g_active_match = {};
   }
 
+  const bool unranked_alpha =
+      (active_flag != 0u) &&
+      (match_info.unranked_alpha ||
+       (doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag)));
+
+  LocalOnlineStatsSnapshot pre_stats{};
+  if (unranked_alpha) {
+    pre_stats = SnapshotLocalOnlineStats(base);
+    doa4::rpo::live::SetSuppressStatsWrite(true);
+  }
+
   __imp__sub_823E98D8(ctx, base);
+
+  if (unranked_alpha) {
+    doa4::rpo::live::SetSuppressStatsWrite(false);
+    // On normal match endings (*(u8*)0x830ACFBE == 0), DOA4 calls sub_823EA018 immediately after
+    // sub_823E98D8 returns. Run it before restoring local GP so the winner's predicted Zack Cash
+    // delta is computed from the pre-restore delta (with active cash multipliers) and
+    // kCashPendingFlagAddr is cleared, making the game's subsequent call a clean no-op.
+    CallPostMatchCashDisplay(ctx, base);
+    RestoreLocalOnlineStats(base, pre_stats);
+    const auto cur_sid = doa4::rpo::live::CurrentRoomSid();
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_last_match_unranked_alpha = true;
+    g_last_match_unranked_sid = match_info.valid ? match_info.sid : cur_sid.value_or(std::array<uint8_t, 8>{});
+  } else if (active_flag != 0u) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_last_match_unranked_alpha = false;
+    g_last_match_unranked_sid.fill(0);
+  }
 
   if (active_flag != 0u && leader_state != -1 && match_info.valid) {
     const bool forfeit_by_other = ((drop_mask & 1u) != 0u) || (remote_abort != 0u);
@@ -833,8 +1011,31 @@ REX_HOOK_RAW(sub_824B0298) {
   const uint8_t rounds =
       std::clamp<uint8_t>(static_cast<uint8_t>((LoadU8(base, kMatchRoundsRawAddr) & 0x7Fu) + 1u), 1u, 5u);
 
+  bool skip_bonus_for_unranked_alpha = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!sid || g_last_match_unranked_sid != *sid) {
+      g_last_match_unranked_alpha = false;
+      g_last_match_unranked_sid.fill(0);
+    }
+    skip_bonus_for_unranked_alpha = g_last_match_unranked_alpha;
+  }
+
+  LocalOnlineStatsSnapshot pre_stats{};
+  if (skip_bonus_for_unranked_alpha) {
+    pre_stats = SnapshotLocalOnlineStats(base);
+  }
+
   __imp__sub_824B0298(ctx, base);
 
+  if (skip_bonus_for_unranked_alpha) {
+    RestoreLocalOnlineStats(base, pre_stats);
+  }
+
+  // Always send the claim to the server even when skip_bonus_for_unranked_alpha is true:
+  // ClaimRoomBonus refuses tainted Tournament/Team runs with StatusInvalid (zero GP) while
+  // atomically resetting tourneyTainted / teamTainted so the next clean run in the same room
+  // is not permanently poisoned, and refuses Survival-100 when survivalWins < 100.
   if (pending != 0 && sid) {
     doa4::rpo::wire::RoomBonusClaim msg{};
     msg.sid = *sid;
@@ -847,7 +1048,7 @@ REX_HOOK_RAW(sub_824B0298) {
   MaybeSyncEconomyLifecycle(ctx, base);
 }
 
-// 4. Zack Shop playtime milestone gift (sub_824ECDF0).
+// 4. Zack Shop playtime milestone gift & promo avatar present (sub_824ECDF0).
 REX_HOOK_RAW(sub_824ECDF0) {
   if (!doa4::rpo::live::Online()) {
     __imp__sub_824ECDF0(ctx, base);
@@ -855,8 +1056,13 @@ REX_HOOK_RAW(sub_824ECDF0) {
   }
 
   using namespace doa4::rpo::economy_hooks;
+  const std::string present_id = doa4::rpo::promos::ActivePresentPromoId();
   const ShopPurchaseSnapshot snap = BeginShopSnapshot(ctx, base, false);
   __imp__sub_824ECDF0(ctx, base);
+  if (!present_id.empty()) {
+    HandlePromoPresentAfterRun(ctx, base, snap, present_id);
+    return;
+  }
   HandleMilestoneAfterRun(ctx, base, snap);
 }
 
@@ -929,4 +1135,75 @@ REX_HOOK_RAW(sub_824D3290) {
   if (doa4::rpo::live::Online()) {
     doa4::rpo::economy_hooks::SyncEquipIfChanged(base);
   }
+}
+
+// 11. Post-match result rating display setup (sub_8239F198 / result_FillRatingPointDisplay).
+// For unranked Alpha-152 matches, keep the displayed Grade/GP at the player's unchanged GP and zero
+// out the Handicap, BasePointChange (-100/+100), and Streak rows so stale local rating-table values
+// never appear on the post-match screen.
+REX_HOOK_RAW(sub_8239F198) {
+  __imp__sub_8239F198(ctx, base);
+  if (!doa4::rpo::live::Online()) {
+    return;
+  }
+  using namespace doa4::rpo::economy_hooks;
+  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+    return;
+  }
+  const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
+  const bool tag_track = (mgr != 0u && LoadU32(base, mgr + kMgrTrackOff) != 0u);
+  const int64_t cur_gp = static_cast<int64_t>(LoadU64(base, tag_track ? kGpTagAddr : kGpSingleAddr));
+  DOA4_RB_ANNOUNCE(base + kResultRankPointsAddr, 4);
+  StoreU32(base, kResultRankPointsAddr, static_cast<uint32_t>(doa4::rpo::economy::ClampDisplayGp(cur_gp)));
+  DOA4_RB_ANNOUNCE(base + kResultHandicapAddr, 4);
+  StoreU32(base, kResultHandicapAddr, 0u);
+  DOA4_RB_ANNOUNCE(base + kResultBaseChangeAddr, 4);
+  StoreU32(base, kResultBaseChangeAddr, 0u);
+  DOA4_RB_ANNOUNCE(base + kResultStreakBonusAddr, 4);
+  StoreU32(base, kResultStreakBonusAddr, 0u);
+}
+
+// 12. Post-match result rating points panel draw (sub_8239F550 / ui_DrawResultRatingPoints).
+// Retail DOA4 only draws the localized "Unofficial Match" label when rating_rec->winBase == 0 AND
+// g_fight_LocalPlayerWon != 0; on a loss it falls through and draws Handicap + BasePointChange (-100).
+// For unranked Alpha-152 matches, temporarily force winBase = 0 and the local-win flag inputs across
+// the draw call so BOTH wins and losses render DOA4's native "Unofficial Match" label cleanly, then
+// restore all modified guest bytes unconditionally.
+REX_HOOK_RAW(sub_8239F550) {
+  if (!doa4::rpo::live::Online()) {
+    __imp__sub_8239F550(ctx, base);
+    return;
+  }
+  using namespace doa4::rpo::economy_hooks;
+  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+    __imp__sub_8239F550(ctx, base);
+    return;
+  }
+  uint32_t rating_rec = LoadU32(base, kRatingRecordPtrAddr);
+  if (rating_rec == 0u) {
+    rating_rec = kRatingRecordFallbackAddr;
+  }
+  const uint32_t orig_win_base = LoadU32(base, rating_rec + kRatingRecordWinBaseOff);
+  const uint8_t orig_winner_side = LoadU8(base, kMatchWinnerSideAddr);
+  const uint8_t orig_round_winner = LoadU8(base, kRoundResultWinnerSideAddr);
+  const uint8_t orig_local_won = LoadU8(base, kLocalPlayerWonAddr);
+  const uint8_t local_team = FirstLocalPlayerTeam(base);
+
+  DOA4_RB_ANNOUNCE(base + rating_rec + kRatingRecordWinBaseOff, 4);
+  StoreU32(base, rating_rec + kRatingRecordWinBaseOff, 0u);
+  DOA4_RB_ANNOUNCE(base + kMatchWinnerSideAddr, 1);
+  base[kMatchWinnerSideAddr] = local_team;
+  DOA4_RB_ANNOUNCE(base + kRoundResultWinnerSideAddr, 1);
+  base[kRoundResultWinnerSideAddr] = local_team;
+
+  __imp__sub_8239F550(ctx, base);
+
+  DOA4_RB_ANNOUNCE(base + rating_rec + kRatingRecordWinBaseOff, 4);
+  StoreU32(base, rating_rec + kRatingRecordWinBaseOff, orig_win_base);
+  DOA4_RB_ANNOUNCE(base + kMatchWinnerSideAddr, 1);
+  base[kMatchWinnerSideAddr] = orig_winner_side;
+  DOA4_RB_ANNOUNCE(base + kRoundResultWinnerSideAddr, 1);
+  base[kRoundResultWinnerSideAddr] = orig_round_winner;
+  DOA4_RB_ANNOUNCE(base + kLocalPlayerWonAddr, 1);
+  base[kLocalPlayerWonAddr] = orig_local_won;
 }

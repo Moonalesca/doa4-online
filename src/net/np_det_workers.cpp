@@ -43,6 +43,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -329,6 +333,19 @@ bool RpoWorkersSwitchOn() {
   return on;
 }
 
+// The worker order of a player's DOA ONLINE room (g_rpo_workers). A recorded test pair is an np session, which would run its
+// workers in the session's own order: DOA4_RPO_LANES_TEST=1 with a session in mode 0 gives such a pair the players' order.
+bool RpoOrder() {
+  if (!doa4::np::Active()) return true;
+  static const bool test = [] {
+    const char* e = TestSwitch("DOA4_RPO_LANES_TEST");
+    const bool v = e != nullptr && e[0] == '1' && Mode() == 0;
+    if (v) LogLine("job workers: DOA ONLINE's own order in this session (test switch DOA4_RPO_LANES_TEST=1)");
+    return v;
+  }();
+  return test;
+}
+
 void RpoPlaceThis(uint32_t tid, uint32_t done, uint32_t wait, const uint8_t* base) {
   const uint32_t entry = ThreadStart();
   if (!rpo_workers::IsJobWorkerEntry(entry)) {
@@ -381,6 +398,7 @@ void WorkersPreFrame(uint32_t frame, uint8_t* base) {
 
 void WorkerCreated(uint32_t start, uint32_t tid) {
   if (std::find(std::begin(kWorkerEntries), std::end(kWorkerEntries), start) == std::end(kWorkerEntries)) return;
+  if (doa4::np::Active() && RpoOrder()) RpoWorkerCreated(start, tid);  // a recorded test pair in the players' order
   const bool lanes_mode = Mode() == 4;  // decided before any guest thread (CurrentMeta); read holding no lock (review M8)
   bool full = false;
   {
@@ -440,8 +458,9 @@ REX_HOOK_RAW(sub_827921C0) {
     g_serial_mu.unlock();
   }
   StageArrive();  // issue #10: counted before the original call signals this worker's done event
-  if (!doa4::np::Active()) {
+  if (RpoOrder()) {
     const uint32_t done = ctx.r3.u32, wait = ctx.r4.u32;
+    if (t_rpo_rank >= 0) doa4::rb::render_skip::hooks::SectionEnd(doa4::np::rpo_workers::LaneOfWorker(t_rpo_rank));
     if (t_rpo_round != 0) {
       g_rpo_workers.WorkerEnd(t_rpo_rank, t_rpo_round);
       t_rpo_round = 0;
@@ -458,6 +477,7 @@ REX_HOOK_RAW(sub_827921C0) {
     __imp__sub_827921C0(ctx, base);
     if (t_rpo_rank >= 0) {
       g_rpo_workers.WorkerWake(t_rpo_rank, kRpoWorkerTimeout, &t_rpo_round);
+      doa4::rb::render_skip::hooks::SectionBegin();
     }
     return;
   }
@@ -488,6 +508,7 @@ REX_HOOK_RAW(sub_827921C0) {
     if (t_lane == -2) {
       t_lane = PlaceThis(tid, done, wait, base);
     } else if (t_lane >= 0) {
+      doa4::rb::render_skip::hooks::SectionEnd(doa4::np::rpo_workers::LaneOfWorker(t_lane));
       eng::CpuSectionEnd();
       eng::WorkerEnd(t_lane, done, wait);
     }
@@ -496,6 +517,7 @@ REX_HOOK_RAW(sub_827921C0) {
     if (t_lane >= 0) {
       eng::WorkerWake(t_lane);
       eng::CpuSectionBegin();
+      doa4::rb::render_skip::hooks::SectionBegin();
     }
     return;
   }
@@ -559,7 +581,7 @@ REX_HOOK_RAW(sub_82792140) {
   if (lanes_main && lr == 0x824F491Cu) eng::MainReachedMid();
   // Issue #10: the round opens at the first start event (+20; the five are set in order +20 to +36). The call site is read first,
   // so other SetEvent calls pay one compare.
-  const bool rpo_main = !doa4::np::Active() && (lr == 0x824F48ACu || lr == 0x824F491Cu) && IsMainThread();
+  const bool rpo_main = RpoOrder() && (lr == 0x824F48ACu || lr == 0x824F491Cu) && IsMainThread();
   if (lr == 0x824F48ACu && handle == Be32(base, kPool + 20) && IsMainThread()) {
     StageRoundStart();
     if (rpo_main) {
@@ -573,12 +595,19 @@ REX_HOOK_RAW(sub_82792140) {
   __imp__sub_82792140(ctx, base);
   if (lr == 0x824F491Cu && IsMainThread()) g_stage_window = true;  // issue #10: the stage update waits from here to the join
   if (rpo_main) {
+#if defined(DOA4_ROLLBACK)
+    const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+    const bool discard = false;
+#endif
     if (lr == 0x824F48ACu && handle == Be32(base, kPool + 36)) {
+      doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerWait, discard);
       if (!g_rpo_workers.MainWaitFirst(kRpoWorkerTimeout) && g_rpo_timeout_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
         REXLOG_WARN("[doa4][RPO] job workers: main first wait timed out ({} ms); round stood down",
                     kRpoWorkerTimeout.count());
       }
     } else if (lr == 0x824F491Cu) {
+      doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerWait, discard);
       if (!g_rpo_workers.MainWaitSecond(kRpoWorkerTimeout) && g_rpo_timeout_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
         REXLOG_WARN("[doa4][RPO] job workers: main second wait timed out ({} ms); round stood down",
                     kRpoWorkerTimeout.count());
@@ -587,9 +616,16 @@ REX_HOOK_RAW(sub_82792140) {
     return;
   }
   if (lanes_main) {
+#if defined(DOA4_ROLLBACK)
+    const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+    const bool discard = false;
+#endif
     if (lr == 0x824F48ACu && handle == Be32(base, kPool + 36)) {
+      doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerWait, discard);
       AddMainWait(eng::MainWait(false));  // the first wait, after the fifth start event (rule 3)
     } else if (lr == 0x824F491Cu) {
+      doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerWait, discard);
       AddMainWait(eng::MainWait(true));  // the second wait (rule 4)
     }
     return;
@@ -612,16 +648,20 @@ REX_HOOK_RAW(sub_82791190) {
   if (doa4::np::Active() && t_lane >= 0 && ctx.r3.u32 == Be32(base, kPool + 60) && Mode() == 4) {
     const int w = t_lane;
     eng::MidWaitBegin(w);
+    const uint64_t t0 = doa4::rb::render_skip::hooks::NowUs();
     __imp__sub_82791190(ctx, base);
+    doa4::rb::render_skip::hooks::SectionPause(doa4::rb::render_skip::hooks::NowUs() - t0);
     eng::MidWaitEnd(w);
     eng::StallTest(w);
     return;
   }
-  if (!doa4::np::Active() && t_rpo_rank >= 0 && t_rpo_round != 0 && ctx.r3.u32 == Be32(base, kPool + 60)) {
+  if (t_rpo_rank >= 0 && t_rpo_round != 0 && RpoOrder() && ctx.r3.u32 == Be32(base, kPool + 60)) {
     const int w = t_rpo_rank;
     const uint64_t r = t_rpo_round;
     g_rpo_workers.WorkerMidWaitBegin(w, r);
+    const uint64_t t0 = doa4::rb::render_skip::hooks::NowUs();
     __imp__sub_82791190(ctx, base);
+    doa4::rb::render_skip::hooks::SectionPause(doa4::rb::render_skip::hooks::NowUs() - t0);
     g_rpo_workers.WorkerMidWaitEnd(w, r);
     return;
   }
@@ -643,12 +683,24 @@ REX_HOOK_RAW(sub_82791190) {
 // five chains (call site 0x824F4AE8) is timed on the main thread, in every mode,
 // so the cost of the ordered modes can be read beside the parallel one.
 REX_HOOK_RAW(sub_827922E0) {
-  if (uint32_t(ctx.lr) == 0x824F4AE8u && IsMainThread()) g_stage_window = false;  // issue #10: the window ends at the join
-  if (!doa4::np::Active()) {
-    const bool rpo_join = uint32_t(ctx.lr) == 0x824F4AE8u && IsMainThread();
-    if (rpo_join) g_rpo_workers.MainBeforeJoin();
+  const bool main_join = uint32_t(ctx.lr) == 0x824F4AE8u && IsMainThread();
+  if (main_join) g_stage_window = false;  // issue #10: the window ends at the join
+#if defined(DOA4_ROLLBACK)
+  const bool discard = main_join && rex::savestate::IsGpuDiscardActive();
+  const uint64_t prof_t0 = (main_join && doa4::rb::render_skip::hooks::ProfileEnabled())
+                               ? doa4::rb::render_skip::hooks::NowUs()
+                               : 0u;
+#endif
+  if (RpoOrder()) {
+    if (main_join) g_rpo_workers.MainBeforeJoin();
     __imp__sub_827922E0(ctx, base);
-    if (rpo_join) g_rpo_workers.MainAfterJoin();
+    if (main_join) g_rpo_workers.MainAfterJoin();
+#if defined(DOA4_ROLLBACK)
+    if (prof_t0 != 0u) {
+      doa4::rb::render_skip::hooks::RecordPhase(doa4::rb::render_skip::Phase::kWorkerJoin, discard,
+                                                doa4::rb::render_skip::hooks::NowUs() - prof_t0);
+    }
+#endif
     return;
   }
   if (uint32_t(ctx.lr) != 0x824F4AE8u) {
@@ -660,6 +712,12 @@ REX_HOOK_RAW(sub_827922E0) {
   const auto t0 = std::chrono::steady_clock::now();
   __imp__sub_827922E0(ctx, base);
   const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+#if defined(DOA4_ROLLBACK)
+  if (prof_t0 != 0u) {
+    doa4::rb::render_skip::hooks::RecordPhase(doa4::rb::render_skip::Phase::kWorkerJoin, discard,
+                                              static_cast<uint64_t>(us));
+  }
+#endif
   g_join_us += us;
   g_join_max_us = std::max(g_join_max_us, us);
   if (mode == 4) eng::MainJoinEnd();
@@ -671,6 +729,12 @@ REX_HOOK_RAW(sub_827922E0) {
 // list pass (np_det_lanes.cpp VsmAfterReset: the stand-down rule first; the pass once the manager's host object exists). With no session
 // and in every other mode: the original call only.
 REX_HOOK_RAW(sub_82732950) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kVsmCommit, discard);
   const uint32_t manager = ctx.r3.u32;
   const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_82732950(ctx, base);
@@ -682,6 +746,12 @@ REX_HOOK_RAW(sub_82732950) {
 // Issue #10: a main-thread call between the pool's mid event and the join (824F4974, or 824F4E90's own calls) first waits for
 // the round's stage workers (StageWaitBeforeUpdate). Every other call, and modes 3 and 4: the original only.
 REX_HOOK_RAW(sub_82566920) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kStageUpdate, discard);
   if (g_stage_window) {
     if (IsMainThread()) {
       StageWaitBeforeUpdate(uint32_t(ctx.lr));

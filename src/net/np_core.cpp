@@ -710,6 +710,10 @@ KeepAliveCall ClassifyKeepAlive(KeepAliveFn fn, uint32_t thread_start, uint32_t 
   return lr == KeepAliveLr(fn) ? KeepAliveCall::kSkip : KeepAliveCall::kUnexpected;
 }
 
+uint32_t SwapPacingArgForDiscard(uint32_t raw_arg, bool discarding) {
+  return discarding ? kDiscardSwapPacingArg : raw_arg;
+}
+
 ReaderWait ReaderOutcome(int32_t ret, bool found, bool ended) {
   if (ret != 1) return ReaderWait::kNoThread;
   return found && ended ? ReaderWait::kEnded : ReaderWait::kFallback;

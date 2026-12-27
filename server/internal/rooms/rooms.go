@@ -30,8 +30,10 @@ import (
 	"d4ro/internal/wire"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -125,12 +127,16 @@ type RoomMember struct {
 
 // Snapshot is a room's member list at one change, host first, then joiners in
 // the order they joined. Members is the snapshot's own slice.
+//
+// Expiry is set when Expire made the change: it checks every room in one call,
+// so its Notify must return without waiting for any client.
 type Snapshot struct {
 	Sid     [8]byte
 	Token   [16]byte
 	Verdict uint8
 	Version uint64
 	Members []RoomMember
+	Expiry  bool
 }
 
 // Listing is one ROOM_LIST entry without host_rtt_ms, which the request side
@@ -228,6 +234,7 @@ type room struct {
 	record       []byte
 	qos          []byte
 	maxPingMs    uint16
+	alpha152     bool
 	members      []roomEntryMember // when !hostAbsent, members[0] is the host
 	invites      map[uint32]inviteGrant
 	hostAbsent   bool // true after host departs/expires with remaining members
@@ -299,8 +306,9 @@ const (
 	CauseToken   = "token"    // status 2: a live room holds the given token
 	CauseDraw    = "draw"     // status 2: no free token could be drawn
 	CauseNoRoom  = "no_room"  // status 3: unknown sid or claimant not a member
-	CauseHasHost = "has_host" // status 2: room currently has a live host
-	CauseMaxPing = "max_ping" // status 2: invalid rpo_max_ping value in record
+	CauseHasHost  = "has_host" // status 2: room currently has a live host
+	CauseMaxPing  = "max_ping" // status 2: invalid rpo_max_ping value in record
+	CauseAlpha152 = "alpha152" // status 2: invalid rpo_alpha152 value in record
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -314,7 +322,7 @@ func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8
 
 // CreateWhy is Create that also names the cause of a refusal (a Cause*
 // constant; "" on success). The checks run in this order: in_room, total,
-// per_addr, sid, max_ping, then token or draw.
+// per_addr, sid, max_ping, alpha152, then token or draw.
 func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8, cause string) {
 	t.mu.Lock()
 	if t.byPlayer[host.Number] != nil {
@@ -338,6 +346,11 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	if !ok {
 		t.mu.Unlock()
 		return token, StatusRefused, CauseMaxPing
+	}
+	alpha152, ok := parseAlpha152(record)
+	if !ok {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseAlpha152
 	}
 	if given != nil {
 		if t.byToken[*given] != nil {
@@ -379,9 +392,10 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 		pubSlots:     pubSlots,
 		privSlots:    privSlots,
 		effectiveCap: effectiveCap,
-		record:       withMaxPingRecord(record, maxPing),
+		record:       withRoomAttrsRecord(record, maxPing, alpha152),
 		qos:          clone(qos),
 		maxPingMs:    maxPing,
+		alpha152:     alpha152,
 		members:      []roomEntryMember{{Member: host, slot: hostSlot}},
 		last:         t.now(),
 		seq:          t.seq,
@@ -397,23 +411,43 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 }
 
 // Search lists up to max rooms of the asker's build that the asker is not in
-// and that have an open public slot (filled < effectiveCap && filledPub < pubSlots),
-// oldest first. Returned Listing.Record carries rewritten live slot counts when
-// the stored record decodes cleanly.
+// and that have a public slot, taken or not (the user's rule, 2026-12-23): those
+// the asker can enter now first, then the others, each group oldest first, so a
+// full room never takes a free one's place in the list. A client whose Quick
+// Match would offer a full one (freeOnly) gets those with a free public slot
+// only. Returned Listing.Record carries rewritten live slot counts when the
+// stored record decodes cleanly.
 func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if max <= 0 {
 		return nil
 	}
+	now, onlyFree := t.now(), freeOnly(build)
 	rs := make([]*room, 0, len(t.bySid))
+	var full []*room
 	for _, r := range t.bySid {
-		if r.hostAbsent || r.build != build || len(r.members) >= int(r.effectiveCap) || r.filledPub() >= int(r.pubSlots) || r.has(asker) {
+		if r.hostAbsent || r.build != build || r.pubSlots == 0 || r.has(asker) {
 			continue
 		}
-		rs = append(rs, r)
+		switch room := len(r.members) < int(r.effectiveCap); {
+		case room && r.filledPub() < int(r.pubSlots), room && !onlyFree && r.hasValidInvite(asker, now):
+			rs = append(rs, r)
+		case !onlyFree:
+			full = append(full, r)
+		}
 	}
-	sort.Slice(rs, func(i, j int) bool { return rs[i].seq < rs[j].seq })
+	sortRooms := func(list []*room) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].alpha152 != list[j].alpha152 {
+				return !list[i].alpha152
+			}
+			return list[i].seq < list[j].seq
+		})
+	}
+	sortRooms(rs)
+	sortRooms(full)
+	rs = append(rs, full...)
 	if len(rs) > max {
 		rs = rs[:max]
 	}
@@ -422,6 +456,23 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 		out = append(out, r.listing())
 	}
 	return out
+}
+
+// freeOnly reports a released client up to 0.4.45: its game sorts the list by
+// ping again and Quick Match offers the first room, full or not; later clients
+// leave the full ones out there. A release's build id is its three numbers; any
+// other id is not a release's and counts as later.
+func freeOnly(build string) bool {
+	parts := strings.Split(build, ".")
+	v := make([]uint64, len(parts))
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 32)
+		if err != nil {
+			return false
+		}
+		v[i] = n
+	}
+	return len(v) == 3 && slices.Compare(v, []uint64{0, 4, 45}) <= 0
 }
 
 // Join adds m to the room sid. Statuses: 0, 2 (another build), 3, 4, 5.
@@ -631,7 +682,7 @@ func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv 
 		total = 255
 	}
 	r.total = uint8(total)
-	r.record = withMaxPingRecord(record, r.maxPingMs)
+	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152)
 	r.qos = clone(qos)
 	r.last = t.now()
 	snap := t.changed(r)
@@ -917,6 +968,14 @@ func (t *Table) MemberXuids(sid [8]byte) ([]uint64, bool) {
 	return xuids, true
 }
 
+// IsAlpha152 reports whether the live room sid has Alpha-152 enabled.
+func (t *Table) IsAlpha152(sid [8]byte) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	return r != nil && r.alpha152
+}
+
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.
 func (t *Table) Start(number uint32, sid [8]byte) uint8 { return t.setStarted(number, sid, true) }
 
@@ -993,6 +1052,7 @@ func (t *Table) Expire() ExpireResult {
 		}
 		oldHost := r.members[0]
 		snap := t.evictHost(r, now)
+		snap.Expiry = true
 		snaps = append(snaps, snap)
 		res.EvictedHosts = append(res.EvictedHosts, EvictedHost{
 			Number:  oldHost.Number,
@@ -1126,6 +1186,11 @@ func (r *room) liveRecord() []byte {
 	} else {
 		delete(rec, maxPingRecordKey)
 	}
+	if r.alpha152 {
+		rec[alpha152RecordKey] = "1"
+	} else {
+		delete(rec, alpha152RecordKey)
+	}
 	enc, err := wire.EncodeRecord(rec)
 	if err != nil {
 		return clone(r.record)
@@ -1146,8 +1211,9 @@ func (r *room) listing() Listing {
 }
 
 // clampSlots applies Ruling PF-3: if pub+priv == 0, fall back to all-public at
-// cap; if pub+priv > cap, preserve private slots first (privSlots = min(priv, cap),
-// pubSlots = cap - privSlots) so pubSlots + privSlots == effectiveCap.
+// cap; if pub+priv > cap, preserve private slots first, but for the one public
+// slot a host who asked for any keeps (else Search would hide the room), so
+// pubSlots + privSlots == effectiveCap.
 func clampSlots(pub, priv uint8, cap int) (pubSlots, privSlots, effectiveCap uint8) {
 	if pub == 0 && priv == 0 {
 		return uint8(cap), 0, uint8(cap)
@@ -1155,9 +1221,9 @@ func clampSlots(pub, priv uint8, cap int) (pubSlots, privSlots, effectiveCap uin
 	if int(pub)+int(priv) <= cap {
 		return pub, priv, pub + priv
 	}
-	p := int(priv)
-	if p > cap {
-		p = cap
+	p := min(int(priv), cap)
+	if pub > 0 {
+		p = min(p, cap-1)
 	}
 	return uint8(cap - p), uint8(p), uint8(cap)
 }
@@ -1237,7 +1303,10 @@ func verdict(ms []roomEntryMember) uint8 {
 	return VerdictSame
 }
 
-const maxPingRecordKey = "rpo_max_ping"
+const (
+	maxPingRecordKey  = "rpo_max_ping"
+	alpha152RecordKey = "rpo_alpha152"
+)
 
 // parseMaxPing reads and validates the canonical rpo_max_ping value from an
 // encoded room record. Non-record raw blobs and records omitting the key map to
@@ -1271,14 +1340,46 @@ func parseMaxPing(record []byte) (uint16, bool) {
 	}
 }
 
-// withMaxPingRecord returns a copy of record with rpo_max_ping set to the
-// canonical string for maxPingMs when > 0, or removed when 0.
-func withMaxPingRecord(record []byte, maxPingMs uint16) []byte {
+// parseAlpha152 reads and validates the canonical rpo_alpha152 value from an
+// encoded room record. Non-record raw blobs and records omitting the key map to
+// (false, true). When present, the value must be exactly "0" or "1".
+func parseAlpha152(record []byte) (bool, bool) {
 	if len(record) == 0 {
-		if maxPingMs == 0 {
+		return false, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return false, true
+	}
+	raw, ok := rec[alpha152RecordKey]
+	if !ok {
+		return false, true
+	}
+	switch raw {
+	case "0":
+		return false, true
+	case "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// withRoomAttrsRecord returns a copy of record with canonical rpo_max_ping and
+// rpo_alpha152 entries (set when enabled, omitted when disabled).
+func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152 bool) []byte {
+	if len(record) == 0 {
+		if maxPingMs == 0 && !alpha152 {
 			return clone(record)
 		}
-		enc, err := wire.EncodeRecord(map[string]string{maxPingRecordKey: strconv.Itoa(int(maxPingMs))})
+		rec := make(map[string]string, 2)
+		if maxPingMs > 0 {
+			rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
+		}
+		if alpha152 {
+			rec[alpha152RecordKey] = "1"
+		}
+		enc, err := wire.EncodeRecord(rec)
 		if err != nil {
 			return clone(record)
 		}
@@ -1288,13 +1389,22 @@ func withMaxPingRecord(record []byte, maxPingMs uint16) []byte {
 	if err != nil {
 		return clone(record)
 	}
-	if maxPingMs == 0 {
-		if _, exists := rec[maxPingRecordKey]; !exists {
+	if maxPingMs == 0 && !alpha152 {
+		_, hasPing := rec[maxPingRecordKey]
+		_, hasAlpha := rec[alpha152RecordKey]
+		if !hasPing && !hasAlpha {
 			return clone(record)
 		}
+	}
+	if maxPingMs == 0 {
 		delete(rec, maxPingRecordKey)
 	} else {
 		rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
+	}
+	if !alpha152 {
+		delete(rec, alpha152RecordKey)
+	} else {
+		rec[alpha152RecordKey] = "1"
 	}
 	enc, err := wire.EncodeRecord(rec)
 	if err != nil {

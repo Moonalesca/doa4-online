@@ -27,6 +27,9 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 #include "../doa4_unlocked_fps.h"
 #include "rpo_conn_type.h"
@@ -90,12 +93,25 @@ REX_HOOK_RAW(sub_823CC5B8) {
   namespace uf = doa4::unlocked_fps;
 
   const uint64_t now = NowMs();
+#if defined(DOA4_ROLLBACK)
+  // Never overwrite the live presented HUD snapshot from discarded rollback re-simulation frames, and keep the
+  // existing snapshot fresh across multi-frame resim bursts.
+  if (rex::savestate::IsGpuDiscardActive()) {
+    hud::Touch(now);
+    __imp__sub_823CC5B8(ctx, base);
+    return;
+  }
+#endif
   const bool online = doa4::rpo::live::Online() && LoadU32(base, uf::kRetailOnlineFlagAddr) != 0u;
   const bool in_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
-  const bool paused = base[uf::kPauseFlagAddr] != 0u || base[kPauseMenuStateAddr] != 0u;
+  // Gate only on the online pause menu byte (0x83033A7B), NOT uf::kPauseFlagAddr (0x82FCCC3F):
+  // online matches never pause gameplay via 0x82FCCC3F (recomp.86.cpp:4034-4041), whereas DOA4 sets 0x82FCCC3F=1
+  // on every netcode stall (recomp.18.cpp:3830-3911), tick < 10, and time-scale=0 freeze frame while the HUD
+  // gamertags remain drawn on screen.
+  const bool paused_menu = base[kPauseMenuStateAddr] != 0u;
   const bool replay = base[uf::kReplayFlagAddr] != 0u;
-  if (!online || !in_fight || paused || replay) {
-    hud::Publish(hud::Snapshot{}, now);
+  if (!online || !in_fight || paused_menu || replay) {
+    hud::Clear();
     __imp__sub_823CC5B8(ctx, base);
     return;
   }

@@ -66,9 +66,10 @@ void Reset(State& s);
 // Selectable costume count for `character` inside a DOA ONLINE room's quick picker:
 // - Open characters (FixedOpen): catalog::TotalCountFor(own_cat, character, max.by_character[character]), clamped to
 //   [1, 255].
-// - Non-open characters (Alpha-152, unlisted, or out of range): min(1, max), at least 1 (custom entries ignored).
+// - Alpha-152: like an open character when include_alpha152 is true (a room created with Alpha-152: Yes).
+// - Non-open characters (Alpha-152 otherwise, unlisted, or out of range): min(1, max), at least 1 (custom entries ignored).
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
-                         const rpo::catalog::Catalog* own_cat);
+                         const rpo::catalog::Catalog* own_cat, bool include_alpha152 = false);
 
 // Selectable costume count including the appended RANDOM row (delegates to random_costume_slot::ListCountWithRandom).
 uint32_t PickerCountWithRandom(uint32_t actual_count);
@@ -86,14 +87,14 @@ rpo::gate::FixedPick RollRandomPick(const rpo::gate::RetailSelect& s, const rpo:
 doa2u_select::SelectStep HandleCostumeInput(State& s, int character, int costume, const doa2u_select::Dims* dims,
                                             uint32_t pressed, const std::function<bool()>& direction_step,
                                             const std::function<void()>& original,
-                                            const std::function<void()>& opened);
+                                            const std::function<void()>& opened, uint32_t taken_rows = 0);
 
 // Open DOA2U second-list input decision (delegates to doa2u_select::OnOpenList). Marks `s.from_open_list` on commit
 // and clears it on close/drop.
 doa2u_select::ListStep HandleOpenListInput(State& s, int step, uint32_t pressed, const doa2u_select::Dims* dims,
                                            const std::function<void(uint32_t)>& sound,
                                            const std::function<void()>& preview,
-                                           const std::function<void(int)>& commit);
+                                           const std::function<void(int)>& commit, uint32_t taken_rows = 0);
 
 // Commit variant resolution for sub_82539DF0: always clears `s.doa2u.open` and `s.from_open_list`.
 // - If `from_open_list`: returns `game_variant` unchanged (already folded r * U + u).

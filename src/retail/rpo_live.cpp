@@ -2,6 +2,8 @@
 // identity and the wire.
 #include "rpo_live.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <fstream>
@@ -22,6 +24,7 @@
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_config.h"
+#include "rpo_desync.h"        // the in-match desync check
 #include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
 #include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard and LivePort::Send's end notice
 #include "rpo_ping.h"    // Task 14: RttReportDue
@@ -104,6 +107,7 @@ struct Process {
   promos::PromoState promos;
   // Server-authoritative economy state from ECONOMY_STATE replies/pushes (leaf mutex).
   std::mutex economy_mu;
+  std::condition_variable economy_cv;
   std::optional<economy::State> economy;
   uint64_t economy_revision = 0;
   uint64_t hydrated_revision = 0;
@@ -124,6 +128,8 @@ std::function<ConnType(uint32_t, uint16_t)>& ConnDetectSeamFn() {
   return *f;
 }
 std::atomic<uint16_t> g_create_max_ping{0};
+std::atomic<bool> g_create_alpha152{false};
+std::atomic<bool> g_suppress_stats_write{false};
 
 void ResetEconomyAndMatchState(Process& p) {
   {
@@ -241,6 +247,28 @@ std::function<void(uint32_t, std::span<const uint8_t>)> g_ready_sink;
 std::atomic<uint8_t> g_local_rb_window{0};
 std::mutex g_peer_rb_mu;
 std::unordered_map<uint32_t, uint8_t> g_peer_rb_windows;
+// The in-match desync check (rpo_live.h OnFightRow). g_desync_mu is a leaf: the carrier's thread only leaves a digest in
+// g_desync_in (it holds the carrier's lock, so it may take neither the rooms' nor the friends' one), and the guest thread
+// does everything else at its next row. The bound: 16 members, two digests a second each, for the 8 seconds Watch keeps.
+std::mutex g_desync_mu;
+std::deque<std::pair<uint32_t, desync::Check>> g_desync_in;
+constexpr size_t kDesyncInMax = 256;
+desync::Watch g_desync_watch;
+
+// Lobby datagrams and rollback (rpo_live.h LobbyReplayHead). A leaf lock: nothing else is taken under it.
+std::mutex g_replay_mu;
+match::LobbyReplay g_replay;
+
+void ClearDesync() {
+  std::lock_guard<std::mutex> l(g_desync_mu);
+  g_desync_in.clear();
+  g_desync_watch.Reset();
+}
+
+void ClearReplay() {
+  std::lock_guard<std::mutex> l(g_replay_mu);
+  g_replay.Clear();
+}
 
 // Match-wait Task 7 (rpo_live.h): the netmatch block SetMatchBlock gave, the refused total, and whether Recv has judged
 // a datagram against the block yet
@@ -509,10 +537,13 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       return;
     }
     Process& proc = P();
-    std::lock_guard<std::mutex> l(proc.economy_mu);
-    proc.economy = std::move(*parsed);
-    ++proc.economy_revision;
-    proc.migration_in_flight = false;
+    {
+      std::lock_guard<std::mutex> l(proc.economy_mu);
+      proc.economy = std::move(*parsed);
+      ++proc.economy_revision;
+      proc.migration_in_flight = false;
+    }
+    proc.economy_cv.notify_all();
   };
   config.on_match_settled = [](const wire::MatchSettled& ms) {
     Process& proc = P();
@@ -636,6 +667,14 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
           g_peer_rb_windows[from] = payload[4];
         }
       };
+      c.on_desync = [](uint32_t from, std::span<const uint8_t> payload) {
+        const std::optional<desync::Check> check = desync::Parse(payload);
+        if (!check) return;
+        std::lock_guard<std::mutex> l(g_desync_mu);
+        g_desync_in.emplace_back(from, *check);
+        if (g_desync_in.size() > kDesyncInMax) g_desync_in.pop_front();
+      };
+      c.owns_sender = XuidIsOf;  // a member speaks for itself only
       p.carrier_loopback = ip[0] == 127;
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
@@ -789,6 +828,8 @@ void ResetForTest() {
   ResetEconomyAndMatchState(p);
   p.local_conn_type.store(wire::kConnUnknown, std::memory_order_relaxed);
   g_create_max_ping.store(0, std::memory_order_relaxed);
+  g_create_alpha152.store(false, std::memory_order_relaxed);
+  g_suppress_stats_write.store(false, std::memory_order_release);
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
@@ -806,6 +847,8 @@ void ResetForTest() {
     g_peer_rb_windows.clear();
   }
   g_local_rb_window.store(0, std::memory_order_relaxed);
+  ClearDesync();
+  ClearReplay();
   {
     std::lock_guard<std::mutex> l(g_end_ack_mu);
     g_end_ack_dropper = {};
@@ -927,8 +970,8 @@ struct Held {
   uint16_t last_rtt_ms = PreJoinProbePlanner::kInvalidRttMs;
   uint8_t probe_retries = 0;
   bool join_done = false;
-  bool ping_refused = false;
-  PingRefusal refusal{};
+  bool invited = false;
+  std::optional<JoinRefusal> refusal;
   uint32_t join_result = kRefusedResult;
   wire::Token join_token{};
   // abandoned: past kExpireMs from sub_call_ms (a reply then is expired)
@@ -1027,10 +1070,12 @@ struct Rooms {
   // Friends/presence: current room capacity (pub+priv or listed total) and active-match flag (ROOM_START/ROOM_END).
   uint32_t room_cap = 0;
   bool in_match = false;
+  // Alpha-152 room flag: true while hosting or a member of a room with rpo_alpha152="1".
+  bool current_room_alpha152 = false;
   // Feature 1: xuid -> ConnType decoded from the current room's MEMBERS flags bits 1..2.
   std::map<uint64_t, ConnType> member_conn_types;
-  // Feature 3: one-shot ping refusal latched on StatusPingTooHigh (11).
-  std::optional<PingRefusal> pending_ping_refusal;
+  // One-shot reason of a refused join (TakeJoinRefusal).
+  std::optional<JoinRefusal> pending_join_refusal;
 };
 
 Rooms& RM() {
@@ -1092,10 +1137,13 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.joined.reset();  // Task 15
   r.room_cap = 0;
   r.in_match = false;
+  r.current_room_alpha152 = false;
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
   }
+  ClearDesync();
+  ClearReplay();
 }
 
 // Task 21 (rpo_costume_gate.h): the gate's events, each under mu (fix round 2, review F3: so a leave or delete of the
@@ -1107,7 +1155,7 @@ std::string SidHex(uint64_t sid) { return Hex32(uint32_t(sid >> 32)) + Hex32(uin
 // Task 26 I1 (P6-R28, P6-R32): each also keeps Rooms::gate_sid / gate_host (on: the sid and kind; off: cleared).
 void GateOnLocked(Rooms& r, const char* cause, uint64_t sid, bool host, std::vector<std::string>& lines) {
   const bool was = gate::RetailOnly();
-  gate::OnRoomEntered();
+  gate::OnRoomEntered(r.current_room_alpha152);
   r.gate_sid = sid;
   r.gate_host = host;
   lines.push_back(std::string("gate: retail only on (") + cause + ", room " + SidHex(sid) + (was ? "; it was on)" : ")"));
@@ -1206,6 +1254,8 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     if (g.reason == 1 && r.sid != 0 && SidValue(g.sid) == r.sid && r.member && !r.hosting) {
       r.rejoin = true;
       r.rejoin_now = true;
+    } else if (g.reason != 1 && r.sid != 0 && SidValue(g.sid) == r.sid) {
+      r.current_room_alpha152 = false;
     }
   }
 }
@@ -1265,7 +1315,7 @@ void ResetRoomsForTest() {
   r.rejoin_last = r.rejoin_ticket = 0;
   r.members.reset();
   r.member_conn_types.clear();
-  r.pending_ping_refusal.reset();
+  r.pending_join_refusal.reset();
   r.members_gen = 0;
   r.signins_known = false;
   r.signins_seen = 0;
@@ -1285,6 +1335,7 @@ void ResetRoomsForTest() {
   r.bad_catalog_logged.clear();
   r.room_cap = 0;
   r.in_match = false;
+  r.current_room_alpha152 = false;
   {
     std::lock_guard<std::mutex> gl(CG().mu);
     CG().ready.clear();
@@ -1300,12 +1351,30 @@ void SetReconnectForTest(std::optional<std::array<uint32_t, 4>> reconnect_ms) {
   P().reconnect_for_test = reconnect_ms;
 }
 
+// The Max Ping of a room we are or were just in, 0 for none. The caller holds r.mu.
+static uint16_t RoomMaxPingLocked(const Rooms& r, uint64_t sid) {
+  if (r.joined && r.joined->first == sid) return r.joined->second.room_max_ping_ms;
+  if (r.hosting && r.sid == sid) return ReadRecordMaxPing(r.room.record);
+  const auto it = r.listed.find(sid);
+  return it != r.listed.end() ? it->second.room_max_ping_ms : uint16_t{0};
+}
+
+// Whether a room we are or were just in enables Alpha-152. The caller holds r.mu.
+static bool RoomAlpha152Locked(const Rooms& r, uint64_t sid) {
+  if (r.joined && r.joined->first == sid) return r.joined->second.alpha152;
+  if (r.hosting && r.sid == sid) return ReadRecordAlpha152(r.room.record);
+  if (r.sid == sid && r.current_room_alpha152) return true;
+  const auto it = r.listed.find(sid);
+  return it != r.listed.end() && it->second.alpha152;
+}
+
 uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
                      uint8_t priv) {
   Client* c = TheClient();
   if (!c || !CarrierRunning()) return 0;  // R91: no room without the carrier; R87: never success with no server
   rp::meet::Record rec = record;
   WriteRecordMaxPing(&rec, CreateMaxPing());
+  WriteRecordAlpha152(&rec, CreateAlpha152());
   wire::RoomCreate m;
   m.sid = SidBytes(sid);
   m.public_slots = pub;
@@ -1342,15 +1411,25 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
     r.sid = sid;
     r.hosting = r.member = false;
     r.rejoin = r.rejoin_now = false;
+    r.current_room_alpha152 = false;
   }
   if (fire) RunRoomStartedHook();
   return t;
 }
 
-uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& record, std::span<const uint8_t> qos,
-                    uint8_t pub, uint8_t priv) {
+uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& game_record,
+                    std::span<const uint8_t> qos, uint8_t pub, uint8_t priv) {
   Client* c = TheClient();
   if (!c || !CarrierRunning() || sid == 0 || fallback_sid == 0) return 0;
+  // The room keeps the Max Ping and Alpha-152 flag its first host gave it. The server does that for a claim it grants;
+  // the fallback create and a re-create after a server restart carry only this record.
+  rp::meet::Record record = game_record;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    WriteRecordMaxPing(&record, RoomMaxPingLocked(r, sid));
+    WriteRecordAlpha152(&record, RoomAlpha152Locked(r, sid));
+  }
   wire::RoomClaim m;
   m.sid = SidBytes(sid);
   m.public_slots = pub;
@@ -1388,6 +1467,7 @@ uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record&
 }
 
 uint32_t BeginSearch() {
+  TakeJoinRefusal();  // one nobody read belongs to what the player did before
   Client* c = TheClient();
   if (!c) return 0;
   const std::vector<uint8_t> body = wire::Encode(wire::RoomSearch{uint8_t(kMaxRooms)});
@@ -1405,17 +1485,20 @@ uint32_t BeginSearch() {
 }
 
 uint32_t BeginJoin(uint64_t sid) {
+  TakeJoinRefusal();
   Client* c = TheClient();
   if (!c || !CarrierRunning() || sid == 0) return 0;  // R91
   const uint32_t now = Now();
   // Consume any fresh Friends preflight result before locking RM().mu (never nest FR().mu and RM().mu).
   const std::optional<StashedPreflight> stashed = TakeStashedPreflight(sid, now);
   uint16_t cached_max_ping = 0;
+  bool invited = InvitedTo(sid);
   if (!stashed) {
     Rooms& r = RM();
     std::lock_guard<std::mutex> l(r.mu);
     if (const auto it = r.listed.find(sid); it != r.listed.end()) {
       cached_max_ping = it->second.max_ping_ms;
+      invited = invited || it->second.invited;
     }
   }
   uint32_t t = 0;
@@ -1454,6 +1537,7 @@ uint32_t BeginJoin(uint64_t sid) {
     h.sid = sid;
     h.sub_ticket = t;
     h.join_stage = stage;
+    h.invited = invited;
     if (stashed) {
       h.max_ping_ms = stashed->max_ping_ms;
       h.probe_token = stashed->probe_token;
@@ -1462,7 +1546,6 @@ uint32_t BeginJoin(uint64_t sid) {
       h.max_ping_ms = cached_max_ping;
     }
     r.held[t] = std::move(h);
-    r.pending_ping_refusal.reset();
     if (stage != Held::JoinStage::kPlainJoin) SetClaimReady(t, false);
     if (r.sid != sid) {
       r.members.reset();
@@ -1474,6 +1557,7 @@ uint32_t BeginJoin(uint64_t sid) {
     r.sid = sid;
     r.hosting = r.member = false;
     r.rejoin = r.rejoin_now = false;
+    r.current_room_alpha152 = false;
   }
   if (fire) RunRoomStartedHook();
   return t;
@@ -1546,6 +1630,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.joined.reset();
         r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
         r.in_match = false;
+        r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
         result = 0;
         GateOnLocked(r, "create ok", r.sid, true, lines);  // Task 21: the game hosts a DOA ONLINE room from here
       } else {
@@ -1611,6 +1696,7 @@ uint32_t FinishClaim(uint32_t ticket) {
       r.qos_sent = r.room.qos;
       r.joined.reset();
       r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
+      r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
       DrainPushesLocked(r, *c, lines);
       result = 0;
       GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
@@ -1688,7 +1774,10 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
             out.push_back(rp::meet::Entry{sid, *rec});
             const uint8_t listed_total =
                 e.total != 0 ? e.total : uint8_t(std::min<uint32_t>(pub_cap + priv_cap, 255u));
-            r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos, listed_total, ReadRecordMaxPing(*rec)};
+            const uint16_t max_ping = ReadRecordMaxPing(*rec);
+            const bool alpha152 = ReadRecordAlpha152(*rec);
+            r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos, listed_total, max_ping, max_ping, false,
+                                       alpha152};
           }
           r.counters.rooms_dropped += dropped;
           lines.push_back("rooms: search kept " + std::to_string(out.size()) + " dropped " + std::to_string(dropped) +
@@ -1700,6 +1789,13 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
   Say(lines);
   if (result) *result = code;
   return out;
+}
+
+// The reason a refused join's player is told: only for a lobby with no slot free for them (4) and a ping too high (11).
+static std::optional<JoinRefusal> RefusalOf(uint8_t status, const Held& h) {
+  if (status == wire::kStatusFull) return JoinRefusal{.no_public_slot = !h.invited, .lobby_full = h.invited};
+  if (status == wire::kStatusPingTooHigh) return JoinRefusal{h.last_rtt_ms, h.max_ping_ms};
+  return std::nullopt;
 }
 
 uint32_t FinishJoin(uint32_t ticket) {
@@ -1736,14 +1832,10 @@ uint32_t FinishJoin(uint32_t ticket) {
           h.join_done = true;
           h.join_result = 0;
           h.join_token = m->token;
-        } else if (m && m->status == wire::kStatusPingTooHigh) {
-          h.join_done = true;
-          h.join_result = kRefusedResult;
-          h.ping_refused = true;
-          h.refusal = PingRefusal{h.last_rtt_ms, h.max_ping_ms};
         } else {
           h.join_done = true;
           h.join_result = kRefusedResult;
+          if (m) h.refusal = RefusalOf(m->status, h);
         }
       }
     }
@@ -1761,10 +1853,13 @@ uint32_t FinishJoin(uint32_t ticket) {
       // Task 15 (R110 (b)): the joined sid's listing as the latest ROOM_LIST had it, kept until the room ends
       if (const auto lit = r.listed.find(h.sid); lit != r.listed.end()) {
         r.joined = std::make_pair(h.sid, lit->second);
+        if (h.max_ping_ms != 0) r.joined->second.room_max_ping_ms = h.max_ping_ms;  // the probe grant's is the newer one
         r.room_cap = lit->second.total;
+        r.current_room_alpha152 = lit->second.alpha152;
       } else {
         r.joined.reset();
         r.room_cap = 0;
+        r.current_room_alpha152 = false;
       }
       r.in_match = false;
       joined_sid = h.sid;
@@ -1773,7 +1868,7 @@ uint32_t FinishJoin(uint32_t ticket) {
     } else {
       // joined a room the game has since left (a leave or delete reported while it was held): left again
       if (h.join_result == 0) c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
-      if (h.ping_refused && r.sid == h.sid) r.pending_ping_refusal = h.refusal;
+      if (h.refusal && r.sid == h.sid) r.pending_join_refusal = h.refusal;
       EndRoomLocked(r, h.sid);
     }
   }
@@ -1841,6 +1936,7 @@ void Abandon(uint32_t ticket) {
 CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
                            const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce,
                            std::optional<uint64_t> claim_sid) {
+  TakeJoinRefusal();
   CreateCall call;
   if (rp::session::Hosts(create.flags)) {
     call.host = true;
@@ -2019,6 +2115,7 @@ void OnFrame(uint32_t now) {
       r.signins_known = true;
     }
     const uint32_t signins = c->signins();
+    if (signins != r.signins_seen || c->link() != Client::Link::kUp) r.pending_join_refusal.reset();
     if (int32_t(signins - r.signins_seen) > 0) {
       r.signins_seen = signins;
       reconnected = true;
@@ -2199,9 +2296,10 @@ void OnFrame(uint32_t now) {
     // 4.6. advance held ROOM_JOIN pre-join probe state machines and StatusProbeRequired (12) fallback
     for (auto& [outer_ticket, h] : r.held) {
       if (h.type != wire::kTypeRoomJoin || h.join_done) continue;
-      auto fail_join = [&] {
+      auto fail_join = [&](uint8_t status = 0) {  // status: the server's refusal, when it gave one
         h.join_done = true;
         h.join_result = kRefusedResult;
+        h.refusal = RefusalOf(status, h);
         SetClaimReady(outer_ticket, true);
       };
       auto start_probe_req = [&]() -> bool {
@@ -2235,14 +2333,8 @@ void OnFrame(uint32_t now) {
           h.join_result = 0;
           h.join_token = m->token;
           SetClaimReady(outer_ticket, true);
-        } else if (m && m->status == wire::kStatusPingTooHigh) {
-          h.join_done = true;
-          h.join_result = kRefusedResult;
-          h.ping_refused = true;
-          h.refusal = PingRefusal{PreJoinProbePlanner::kInvalidRttMs, h.max_ping_ms};
-          SetClaimReady(outer_ticket, true);
         } else {
-          fail_join();
+          fail_join(m ? m->status : 0);
         }
       } else if (h.join_stage == Held::JoinStage::kProbeReq) {
         if (h.sub_ticket == 0) {
@@ -2258,7 +2350,7 @@ void OnFrame(uint32_t now) {
             p == Client::Poll::kReply && type == wire::kTypeRoomProbeGrant ? wire::DecodeRoomProbeGrant(body)
                                                                            : std::nullopt;
         if (!g || g->status != 0) {
-          fail_join();
+          fail_join(g ? g->status : 0);
         } else if (g->max_ping_ms == 0) {
           // Bypass (invite, hostAbsent, or cap removed): proceed directly with ROOM_JOIN.
           const std::vector<uint8_t> jbody = wire::Encode(wire::RoomJoin{SidBytes(h.sid)});
@@ -2317,17 +2409,11 @@ void OnFrame(uint32_t now) {
           h.join_result = 0;
           h.join_token = m->token;
           SetClaimReady(outer_ticket, true);
-        } else if (m && m->status == wire::kStatusPingTooHigh) {
-          h.join_done = true;
-          h.join_result = kRefusedResult;
-          h.ping_refused = true;
-          h.refusal = PingRefusal{h.last_rtt_ms, h.max_ping_ms};
-          SetClaimReady(outer_ticket, true);
         } else if (m && m->status == wire::kStatusProbeRequired && h.probe_retries < 1) {
           ++h.probe_retries;
           start_probe_req();
         } else {
-          fail_join();
+          fail_join(m ? m->status : 0);
         }
       }
     }
@@ -2806,6 +2892,15 @@ class LivePort final : public net::CarrierPort {
     return k != nullptr && k->SendFromGame(to, d);
   }
   bool Recv(std::vector<uint8_t>* d, uint32_t* from) override {
+    if (!t_inputs_only) {  // what a rollback undid comes first (LobbyReplayHead)
+      std::lock_guard<std::mutex> l(g_replay_mu);
+      if (auto g = g_replay.Next()) {
+        g_replay.Took(g->from, g->d);
+        *from = g->from;
+        *d = std::move(g->d);
+        return true;
+      }
+    }
     Carrier* k = TheCarrier();
     uint32_t refused = 0;
     const bool got = match::RecvGuarded(
@@ -2827,6 +2922,10 @@ class LivePort final : public net::CarrierPort {
         },
         d, from, &refused);
     if (refused != 0) g_nonmember_inputs.fetch_add(refused, std::memory_order_relaxed);
+    if (got) {
+      std::lock_guard<std::mutex> l(g_replay_mu);
+      g_replay.Took(*from, *d);
+    }
     return got;
   }
   bool IsMember(uint32_t n) const override {
@@ -2911,6 +3010,72 @@ void BroadcastRbCap(std::span<const uint8_t> bytes) {
     if (mb.number != 0 && mb.number != self) {
       k->SendFromGame(mb.number, bytes);
     }
+  }
+}
+
+void LobbyReplayHead(uint32_t tick) {
+  std::lock_guard<std::mutex> l(g_replay_mu);
+  g_replay.Head(tick);
+}
+
+std::vector<uint8_t> LobbyReplayRewind(uint32_t cut_tick) {
+  std::lock_guard<std::mutex> l(g_replay_mu);
+  return g_replay.Rewind(cut_tick);
+}
+
+void LobbyReplayOff() {
+  std::lock_guard<std::mutex> l(g_replay_mu);
+  g_replay.Off();
+}
+
+void OnFightRow(uint64_t match_id, uint32_t tick, uint64_t side0, uint64_t side1, uint64_t random) {
+  Carrier* k = TheCarrier();
+  const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
+  if (k == nullptr || block == nullptr) return;
+  // The other fighters: the match table's ids. A row of a match that is over by now, or a copy that only watches: out.
+  const match::NetmatchView v = match::ReadNetmatch(block);
+  if (v.match_id != match_id) return;
+  const uint32_t self = Number();
+  std::vector<uint32_t> others;
+  bool fighter = false;
+  for (uint32_t i = 0; i < std::min(v.members, match::kNmMaxIds); ++i) {
+    const std::optional<uint32_t> n = NumberOfXuid(v.ids[i]);
+    if (!n) continue;
+    if (*n == self) {
+      fighter = true;
+    } else {
+      others.push_back(*n);
+    }
+  }
+  if (!fighter || others.empty()) return;
+
+  std::vector<desync::Watch::Found> found;
+  const bool due = desync::Due(tick);
+  const desync::Check ours{desync::MatchKey(match_id), tick, desync::PackState(side0, side1, random)};
+  std::string clean;
+  {
+    std::lock_guard<std::mutex> l(g_desync_mu);
+    if (due) found = g_desync_watch.NoteOurs(ours, others);
+    for (; !g_desync_in.empty(); g_desync_in.pop_front()) {
+      const auto& [from, theirs] = g_desync_in.front();
+      if (const auto f = g_desync_watch.NoteTheirs(from, theirs)) found.push_back(*f);
+    }
+    if (const uint32_t n = g_desync_watch.TakeClean()) clean = desync::CleanLine(ours.match, n);
+  }
+  if (due) {
+    const auto packet = desync::Pack(ours);
+    for (const uint32_t n : others) k->SendFromGame(n, packet);
+  }
+  if (!clean.empty()) Say({"desync: " + clean});
+  for (const auto& f : found) {
+    std::string name;
+    if (const std::optional<wire::Members> m = CurrentMembers()) {
+      for (const auto& mb : m->members) {
+        if (mb.number == f.from) name = mb.name;
+      }
+    }
+    Say({"desync: " + desync::FoundLine(f, name)});
+    ShowToast(desync::FoundNotice(name));
   }
 }
 
@@ -3302,6 +3467,48 @@ bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id) 
   return true;
 }
 
+std::optional<economy::State> SyncCompletePromoPresent(std::string_view promo_id, std::vector<uint8_t> owned_z) {
+  if (!Online()) return std::nullopt;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return std::nullopt;
+  uint64_t rev_before = 0;
+  {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    rev_before = p.economy_revision;
+  }
+  wire::PromoPresentClaim msg;
+  msg.id = std::string(promo_id);
+  msg.owned_z = owned_z;
+  if (!c->SendPromoPresentClaim(msg)) return std::nullopt;
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkPresentClaimed(promo_id);
+  }
+  std::unique_lock<std::mutex> l(p.economy_mu);
+  p.economy_cv.wait_for(l, std::chrono::milliseconds(1000),
+                        [&] { return p.economy_revision != rev_before && p.economy.has_value(); });
+  if (!p.economy) return std::nullopt;
+  if (p.economy_revision == rev_before && !owned_z.empty()) {
+    if (auto decoded = economy::DecompressBlobExact(owned_z, economy::kOwnedSize)) {
+      p.economy->owned = std::move(*decoded);
+    }
+  }
+  return p.economy;
+}
+
+void CompletePromoPresentSilent(std::string_view promo_id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkPresentClaimed(promo_id);
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) {
+    c->PostPromoPresentClaim(wire::PromoPresentClaim{std::string(promo_id), {}});
+  }
+}
+
 std::optional<economy::State> CurrentEconomy() {
   Process& p = P();
   std::lock_guard<std::mutex> l(p.economy_mu);
@@ -3413,6 +3620,12 @@ bool SendMatchStart(const wire::MatchStart& msg) {
   if (!Online()) return false;
   Process& p = P();
   return p.client && p.client->SendMatchStart(msg);
+}
+
+bool SendMatchStartEx(const wire::MatchStartEx& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendMatchStartEx(msg);
 }
 
 bool SendMatchResult(const wire::MatchResult& msg) {
@@ -3555,7 +3768,7 @@ void ReadRoomJoinGuardState(uint64_t* cur_sid, bool* in_rpo_room, bool* r_in_mat
 }
 
 void FinishFriendsJoinSuccess(FriendsRt& fr, uint64_t sid, uint64_t inviter_xuid, const wire::RoomEntry& room,
-                              uint8_t effective_cap, uint16_t max_ping_ms,
+                              bool invited, uint8_t effective_cap, uint16_t max_ping_ms,
                               std::optional<StashedPreflight> stashed,
                               std::function<void()> on_ready_close_menu, uint64_t now_ms) {
   uint64_t cur_sid = 0;
@@ -3588,7 +3801,10 @@ void FinishFriendsJoinSuccess(FriendsRt& fr, uint64_t sid, uint64_t inviter_xuid
     Rooms& r = RM();
     std::lock_guard<std::mutex> l(r.mu);
     const uint8_t cap = effective_cap != 0 ? effective_cap : room.total;
-    r.listed[sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap, max_ping_ms};
+    const auto rec = wire::DecodeRecord(room.record);
+    r.listed[sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap, max_ping_ms,
+                               rec ? ReadRecordMaxPing(*rec) : uint16_t{0}, invited,
+                               rec && ReadRecordAlpha152(*rec)};
   }
   fr.store.ClearInvitesForSid(SidBytes(sid));
   fr.store.SetJoinBusy(false);
@@ -3747,6 +3963,11 @@ bool IsFriendXuid(uint64_t xuid) {
   return FR().store.IsFriendXuid(xuid);
 }
 
+bool InvitedTo(uint64_t sid) {
+  const std::vector<wire::FriendInviteEntry> held = FriendsSnapshot().invites;
+  return std::any_of(held.begin(), held.end(), [sid](const auto& i) { return SidValue(i.sid) == sid; });
+}
+
 void SetFriendNoticePrefs(bool notices_on, bool online_notices_on) {
   FriendsRt& fr = FR();
   fr.notices_on.store(notices_on, std::memory_order_relaxed);
@@ -3756,6 +3977,10 @@ void SetFriendNoticePrefs(bool notices_on, bool online_notices_on) {
 std::string CurrentFriendToast() {
   return FR().store.CurrentToast(uint64_t(Now()));
 }
+
+void ShowToast(std::string text) { FR().store.PushToast(std::move(text), uint64_t(Now())); }
+
+static constexpr const char* kNoPublicSlotNotice = "No public slots are available in that lobby.";
 
 void PollFriends() {
   Client* c = TheClient();
@@ -3930,8 +4155,8 @@ void PollFriends() {
           }
         }
       } else {
-        FinishFriendsJoinSuccess(fr, lookup_done->sid, lookup_done->inviter_xuid, room, lookup_res->effective_cap,
-                                 has_invite ? uint16_t{0} : max_ping_ms, std::nullopt,
+        FinishFriendsJoinSuccess(fr, lookup_done->sid, lookup_done->inviter_xuid, room, has_invite,
+                                 lookup_res->effective_cap, has_invite ? uint16_t{0} : max_ping_ms, std::nullopt,
                                  std::move(lookup_done->on_ready_close_menu), now_ms);
       }
     } else {
@@ -3945,10 +4170,12 @@ void PollFriends() {
             break;
           case wire::kRoomLookupStatusFull: {
             const uint32_t total_filled = uint32_t(lookup_res->filled_pub) + uint32_t(lookup_res->filled_priv);
-            const bool private_only = (lookup_res->flags & wire::kLookupFlagHasInvite) == 0 &&
-                                      total_filled < uint32_t(lookup_res->effective_cap) &&
+            const bool invited = (lookup_res->flags & wire::kLookupFlagHasInvite) != 0;
+            const bool private_only = !invited && total_filled < uint32_t(lookup_res->effective_cap) &&
                                       lookup_res->filled_priv < lookup_res->priv_slots;
-            err = private_only ? "That lobby has private slots only." : "That lobby is full.";
+            err = !invited && lookup_res->pub_slots > 0 ? kNoPublicSlotNotice
+                  : private_only                        ? "That lobby has private slots only."
+                                                        : "That lobby is full.";
             break;
           }
           case wire::kRoomLookupStatusInviteOnly:
@@ -3993,9 +4220,10 @@ void PollFriends() {
   if (pf_probe_done) {
     if (pf_grant_failed) {
       fr.store.SetJoinBusy(false);
-      fr.store.SetNotice("Could not join that lobby.", true, now_ms);
+      const bool full = pf_grant && pf_grant->status == wire::kStatusFull;  // it filled up since the lookup
+      fr.store.SetNotice(full ? kNoPublicSlotNotice : "Could not join that lobby.", true, now_ms);
     } else if (pf_grant->max_ping_ms == 0) {
-      FinishFriendsJoinSuccess(fr, pf_probe_done->sid, pf_probe_done->inviter_xuid, pf_probe_done->room,
+      FinishFriendsJoinSuccess(fr, pf_probe_done->sid, pf_probe_done->inviter_xuid, pf_probe_done->room, false,
                                pf_probe_done->effective_cap, 0, std::nullopt,
                                std::move(pf_probe_done->on_ready_close_menu), now_ms);
     } else if (Carrier* k = TheCarrier()) {
@@ -4023,7 +4251,8 @@ void PollFriends() {
     }
     const PreJoinProbeResult res = k->PollPreJoinProbe(*pf_probe_token);
     if (!res.done) return;
-    k->CancelPreJoinProbe(*pf_probe_token);
+    // Two threads poll (the overlay's tick and the session's frame). The one that takes the preflight owns the result, and
+    // only then is the probe cancelled: a cancelled probe reads as "no answer", which the other thread would have reported.
     std::optional<FriendsRt::PendingPreflight> done_pf;
     {
       std::lock_guard<std::mutex> l(fr.mu);
@@ -4034,6 +4263,7 @@ void PollFriends() {
       }
     }
     if (!done_pf) return;
+    k->CancelPreJoinProbe(*pf_probe_token);
     if (res.path == PreJoinProbePlanner::kPathNone || res.rtt_ms == PreJoinProbePlanner::kInvalidRttMs ||
         res.rtt_ms > done_pf->max_ping_ms) {
       fr.store.SetJoinBusy(false);
@@ -4046,7 +4276,7 @@ void PollFriends() {
       stashed.path = res.path;
       stashed.max_ping_ms = done_pf->max_ping_ms;
       stashed.expires_at_ms = uint32_t(now_ms) + 9000u;
-      FinishFriendsJoinSuccess(fr, done_pf->sid, done_pf->inviter_xuid, done_pf->room, done_pf->effective_cap,
+      FinishFriendsJoinSuccess(fr, done_pf->sid, done_pf->inviter_xuid, done_pf->room, false, done_pf->effective_cap,
                                done_pf->max_ping_ms, stashed, std::move(done_pf->on_ready_close_menu), now_ms);
     }
   }
@@ -4305,11 +4535,32 @@ void SetCreateMaxPing(uint16_t ms) {
 
 uint16_t CreateMaxPing() { return g_create_max_ping.load(std::memory_order_relaxed); }
 
-std::optional<PingRefusal> TakePingRefusal() {
+void SetCreateAlpha152(bool enabled) { g_create_alpha152.store(enabled, std::memory_order_relaxed); }
+
+bool CreateAlpha152() { return g_create_alpha152.load(std::memory_order_relaxed); }
+
+bool CurrentRoomAlpha152() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
-  std::optional<PingRefusal> out = r.pending_ping_refusal;
-  r.pending_ping_refusal.reset();
+  return r.sid != 0 && (r.hosting || r.member) && r.current_room_alpha152;
+}
+
+bool RoomHasAlpha152(uint64_t sid_be) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  const auto it = r.listed.find(sid_be);
+  return it != r.listed.end() && it->second.alpha152;
+}
+
+void SetSuppressStatsWrite(bool suppress) { g_suppress_stats_write.store(suppress, std::memory_order_release); }
+
+bool SuppressStatsWrite() { return g_suppress_stats_write.load(std::memory_order_acquire); }
+
+std::optional<JoinRefusal> TakeJoinRefusal() {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  std::optional<JoinRefusal> out = r.pending_join_refusal;
+  r.pending_join_refusal.reset();
   return out;
 }
 

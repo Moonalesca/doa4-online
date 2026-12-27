@@ -3,6 +3,7 @@
 #include "rollback/rb_rung2.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <string_view>
 
@@ -99,6 +100,61 @@ std::string Schedule::ReasonAtFinish() const {
   if (!snap_) return "F not seen";
   if (!load_issued_) return "F+8 not seen";
   return std::string();
+}
+
+SweepConfig ParseSweep(const char* every, const char* masks) {
+  SweepConfig c;
+  if (every == nullptr) {
+    if (masks != nullptr) c.refused = "masks without every";
+    return c;
+  }
+  uint64_t n = 0;
+  if (!ParseF(every, &n) || n < 1 || n > 100000) {
+    c.refused = "every not 1..100000";
+    return c;
+  }
+  if (masks != nullptr) {
+    std::string_view rest(masks);
+    for (;;) {
+      const size_t comma = rest.find(',');
+      std::string_view item = rest.substr(0, comma);
+      const bool hex = item.size() > 2 && item[0] == '0' && (item[1] == 'x' || item[1] == 'X');
+      if (hex) item.remove_prefix(2);
+      uint32_t v = 0;
+      const char* const end = item.data() + item.size();
+      const auto r = std::from_chars(item.data(), end, v, hex ? 16 : 10);
+      if (item.empty() || r.ec != std::errc() || r.ptr != end) {
+        c.refused = "masks not a list";
+        c.masks.clear();
+        return c;
+      }
+      c.masks.push_back(v);
+      if (comma == std::string_view::npos) break;
+      rest.remove_prefix(comma + 1);
+    }
+  }
+  c.every = uint32_t(n);
+  return c;
+}
+
+bool SweepNext(const Schedule& s, int64_t np, uint32_t every, uint32_t* next_f) {
+  if (every == 0 || np < 0 || s.Lost()) return false;
+  const int64_t f = int64_t(s.F());
+  int64_t next = -1;
+  if (s.Done()) {
+    next = std::max(f + 8 + int64_t(every), np);
+  } else if (s.IsRefused()) {
+    next = np + int64_t(every);
+  } else if (s.LoadIssued()) {
+    return false;
+  } else if (s.Snapped()) {
+    if (np > f + 8) next = np + int64_t(every);
+  } else if (np > f) {
+    next = np;
+  }
+  if (next < 0 || next > int64_t(kMaxF)) return false;
+  *next_f = uint32_t(next);
+  return true;
 }
 
 bool DeviceInRange(uint32_t device) {

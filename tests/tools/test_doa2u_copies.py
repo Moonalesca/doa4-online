@@ -1,16 +1,17 @@
 """Drift and wiring test for the DOA2U runtime's game hooks (DOA2U phase 2 plan, Task 1b).
 
 src/doa4_doa2u_copies.cpp holds CopyOf_ copies of the seven guest functions the DOA2U import patch edited inside their
-bodies. Each copy is the generated body (generated/default/dead_or_alive_4_recomp.<n>.cpp) verbatim, plus the patch's
+bodies. Each copy is the generated body (generated/default, looked up by name) verbatim, plus the patch's
 lines (its eb07566 edits to generated/) at the same places; those lines, and only those, end with the marker `// doa2u`.
 This test aligns each copy with its generated body (difflib, no junk heuristic) and requires: every line that differs
 (changed or added) ends with the marker; no generated line is dropped; the one changed generated line is pinned; every
-marked line is pinned by its index in the body and its exact text (the index is eb07566's place for it). 13 marked lines
+marked line is pinned by its index in the body and its exact text. 13 marked lines
 in all.
 
 src/doa4_doa2u_hooks.cpp holds the 14 REX_HOOK_RAW wrappers (7 entry/exit wrappers around the generated body, 7 that
 call the copies). Each one's statements are pinned; the first is the inert guard (no package loaded: the generated body
-runs and nothing else). sub_82338668's also holds fix 2b's per-model swap lock for its copy (LOCKED and LOCKED_AFTER below). Each
+runs and nothing else). sub_82338668's is the exception: it holds fix 2b's per-model swap lock around the copy AND around the
+generated body (the game's own swap needs it too, 0.4.1), so its statements are pinned whole (LOCKED_HOOK below). Each
 target is hooked once in src/. The same file also holds Task 7's three select-screen hooks (sub_82525200, sub_82525848,
 sub_82526B78), Task 8's two reset hooks (sub_825249A0, sub_82524D78), Task 9's eye writer exit (sub_8241D7F0), fix
 2b's swap lock wrapper of sub_823391D0 and DOA2U fix 4's draw window (sub_82354DB0, sub_824F4878) (DOA4 Online's own);
@@ -35,48 +36,52 @@ Run: py -3 -I tests/tools/test_doa2u_copies.py   (binds nothing, writes nothing)
 import difflib
 import os
 import re
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "src")
-GENERATED = os.path.join(ROOT, "generated", "default")
+sys.dont_write_bytecode = True  # the release suite allows no tools/__pycache__
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import generated_function  # noqa: E402
+
 COPIES = os.path.join(SRC, "doa4_doa2u_copies.cpp")
 HOOKS = os.path.join(SRC, "doa4_doa2u_hooks.cpp")
 APP = os.path.join(SRC, "dead_or_alive_4_app.h")
 MARKER = "  // doa2u"
 MARKERS = 13
 
-# name -> (generated file number, [(index in the copied body, marked line)], [generated lines the copy changes])
-# The indices are eb07566's (its line number minus its DEFINE_REX_FUNC line minus one); the texts are its lines plus the
-# marker (np_runs/d2u2/r1/gen.diff).
+# name -> ([(index in the copied body, marked line)], [generated lines the copy changes])
+# The index counts the body's lines from 0, registers folded back in ctx. The places were eb07566's (the import patch); they
+# moved with the generator's own lines when the code was generated anew, checked against the lines around them.
 COPIED = {
-    "sub_82337CB0": (2, [
-        (152, "\tif(REX_LOAD_U8(ctx.r30.u32)==12 && doa4::source_effect_hook)" + MARKER),
-        (153, "\t\tdoa4::source_effect_hook(ctx,base,ctx.r30.u32,12);" + MARKER),
+    "sub_82337CB0": ([
+        (150, "\tif(REX_LOAD_U8(ctx.r30.u32)==12 && doa4::source_effect_hook)" + MARKER),
+        (151, "\t\tdoa4::source_effect_hook(ctx,base,ctx.r30.u32,12);" + MARKER),
     ], []),
-    "sub_82338668": (2, [
+    "sub_82338668": ([
         (503, "\tif (doa4::source_chain_hook && doa4::source_chain_hook(ctx, base, ctx.r31.u32, true)) goto loc_82338B2C;"
               + MARKER),
     ], []),
-    "sub_82338C30": (2, [
-        (588, "\tif (doa4::source_chain_hook && doa4::source_chain_hook(ctx, base, ctx.r31.u32, false)) goto loc_823391B8;"
+    "sub_82338C30": ([
+        (587, "\tif (doa4::source_chain_hook && doa4::source_chain_hook(ctx, base, ctx.r31.u32, false)) goto loc_823391B8;"
               + MARKER),
     ], []),
-    "sub_8233B8B8": (2, [
+    "sub_8233B8B8": ([
         (1, "\tdoa4::SourceGridScope doa2u_grid(ctx,base,ctx.r3.u32,ctx.r4.u32);" + MARKER),
-        (348, "\tea = (doa2u_grid.ticket ? ctx.r11.u32-16 : ctx.r10.u32) & ~0xF;" + MARKER),
-        (1148, "\tdoa2u_grid.completed=true;" + MARKER),
+        (347, "\tea = (doa2u_grid.ticket ? ctx.r11.u32-16 : ctx.r10.u32) & ~0xF;" + MARKER),
+        (1133, "\tdoa2u_grid.completed=true;" + MARKER),
     ], ["\tea = (ctx.r10.u32) & ~0xF;"]),
-    "sub_82342408": (2, [
+    "sub_82342408": ([
         (255, "\tif(doa4::source_accessory_draw_hook) doa4::source_accessory_draw_hook(ctx,base,ctx.r30.u32-4,8,0);" + MARKER),
         (284, "\tif(doa4::source_accessory_draw_hook) doa4::source_accessory_draw_hook(ctx,base,ctx.r30.u32-4,8,1);" + MARKER),
         (336, "\tif(doa4::source_accessory_draw_hook) doa4::source_accessory_draw_hook(ctx,base,ctx.r30.u32-4,8,2);" + MARKER),
     ], []),
-    "sub_82350598": (3, [
+    "sub_82350598": ([
         (53, "\tif (doa4::surface_draw_hook)" + MARKER),
         (54, "\t\tdoa4::surface_draw_hook(ctx, base, ctx.r30.u32, ctx.r3.u32);" + MARKER),
     ], []),
-    "sub_82783700": (44, [
+    "sub_82783700": ([
         (249, "\tif (doa4::surface_submit_hook) doa4::surface_submit_hook(ctx, base, ctx.r23.u32, ctx.r3.u32);" + MARKER),
     ], []),
 }
@@ -100,18 +105,23 @@ WRAPPED = {
 
 
 # fix 2b flicker (progress.md R12, R13): sub_82338668's wrapper reads the chain's owner (+104) and holds its stripe of
-# the per-model swap lock (src/doa4_doa2u_swap_lock.h) for the copy, unless DOA4_D2U_SWAPLOCK=off (LOCKED); after the
-# copy it reads the guard's flags, releases the stripe and then counts the call with RecordReset (LOCKED_AFTER).
-LOCKED = {
+# the per-model swap lock (src/doa4_doa2u_swap_lock.h) for the copy, or for the game's own body when no package is loaded
+# (0.4.1), unless DOA4_D2U_SWAPLOCK=off; after it, it reads the guard's flags, releases the stripe and then counts the
+# call with RecordReset. A chain address below 0x10000 is no object: nothing is read from it and nothing is locked.
+LOCKED_HOOK = {
     "sub_82338668": [
+        "if (ctx.r3.u32 < 0x10000u) {",
+        "return doa4::doa2u::Active() ? doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base) : __imp__sub_82338668(ctx, base);",
+        "}",
         "const uint32_t owner = REX_LOAD_U32(ctx.r3.u32 + 104);",
         "const bool enabled = swap_lock::Enabled();",
         "std::optional<swap_lock::Guard> guard;",
-        "if (enabled) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);",
-    ],
-}
-LOCKED_AFTER = {
-    "sub_82338668": [
+        "if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);",
+        "if (doa4::doa2u::Active()) {",
+        "doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);",
+        "} else {",
+        "__imp__sub_82338668(ctx, base);",
+        "}",
         "const bool contended = enabled && guard->contended();",
         "const bool timed_out = enabled && !guard->locked();",
         "guard.reset();",
@@ -123,8 +133,9 @@ LOCKED_AFTER = {
 def hook_statements(name):
     if name in WRAPPED:
         return [guard(name)] + WRAPPED[name] + [f"__imp__{name}(ctx, base);"]
-    return ([guard(name)] + LOCKED.get(name, []) + [f"doa4::doa2u_copy::CopyOf_{name}(ctx, base);"]
-            + LOCKED_AFTER.get(name, []))
+    if name in LOCKED_HOOK:
+        return LOCKED_HOOK[name]
+    return [guard(name), f"doa4::doa2u_copy::CopyOf_{name}(ctx, base);"]
 
 
 TARGETS = sorted(list(COPIED) + list(WRAPPED))
@@ -148,18 +159,13 @@ def body(lines, header):
     raise LookupError(f"{header!r}: no closing line")
 
 
-def generated_body(name):
-    n = COPIED[name][0]
-    return body(read_lines(os.path.join(GENERATED, f"dead_or_alive_4_recomp.{n}.cpp")), f"DEFINE_REX_FUNC({name}) {{")
-
-
 def copy_header(name):
     return f"void CopyOf_{name}(PPCContext& __restrict ctx, uint8_t* base) {{"
 
 
 def copy_problems(name, gen, ours):
     """Every difference between a copy and its generated body that the marker rule does not allow."""
-    _, want_marked, want_replaced = COPIED[name]
+    want_marked, want_replaced = COPIED[name]
     problems = []
     replaced = []
     for tag, g0, g1, o0, o1 in difflib.SequenceMatcher(None, gen, ours, autojunk=False).get_opcodes():
@@ -226,7 +232,8 @@ def block(lines, open_index):
     raise LookupError("unclosed block")
 
 
-LOBBY_IF = "if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp, doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {"
+LOBBY_IF = ("if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp,",  # its two lines
+            "doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {")
 RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
 RUNTIME_H = os.path.join(SRC, "doa2u_runtime.h")
 INSTALL_ID = re.compile(r"\bInstallPackages\s*\(")  # by identifier: InstallPackages(, doa2u::.., d2::.. alike
@@ -239,6 +246,11 @@ START_DEF = "InstallResult InstallAtStartUp("  # its definition in doa2u_runtime
 START_CALL = "doa4::doa2u::InstallAtStartUp("
 LIBRARY_DEF = "void InstallLobbyCostumes("
 LIBRARY_CALL = "InstallLobbyCostumes("
+
+
+def lobby_ifs(lines):
+    """The index of the first line of every LOBBY_IF; its block opens on the line after."""
+    return [i for i in range(len(lines) - 1) if (code(lines[i]), code(lines[i + 1])) == LOBBY_IF]
 
 
 def body_of(lines, first):
@@ -370,8 +382,7 @@ def startup_problems(app_lines, src_texts, info=None):
     if named != 2:  # its definition and its one call
         problems.append(f"InstallLobbyCostumes is named {named} times in src (expected its definition and one call)")
     lobby_calls = [i for i, line in enumerate(app_lines) if code(line).startswith(LIBRARY_CALL)]
-    lobby = [i for i, line in enumerate(app_lines) if code(line) == LOBBY_IF]
-    if len(lobby_calls) != 1 or not any(lobby_calls[0] in block(app_lines, i) for i in lobby):
+    if len(lobby_calls) != 1 or not any(lobby_calls[0] in block(app_lines, i + 1) for i in lobby_ifs(app_lines)):
         problems.append("InstallLobbyCostumes is not called exactly once, inside the lobby-process block")
     return problems
 
@@ -393,7 +404,7 @@ class CopiesMatchGenerated(unittest.TestCase):
         self.our_lines = read_lines(COPIES)
 
     def pair(self, name):
-        return generated_body(name), body(self.our_lines, copy_header(name))
+        return generated_function(name), body(self.our_lines, copy_header(name))
 
     def test_each_copy_differs_only_by_marked_lines(self):
         for name in COPIED:
@@ -407,11 +418,11 @@ class CopiesMatchGenerated(unittest.TestCase):
     def test_marker_lines_in_the_file(self):
         lines = [line for line in self.our_lines if "// doa2u" in line]
         self.assertEqual(len(lines), MARKERS, "\n".join(lines))
-        self.assertEqual(sum(len(m) for _, m, _ in COPIED.values()), MARKERS)
+        self.assertEqual(sum(len(m) for m, _ in COPIED.values()), MARKERS)
 
     def test_each_replaced_line_is_in_the_generated_body(self):
-        for name, (_, _, replaced) in COPIED.items():
-            gen = generated_body(name)
+        for name, (_, replaced) in COPIED.items():
+            gen = generated_function(name)
             for line in replaced:
                 self.assertIn(line, gen, name)
 
@@ -564,7 +575,7 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
     def test_control_call_outside_install_lobby_costumes_fails(self):
         def edit(lines):
             line = lines.pop(self.call_index(lines))
-            gate = next(i for i, l in enumerate(lines) if code(l) == LOBBY_IF)
+            gate = lobby_ifs(lines)[0]
             lines.insert(gate, line)
         problems = self.moved(edit)
         self.assertTrue(any("not inside InstallLobbyCostumes" in p for p in problems), problems)
@@ -573,7 +584,7 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
         def edit(lines):
             i = next(i for i, l in enumerate(lines) if code(l).startswith(LIBRARY_CALL))
             line = lines.pop(i)
-            gate = next(i for i, l in enumerate(lines) if code(l) == LOBBY_IF)
+            gate = lobby_ifs(lines)[0]
             lines.insert(gate, line)
         problems = self.moved(edit)
         self.assertTrue(any("inside the lobby-process block" in p for p in problems), problems)

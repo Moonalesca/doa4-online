@@ -28,23 +28,36 @@ std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d) {
   return d[4];
 }
 
-int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
-                       std::optional<uint32_t> max_rtt_ms, float* ema_ahead) {
-  if (min_remote_max_frame == 0 || ema_ahead == nullptr) return 0;
-  if (!max_rtt_ms.has_value()) return 16667;
-  const double est_remote_tick = static_cast<double>(min_remote_max_frame) - static_cast<double>(delay);
-  const double one_way_frames = static_cast<double>(*max_rtt_ms) / 33.3333333333;
-  const float raw_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
+int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead) {
+  if (peers.empty() || ema_ahead == nullptr) return 0;
+  for (const PeerPaceSample& p : peers) {
+    if (p.max_remote_frame == 0) return 0;
+  }
+  for (const PeerPaceSample& p : peers) {
+    if (!p.rtt_ms.has_value()) return 16667;
+  }
+  float raw_ahead = -1e9f;
+  for (const PeerPaceSample& p : peers) {
+    const double est_remote_tick = static_cast<double>(p.max_remote_frame) - static_cast<double>(delay);
+    const double one_way_frames = static_cast<double>(*p.rtt_ms) / 33.3333333333;
+    const float peer_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
+    if (peer_ahead > raw_ahead) raw_ahead = peer_ahead;
+  }
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  // Deadband (-0.75f, +0.60f) holds exact 16,667 us (60.000 Hz) via the phase-locked deadline pacer so synced peers
-  // never drift into runaway >60 Hz bursts after a rollback and never mutually brake each other (max equal-phase
-  // raw_ahead for synced peers is < +0.50f). Catch-up activates only when genuinely behind (<= -0.75f), and gentle
-  // braking starts at +0.60f so a leading peer never pins +1.8 frames ahead.
+  // Wide deadband (-0.75f, +2.50f) holds exact 16,667 us (60.000 Hz) so normal jitter and Tag multi-peer variance
+  // never drop the game clock below 60 FPS. Catch-up starts at -0.75f; gentle braking starts at +2.50f and caps at
+  // +500 us (17,167 us, >= 58.25 Hz) to prevent runaway drift into window stalls without dropping to 55 FPS.
   if (smoothed <= -0.75f) return 16000;
-  if (smoothed < 0.60f) return 16667;
-  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 0.60) * 550.0)), 0, 1500);
+  if (smoothed < 2.50f) return 16667;
+  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
   return 16667 + extra;
+}
+
+int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
+                       std::optional<uint32_t> max_rtt_ms, float* ema_ahead) {
+  const PeerPaceSample sample{min_remote_max_frame, max_rtt_ms};
+  return ComputeFramePaceUs(local_tick, std::span<const PeerPaceSample>(&sample, 1), delay, ema_ahead);
 }
 
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us) {
@@ -58,7 +71,7 @@ int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadl
     return 0;
   }
   int64_t deadline = *next_deadline_us + static_cast<int64_t>(target_us);
-  const int64_t max_catchup = (target_us > 16667) ? 0 : 16667;
+  const int64_t max_catchup = 16667;
   const int64_t floor_deadline = now_us - max_catchup;
   if (deadline < floor_deadline) deadline = floor_deadline;
   if (deadline > now_us + 25000) deadline = now_us + 25000;
@@ -66,8 +79,47 @@ int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadl
   return deadline > now_us ? (deadline - now_us) : 0;
 }
 
+SendSpan LocalSendSpan(uint32_t next_tick, uint32_t match_delay, uint32_t lead, uint32_t sent_max_tick) {
+  return {std::max(next_tick + match_delay, sent_max_tick + 1u), next_tick + std::max(match_delay, lead)};
+}
+
+void SentInputs::Note(uint64_t match_id, uint32_t tick, const InputBytes& bytes) {
+  if (match_id != match_id_) {
+    match_id_ = match_id;
+    max_tick_ = 0;
+    slots_ = {};
+  }
+  max_tick_ = std::max(max_tick_, tick);
+  slots_[tick % kTicks] = {true, tick, bytes};
+}
+
+const InputBytes* SentInputs::Find(uint64_t match_id, uint32_t tick) const {
+  const Slot& s = slots_[tick % kTicks];
+  return match_id == match_id_ && s.sent && s.tick == tick ? &s.bytes : nullptr;
+}
+
+InputBytes SentInputs::Keep(uint64_t match_id, uint32_t tick, const InputBytes& stored) const {
+  const InputBytes* sent = Find(match_id, tick);
+  return sent ? *sent : stored;
+}
+
+const InputBytes* SentInputs::AnswerAfterEnd(uint64_t match_id, uint32_t tick, uint32_t end_tick) const {
+  return tick <= end_tick ? Find(match_id, tick) : nullptr;
+}
+
+void SentInputs::GiveTo(RollbackEngine& eng, uint64_t match_id, uint32_t next_tick) const {
+  if (match_id != match_id_ || eng.LocalSentMaxTick() >= max_tick_) return;
+  for (uint32_t t = next_tick; t <= max_tick_; ++t) {
+    if (const InputBytes* sent = Find(match_id, t)) eng.RecordLocalInput(t, *sent);
+  }
+}
+
 int64_t ProactiveResendCooldownUs(uint32_t max_rtt_ms) {
   return std::max<int64_t>(60000, static_cast<int64_t>(max_rtt_ms) * 1250);
+}
+
+int64_t StallResendCooldownUs(uint32_t max_rtt_ms) {
+  return std::clamp<int64_t>(static_cast<int64_t>(max_rtt_ms) * 750, 50000, 90000);
 }
 
 uint32_t ProactiveResendMinAgeTicks(uint32_t max_rtt_ms, uint32_t delay, bool is_gap) {
@@ -132,6 +184,8 @@ void RollbackEngine::ResetMatchState() {
   has_last_saved_cut_ = false;
   last_saved_cut_key_ = -1;
   round_fallback_ = false;
+  load_held_ = false;
+  load_refused_us_ = 0;
   summary_ = MatchSummary{};
   meter_ = MeterDelta{};
 }
@@ -166,9 +220,9 @@ std::optional<MatchSummary> RollbackEngine::SyncMatch(uint64_t match_id, uint32_
     summary_.match_id = match_id;
     // Mirror DOA4 match_InitPeerMask (0x8242BA90): for delay >= 2, ticks 1..delay-1 are pre-confirmed neutral
     // (0x830C5584[1..delay-1] = 0x0F, ring bytes = 0); peers' first transmitted packet is frame = 0 + delay.
-    const uint32_t init_delay = delay < 1u ? 1u : delay;
-    if (init_delay >= 2u) {
-      const uint32_t pre_max = std::min<uint32_t>(init_delay - 1u, kHistoryTicks - 1u);
+    // For delay == 0 or 1, no ticks are pre-confirmed.
+    if (delay >= 2u) {
+      const uint32_t pre_max = std::min<uint32_t>(delay - 1u, kHistoryTicks - 1u);
       for (uint32_t t = 1; t <= pre_max; ++t) {
         for (uint32_t i = 0; i < member_count_; ++i) {
           Slot& s = participants_[i].ring[t & kHistoryMask];
@@ -180,7 +234,7 @@ std::optional<MatchSummary> RollbackEngine::SyncMatch(uint64_t match_id, uint32_
       confirmed_tick_ = pre_max;
     }
   }
-  delay_ = delay < 1u ? 1u : delay;
+  delay_ = delay;
   window_ = clamped_win;
   return finished;
 }
@@ -245,7 +299,7 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
   if (tick > p.max_remote_frame) p.max_remote_frame = tick;
 
   Slot& s = p.ring[tick & kHistoryMask];
-  if (s.has_real && s.real_tick == tick) return;  // already received
+  if (s.has_real && s.real_tick >= tick) return;  // already received, or a packet so late that its slot holds a newer tick
   s.has_real = true;
   s.real_tick = tick;
   s.real_bytes = bytes;
@@ -302,6 +356,7 @@ std::optional<RollbackPlan> RollbackEngine::CheckRollback(uint32_t current_tick)
 }
 
 void RollbackEngine::BeginResim(const RollbackPlan& plan) {
+  load_held_ = false;
   has_mispred_ = false;
   earliest_mispred_tick_ = 0;
   resim_active_ = true;
@@ -365,9 +420,10 @@ bool RollbackEngine::HasPredictedBefore(uint32_t tick) const {
 
 StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict,
                                                std::array<InputBytes, kMaxParticipants>& out_inputs,
-                                               bool* out_used_prediction) {
+                                               bool* out_used_prediction, bool count_stall) {
   if (out_used_prediction) *out_used_prediction = false;
   if (!active_ || member_count_ < 2) return StepDecision::kWaitLockstep;
+  if (load_held_) return StepDecision::kWaitWindow;
 
   bool all_real = true;
   for (uint32_t i = 0; i < member_count_; ++i) {
@@ -385,8 +441,7 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
   // avoiding unnecessary frame stalls for shallow (depth <= window_) mispredictions while guaranteeing depth <= window_.
   if (!resim_active_ && !round_fallback_ && has_mispred_ && window_ > 0 && tick >= earliest_mispred_tick_ &&
       (tick - earliest_mispred_tick_) >= window_) {
-    ++summary_.window_stalls;
-    ++meter_.window_stalls;
+    if (count_stall) NoteWindowStall();
     return StepDecision::kWaitWindow;
   }
 
@@ -396,13 +451,11 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
   if (!resim_active_ && !round_fallback_ && window_ > 0 && tick > confirmed_tick_ &&
       (tick - confirmed_tick_) > window_) {
     if (HasPredictedBefore(tick)) {
-      ++summary_.window_stalls;
-      ++meter_.window_stalls;
+      if (count_stall) NoteWindowStall();
       return StepDecision::kWaitWindow;
     }
     if (!all_real && allow_predict) {
-      ++summary_.window_stalls;
-      ++meter_.window_stalls;
+      if (count_stall) NoteWindowStall();
       return StepDecision::kWaitLockstep;
     }
   }
@@ -444,6 +497,11 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
   return used_pred ? StepDecision::kAdvancePredicted : StepDecision::kAdvanceReal;
 }
 
+void RollbackEngine::NoteWindowStall() {
+  ++summary_.window_stalls;
+  ++meter_.window_stalls;
+}
+
 uint32_t RollbackEngine::MinRemoteMaxFrame() const {
   if (!active_ || member_count_ < 2) return 0;
   uint32_t min_f = UINT32_MAX;
@@ -454,6 +512,11 @@ uint32_t RollbackEngine::MinRemoteMaxFrame() const {
   return min_f == UINT32_MAX ? 0u : min_f;
 }
 
+uint32_t RollbackEngine::ParticipantMaxRemoteFrame(uint32_t participant_index) const {
+  if (!active_ || participant_index >= member_count_) return 0;
+  return participants_[participant_index].max_remote_frame;
+}
+
 void RollbackEngine::ClearPredictedMarkers() {
   for (uint32_t i = 0; i < member_count_; ++i) {
     for (Slot& s : participants_[i].ring) {
@@ -462,16 +525,26 @@ void RollbackEngine::ClearPredictedMarkers() {
   }
 }
 
-void RollbackEngine::NoteLoadRefused() {
-  ++summary_.load_refused;
+LoadRefusal RollbackEngine::NoteLoadRefused(int64_t now_us, bool can_retry) {
+  if (!load_held_) {
+    load_refused_us_ = now_us;
+    ++summary_.load_refused;
+  }
+  load_held_ = can_retry && now_us - load_refused_us_ < kLoadRetryLimitUs;
+  if (load_held_) return LoadRefusal::kRetry;
   round_fallback_ = true;
   has_mispred_ = false;
   earliest_mispred_tick_ = 0;
   AbortResim();
   ClearPredictedMarkers();
+  return LoadRefusal::kGaveUp;
 }
 
 void RollbackEngine::ClearRoundFallback() {
+  // Called whenever the fight state turns to "round", which a rolled-back knockout does too. Without a fallback there is
+  // nothing stale to drop: the markers and the pending misprediction belong to live predictions, and losing them loses
+  // the rollback that corrects them.
+  if (!round_fallback_) return;
   round_fallback_ = false;
   has_mispred_ = false;
   earliest_mispred_tick_ = 0;
@@ -510,6 +583,65 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
     }
   }
   return false;
+}
+
+size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
+                                                   std::span<StallResendReq> out, bool* out_any_gap) {
+  if (out_any_gap) *out_any_gap = false;
+  if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_ || out.empty()) return 0;
+  const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
+  const uint32_t scan_end = std::min<uint32_t>(current_tick, first_unconfirmed + kMaxWindow - 1u);
+  size_t count = 0;
+  for (uint32_t i = 0; i < member_count_ && count < out.size(); ++i) {
+    if (i == local_index_) continue;
+    Participant& p = participants_[i];
+    uint32_t earliest_missing = 0;
+    for (uint32_t t = first_unconfirmed; t <= scan_end; ++t) {
+      const Slot& s = p.ring[t & kHistoryMask];
+      if (!s.has_real || s.real_tick != t) {
+        earliest_missing = t;
+        break;
+      }
+    }
+    if (earliest_missing == 0) continue;
+    if (out_any_gap && p.max_remote_frame > earliest_missing) *out_any_gap = true;
+    if (p.last_resend_tick == earliest_missing && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
+      continue;
+    }
+    size_t peer_emitted = 0;
+    for (uint32_t t = earliest_missing; t <= scan_end && count < out.size() && peer_emitted < kMaxStallBurst; ++t) {
+      const Slot& s = p.ring[t & kHistoryMask];
+      if (s.has_real && s.real_tick == t) continue;
+      out[count++] = {i, t};
+      ++summary_.proactive_resends;
+      ++peer_emitted;
+    }
+    if (peer_emitted > 0) {
+      p.last_resend_tick = earliest_missing;
+      p.last_resend_us = now_us;
+    }
+  }
+  return count;
+}
+
+std::optional<StallDiag> RollbackEngine::DiagnoseWindowStall(uint32_t current_tick) const {
+  if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return std::nullopt;
+  const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
+  const uint32_t scan_end = std::min<uint32_t>(current_tick, first_unconfirmed + kMaxWindow - 1u);
+  std::optional<StallDiag> best;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    if (i == local_index_) continue;
+    const Participant& p = participants_[i];
+    for (uint32_t t = first_unconfirmed; t <= scan_end; ++t) {
+      const Slot& s = p.ring[t & kHistoryMask];
+      if (!s.has_real || s.real_tick != t) {
+        const StallDiag cand{i, t, p.max_remote_frame > t};
+        if (!best || cand.earliest_missing_tick < best->earliest_missing_tick) best = cand;
+        break;
+      }
+    }
+  }
+  return best;
 }
 
 void RollbackEngine::NoteLoadTimingUs(double us) {

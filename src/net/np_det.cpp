@@ -115,6 +115,7 @@ REX_EXTERN(__imp__sub_82792660);
 REX_EXTERN(__imp__sub_82790130);
 REX_EXTERN(__imp__sub_82793B68);
 REX_EXTERN(__imp__sub_8275AD70);
+REX_EXTERN(__imp__sub_8275ACA0);
 REX_EXTERN(__imp__sub_82731790);
 }
 
@@ -583,6 +584,18 @@ REX_HOOK_RAW(sub_8275AD70) {
     }
   }
   __imp__sub_8275AD70(ctx, base);
+}
+
+// sub_8275ACA0(packed_interval_threshold r3): D3D's pre-swap vblank pacing callback, invoked on the GPU
+// command processor thread via PM4_INTERRUPT under FunctionDispatcher::interrupt_mutex_. During rollback
+// GPU discard, override r3 to interval=0 / threshold=100% so it completes immediately instead of arming a
+// dev+15608 vblank countdown that cp_discard would bypass and leave armed to race with the next frame's
+// SCRATCH_REG1=1 -> WAIT_REG_MEM(==1) fence.
+REX_HOOK_RAW(sub_8275ACA0) {
+#if defined(DOA4_ROLLBACK)
+  ctx.r3.u64 = doa4::np::SwapPacingArgForDiscard(ctx.r3.u32, rex::savestate::IsGpuDiscardActive());
+#endif
+  __imp__sub_8275ACA0(ctx, base);
 }
 
 // sub_82731790: starts the save manager's one-shot file thread; returns 1, or -1 if it could not (reader fix).

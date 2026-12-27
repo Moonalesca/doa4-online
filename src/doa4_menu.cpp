@@ -50,6 +50,9 @@
 #include <windows.h>
 #endif
 
+#include "doa4_acc_overlay.h"
+#include "doa4_acc_runtime.h"
+#include "doa4_acc_select.h"
 #include "doa4_age_sync.h"
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
@@ -249,7 +252,8 @@ constexpr const char* kVanillaNote =
     "(Turns off all custom costumes not included inside the retail DoA4 game files)";
 constexpr const char* kHideDuplicateCostumesLabel = "Hide duplicate imported costumes";
 constexpr const char* kHideDuplicateCostumesNote =
-    "(Hides imported DOA2U/DOA3 duplicates already in DOA4, keeping DOA4 > DOA2U > DOA3; retail duplicates stay hidden even if locked)";
+    "(Shows an outfit you have from several games once, keeping DOA4 > DOAX2 > DOA2U > DOA3; "
+    "DOA4 outfits hide their copies even while locked)";
 constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Story Mode";
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
@@ -1229,7 +1233,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
               display::MenuPx(14.0f, ImGui::GetFontSize()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
                    display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
-  w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
+  w.push_back(text("VSync has no effect at 120+ FPS. Active in offline fights."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
   {
@@ -1470,7 +1474,7 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::SameLine(0.0f, display::MenuPx(14.0f, ImGui::GetFontSize()));
     draw_show_fps();
     if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
-      ImGui::TextColored(kNoteColor, "Turn VSync off above for 120+ FPS (active in offline fights).");
+      ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline fights.");
     } else if (saved_fps != 60) {
       ImGui::TextColored(kNoteColor, "Active in offline fights; auto-adapts to GPU headroom.");
     }
@@ -2720,6 +2724,20 @@ void MenuDialog::DrawExtrasTab() {
     ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
     for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
     ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
+    if (doa4::acc::RuntimeLoaded()) {
+      bool acc_on = rex::cvar::Query<bool>("doa4_doax2_accessories");
+      if (ImGui::Checkbox("DOAX2 swimsuit accessories", &acc_on)) {
+        if (SaveThenSet("doa4_doax2_accessories", acc_on ? "true" : "false", false)) {
+          doa4::acc::SetAccessoriesEnabled(acc_on);
+          // An open accessory picker closes itself on the game's own thread (StepOpenLevel3).
+          if (!acc_on) doa4::acc_overlay::ClearAllPanels();
+        }
+      }
+      ImGui::SetItemTooltip(
+          "Show the HEAD / EYES / FEET accessory picker and the accessories picked there. Offline only: "
+          "DOA ONLINE matches show the swimsuits without accessories. "
+          "Turn off to keep DOAX2 swimsuits usable without selecting or showing accessories.");
+    }
     DrawSuitsImport();
     DrawDoa2uImport();
     DrawDoa3Import();
@@ -3141,8 +3159,9 @@ void MenuDialog::DrawEarnedExtras(bool locked) {
   ImGui::EndDisabled();
   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
   ImGui::TextWrapped(
-      "On: the extra costumes below, the DOAX2 swimsuits and the DOA2U and DOA3 outfits each unlock one at a time, in list "
-      "order, by clearing Story Mode and Time Attack with that character, as the game's own costumes do. Turning on "
+      "On: the extra costumes below, the DOAX2 swimsuits, the DOA2U and DOA3 outfits and the added costumes of Spartan-458 "
+      "and Alpha-152 each unlock one at a time, in list order, by clearing Story Mode and Time Attack with that character, "
+      "as the game's own costumes do (Spartan-458 and Alpha-152 have no Story Mode: Time Attack only). Turning on "
       "an extra costume no longer unlocks all of that character's costumes, or Helena herself. Costumes already "
       "unlocked stay unlocked.");
   ImGui::PopStyleColor();

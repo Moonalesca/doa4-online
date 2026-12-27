@@ -26,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>  // QueryWorkingSetEx (K32: from kernel32)
 #else
 #include <cerrno>
 #include <cstdio>
@@ -184,6 +185,45 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
     out[i] = verdict;
   }
   return queries;
+}
+
+bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow) {
+  uint32_t queries = 0;
+  if (slow != nullptr) *slow = 0;
+  const uint64_t end = uint64_t(address) + n;
+  if (n == 0 || end > 0x100000000ull) return false;
+#if defined(_WIN32)
+  constexpr size_t kBatch = 32;
+  uintptr_t lo = 0, hi = 0;  // the last region VirtualQuery answered readable
+  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end;) {
+    PSAPI_WORKING_SET_EX_INFORMATION pages[kBatch];
+    size_t count = 0;
+    for (; count < kBatch && at < end; at += kPageBytes, ++count) {
+      uint8_t* const p = page_ptr(uint32_t(at));
+      if (p == nullptr) return false;
+      pages[count].VirtualAddress = p;
+      pages[count].VirtualAttributes.Flags = 0;
+    }
+    const bool answered = K32QueryWorkingSetEx(GetCurrentProcess(), pages, DWORD(count * sizeof pages[0])) != 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (answered && pages[i].VirtualAttributes.Valid) continue;
+      const uintptr_t p = reinterpret_cast<uintptr_t>(pages[i].VirtualAddress);
+      if (p >= lo && p < hi) continue;
+      MEMORY_BASIC_INFORMATION info{};
+      ++queries;
+      if (slow != nullptr) *slow = queries;
+      if (VirtualQuery(pages[i].VirtualAddress, &info, sizeof info) == 0 || !Readable(info)) return false;
+      lo = reinterpret_cast<uintptr_t>(info.BaseAddress);
+      hi = lo + info.RegionSize;
+    }
+  }
+#else
+  (void)queries;
+  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+    if (!PageCommitted(page_ptr(uint32_t(at)))) return false;
+  }
+#endif
+  return true;
 }
 
 uint32_t CommitRunOver(uint8_t* (*page_ptr)(uint32_t), uint32_t key, uint32_t end, bool* committed) {

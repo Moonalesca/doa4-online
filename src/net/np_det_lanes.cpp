@@ -65,9 +65,9 @@ lanes::LanesTest g_test;
 
 // ---- under the engine lock ----
 std::mutex g_mu;
-std::condition_variable g_lane_cv[lanes::kLanes];  // per-lane worker waits (avoids cross-lane/main thundering herd)
-std::condition_variable g_main_cv;                 // main thread waits (notified only when its wait predicate is ready)
-int g_lane_waiters[lanes::kLanes] = {};
+std::condition_variable g_worker_cv[lanes::kWorkers];  // per-worker CVs (targeted single-thread wakeup, zero thundering herd)
+std::condition_variable g_main_cv;                     // main thread waits (notified only when its wait predicate is ready)
+bool g_worker_waiting[lanes::kWorkers] = {};
 bool g_main_waiting_cv = false;
 bool g_main_waiting_second = false;
 lanes::Placement g_place;
@@ -239,7 +239,7 @@ void WakeAll() {
   auto pass = GuestWakePass();  // issue #22: after a window close the sleepers are dead; no wake
   if (!pass.owns_lock()) return;
   { std::lock_guard lk(g_mu); }  // a waiter between its test and its wait holds the lock: it sees the change, or it is woken
-  for (int l = 0; l < lanes::kLanes; ++l) g_lane_cv[l].notify_all();
+  for (int w = 0; w < lanes::kWorkers; ++w) g_worker_cv[w].notify_all();
   g_main_cv.notify_all();
 }
 
@@ -284,10 +284,19 @@ void Place(int rank, const char* why_not, uint32_t tid, uint32_t entry, uint32_t
 }
 
 // ---- mode 4, a worker ----
+int NextInLane(int w) {
+  for (int l = 0; l < lanes::kLanes; ++l) {
+    for (int k = 0; k + 1 < lanes::kLaneLen[l]; ++k) {
+      if (lanes::kLane[l][k] == w) return lanes::kLane[l][k + 1];
+    }
+  }
+  return -1;
+}
+
 void WorkerEnd(int w, uint32_t done, uint32_t wait) {
   std::string end_text;
-  const int l = LaneOf(w);
-  bool wake_lane = false;
+  const int next = NextInLane(w);
+  bool wake_next = false;
   bool wake_main = false;
   {
     std::lock_guard lk(g_mu);
@@ -298,10 +307,10 @@ void WorkerEnd(int w, uint32_t done, uint32_t wait) {
     } else if (unseen) {
       end_text = "worker " + std::to_string(w) + ": a section ended unseen (no wait for the mid event in a frame that had it)";
     }
-    wake_lane = l >= 0 && g_lane_waiters[l] > 0;
+    wake_next = next >= 0 && g_worker_waiting[next];
     wake_main = g_main_waiting_cv && (g_main_waiting_second ? g_turns.SecondWaitReady() : g_turns.FirstWaitReady());
   }
-  if (wake_lane) g_lane_cv[l].notify_all();
+  if (wake_next) g_worker_cv[next].notify_one();
   if (wake_main) g_main_cv.notify_one();
   if (!end_text.empty()) RaiseEnd(lanes::EndCause::kFrame, end_text);
 }
@@ -317,11 +326,11 @@ void WorkerWake(int w) {
   int64_t ms = 0;
   bool stalled = false;
   if (!g_turns.MayRun(w) && !Stopped() && !g_end.Requested()) {
-    if (l >= 0) ++g_lane_waiters[l];
+    if (w >= 0 && w < lanes::kWorkers) g_worker_waiting[w] = true;
     stalled = WaitInOrder(
-        lk, l >= 0 ? g_lane_cv[l] : g_main_cv, w, [w] { return g_turns.MayRun(w); },
+        lk, (w >= 0 && w < lanes::kWorkers) ? g_worker_cv[w] : g_main_cv, w, [w] { return g_turns.MayRun(w); },
         [w] { return g_turns.BlockerOf(w); }, &ms);
-    if (l >= 0) --g_lane_waiters[l];
+    if (w >= 0 && w < lanes::kWorkers) g_worker_waiting[w] = false;
   }
   g_turns.Begin(w);  // also after a wait that returned for the stop or an end request: the frame finishes without order
   if (l >= 0) g_began[l].push_back(w);

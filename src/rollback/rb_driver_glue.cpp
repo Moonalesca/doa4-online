@@ -20,6 +20,7 @@
 // smoke and the judge, and with the driver on its hook takes the judge slot), FinishRung2 after FinishJudge.
 
 #include "doa4_alpha_colours.h"
+#include "doa4_costume_moves.h"
 #include "rollback/rb_announce.h"
 #include "rollback/rb_chain.h"
 #include "rollback/rb_d3d_shader_state.h"
@@ -29,7 +30,9 @@
 #include "rollback/rb_host_ring.h"
 #include "rollback/rb_judge_glue.h"
 #include "rollback/rb_judge_point.h"
+#include "rollback/rb_judge_walk_win.h"
 #include "rollback/rb_list.h"
+#include "rollback/rb_render_skip_hooks.h"
 #include "rollback/rb_rewind.h"
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_rung2_glue.h"
@@ -55,8 +58,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
-#include "rollback/rb_judge_walk_win.h"
 #endif
 
 #include <rex/kernel/object/kernel_thread.h>
@@ -199,6 +200,7 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   snap.seeds = doa4::np::det::SeedsGet();
   snap.pause_reset = doa4::np::PauseResetGet();
   snap.alpha_trail = doa4::alpha_colours::SnapshotTrailState();
+  snap.moves = doa4::costume_moves::Snapshot();
   uint32_t device = 0;
   if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device)) {
     snap.invalid_why = "device unreadable";
@@ -233,28 +235,10 @@ void FightStopOp(const FightTotals& totals) {
 }
 
 // R216: every page of the range committed in the save view. A save-view page no guest view has committed is reserved
-// there and a read faults (savestate.h, SavePtr). The SDK's query is rex::memory::QueryProtect (rex/memory/utils.h:115,
-// a VirtualQuery: an uncommitted page answers kNoAccess); this calls VirtualQuery itself, as doa4_alpha_select_hooks.cpp's
-// Committed does, so the exe takes no new SDK import. One call a page (a record spans one or two).
+// there and a read faults (savestate.h, SavePtr). One system call a range in the usual case (rb_judge_walk_win.h
+// RangeCommitted): a cut asks for every fiber record and stack slice, on every live and re-simulated frame.
 bool SaveViewCommitted(uint32_t address, uint32_t n) {
-  if (!rex::savestate::Enabled() || n == 0) return false;
-  const uint32_t last = address + n - 1;
-  for (uint32_t page = address & ~(kPage - 1);; page += kPage) {
-    const uint8_t* const p = rex::savestate::SavePtr(page < address ? address : page);
-#if defined(_WIN32)
-    MEMORY_BASIC_INFORMATION info{};
-    if (p == nullptr || VirtualQuery(p, &info, sizeof info) == 0 || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || info.Protect == 0) {
-      return false;
-    }
-#else
-    if (p == nullptr || !doa4::rb::judge::PageCommitted(p)) {
-      return false;
-    }
-#endif
-    if (page >= (last & ~(kPage - 1))) break;
-  }
-  return true;
+  return rex::savestate::Enabled() && judge::RangeCommitted(&rex::savestate::SavePtr, address, n);
 }
 
 // T15g fix 1 F3 (review C-M1): the memcpy puts back the cached MXCSR (fpscr.csr) but not the register; the generated
@@ -276,6 +260,9 @@ void CopyNvBatchOp(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t 
   rex::savestate::CopyThreadsNvBatch(ids, outs, oks, count);
 }
 bool WriteNvOp(uint32_t id, const uint8_t* in) { return rex::savestate::WriteThreadNv(id, in); }
+void WriteNvBatchOp(const uint32_t* ids, const uint8_t* const* ins, bool* oks, size_t count) {
+  rex::savestate::WriteThreadsNvBatch(ids, ins, oks, count);
+}
 
 constexpr uint32_t kGuestStackRedZone = 0x400u;    // 1024 B below sp (covers 288 B PPC64 red zone + alignment)
 constexpr uint32_t kGuestStackMaxBytes = 0x100000u;  // 1 MiB sanity cap per stack
@@ -391,8 +378,16 @@ bool RbVerboseLog() {
 }
 
 void FrameLineOp(const FrameLine& l) {
+  const bool discard = rex::savestate::IsGpuDiscardActive();
   if (l.np_frame >= 0 && l.reason == 0) {
+    render_skip::hooks::ScopedPhase prof(render_skip::Phase::kCutHostSnap, discard);
     CaptureHostSnap(l.n, l.np_frame);
+  }
+  if (render_skip::hooks::ProfileEnabled()) {
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutPark, discard, l.park_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutThreadSets, discard, l.nv_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutBlock, discard, l.block_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutBoundary, discard, l.boundary_us);
   }
   if (!RbVerboseLog() && l.reason == 0 && l.log.overflow == 0 && l.log.det_count == 0) {
     return;
@@ -480,6 +475,8 @@ DriverOps MakeOps() {
   o.disable = &SdkDisable;
   o.terminate = &Terminate;
   o.copy_nv_batch = &CopyNvBatchOp;
+  o.write_nv_batch = &WriteNvBatchOp;
+  o.verbose_log = &RbVerboseLog;
   o.collect_guest_stacks = &CollectGuestStacksOp;
   return o;
 }
@@ -590,6 +587,7 @@ void DriverCut(::PPCContext& ctx, uint8_t* base) {
   prev_csr = csr;
   have_prev = true;
   if (inst.judge != nullptr) judge::JudgeAtDriverCut(base);  // T16e (Z35): the guest base before Cut; watched_max while a judge was made
+  render_skip::hooks::ScopedPhase prof(render_skip::Phase::kCut, rex::savestate::IsGpuDiscardActive());
   inst.driver->Cut(&ctx, sizeof ctx, fight, np_frame);
 }
 
@@ -657,6 +655,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
     doa4::np::det::SeedsSet(s.seeds);
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
+    doa4::costume_moves::Restore(s.moves);
     rewind::TheHold().Arm(a->target_np, a->current_np);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
@@ -725,8 +724,17 @@ bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
   return true;
 }
 
+bool RpoLoadCanRetry(int64_t target_cut_key, RbLoad refused) {
+  if (refused == RbLoad::kProtectOnRelease) return false;  // latched until the next Start
+  const Driver& d = TheDriver();
+  if (!d.Started() || d.Closing() || d.Dead()) return false;
+  if (PeekWindowChanged()) return false;  // only the next cut takes the flag, and it marks the frame not loadable
+  const uint32_t save_frame = d.SaveOfNpFrame(target_cut_key);
+  return save_frame != 0 && rex::savestate::CanLoad(save_frame) && TheHostRing().FindByNp(target_cut_key) != nullptr;
+}
+
 RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int64_t current_cut_key, bool discard_gpu,
-                  std::string* why) {
+                  std::string* why, bool refuse_for_test) {
   if (!CanRollbackToRpoCut(target_cut_key, why)) {
     return RbLoad::kNotLoadable;
   }
@@ -751,6 +759,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
     doa4::np::det::SeedsSet(s.seeds);
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
+    doa4::costume_moves::Restore(s.moves);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
       return false;
@@ -767,7 +776,8 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
     }
     return true;
   };
-  const RbLoad r = TheDriver().LoadCut(&ctx, sizeof ctx, snap.save_frame, apply_fn, &apply);
+  const uint32_t frame = refuse_for_test ? 0u : snap.save_frame;  // 0: no frame (SaveOfNpFrame)
+  const RbLoad r = TheDriver().LoadCut(&ctx, sizeof ctx, frame, apply_fn, &apply);
   if (r == RbLoad::kOk && base != nullptr) {
     const uint32_t post_load_adxf =
         rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);
@@ -784,6 +794,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
 }
 
 void Close() {
+  doa4::rb::render_skip::hooks::LogSummary();
   TheDriver().Close();
   judge::FinishJudge(TheInstalled().judge, TheDriver());  // T16e (Z38): after Driver::Close; Finish prints once
   FinishRung2(TheInstalled().rung2, TheDriver());          // T18c: the rung 2 totals, at most once

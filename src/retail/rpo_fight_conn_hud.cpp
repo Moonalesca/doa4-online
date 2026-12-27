@@ -11,6 +11,7 @@ namespace {
 
 std::mutex g_mu;
 Snapshot g_snap;
+std::array<uint8_t, 4> g_slot_misses{};
 uint64_t g_snap_ms = 0;
 bool g_valid = false;
 
@@ -72,9 +73,30 @@ Snapshot ComputeFightConnSlots(const FrameInput& in) {
 
 void Publish(const Snapshot& snap, uint64_t now_ms) {
   std::lock_guard<std::mutex> lock(g_mu);
-  g_snap = snap;
+  for (size_t i = 0; i < g_snap.slots.size(); ++i) {
+    if (snap.slots[i].visible) {
+      g_snap.slots[i] = snap.slots[i];
+      g_slot_misses[i] = 0u;
+    } else if (g_valid && g_snap.slots[i].visible) {
+      if (g_slot_misses[i] < kHideDebounceFrames) ++g_slot_misses[i];
+      if (g_slot_misses[i] >= kHideDebounceFrames) {
+        g_snap.slots[i] = SlotIcon{};
+        g_slot_misses[i] = 0u;
+      }
+    } else {
+      g_snap.slots[i] = SlotIcon{};
+      g_slot_misses[i] = 0u;
+    }
+  }
   g_snap_ms = now_ms;
   g_valid = true;
+}
+
+void Touch(uint64_t now_ms) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (g_valid) {
+    g_snap_ms = now_ms;
+  }
 }
 
 Snapshot Published(uint64_t now_ms) {
@@ -88,6 +110,7 @@ Snapshot Published(uint64_t now_ms) {
 void Clear() {
   std::lock_guard<std::mutex> lock(g_mu);
   g_snap = Snapshot{};
+  g_slot_misses = {};
   g_snap_ms = 0;
   g_valid = false;
 }

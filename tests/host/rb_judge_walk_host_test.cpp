@@ -1,6 +1,6 @@
 // Host test of the judge's exe walk parts (plan T16; T16e brief Z31, Z33, Z34, Z35's helper and section 2, with its
 // S5 check m1, m5-m7; ledger R296, R297; T16 fix 2, R314-R316): src/rollback/rb_judge_walk_win.cpp (ParseJudgeSwitches,
-// PageCommitted, CommittedKeys, CommitRunOver, GuardedCopy, ReadOnlyPages, GuestViewRuns) over its own VirtualAlloc
+// PageCommitted, CommittedKeys, RangeCommitted, CommitRunOver, GuardedCopy, ReadOnlyPages, GuestViewRuns) over its own VirtualAlloc
 // fixture. No SDK source, no SDK handler: Z34's exception chain in the exe is read, not run (the walk cpp's head).
 //
 // Fixture: one reservation of 16 pages: 0-3 committed RW, 4-5 reserved only, 6 PAGE_READONLY, 7 PAGE_NOACCESS,
@@ -252,6 +252,77 @@ void TestCommittedKeys() {
   Check("fixture: page 8 still guarded after CommittedKeys", Guarded8());
 }
 
+uint8_t* AddrPtr(uint32_t a) { return LinearPtr(a >> 12); }
+uint8_t* AddrJumpPtr(uint32_t a) { return JumpPtr(a >> 12); }
+
+void TestRangeCommitted() {
+  Group("RangeCommitted (the driver's per-frame check: equal to PageCommitted page by page)");
+  struct Row {
+    uint32_t first, pages;
+    bool want;
+  };
+  // From the layout: 0-3 RW, 4-5 reserved, 6 READONLY, 7 NOACCESS, 8 GUARD, 9-15 RW, 16 null.
+  const Row rows[] = {{0, 1, true},  {0, 4, true},  {0, 5, false}, {4, 1, false},  {4, 2, false}, {3, 2, false}, {5, 2, false},
+                      {6, 1, true},  {6, 2, false}, {7, 1, false}, {8, 1, false},  {8, 2, false}, {9, 7, true},  {15, 1, true},
+                      {15, 2, false}, {16, 1, false}};
+  for (const Row& r : rows) {
+    CheckEq("range: pages " + std::to_string(r.first) + "+" + std::to_string(r.pages) + (r.want ? " true" : " false"),
+            RangeCommitted(&AddrPtr, r.first << 12, r.pages << 12), r.want);
+  }
+  size_t bad = 0, both[2] = {};
+  for (uint8_t* (*ptr)(uint32_t) : {&AddrPtr, &AddrJumpPtr}) {
+    for (uint32_t a = 0; a < 17; ++a) {
+      for (uint32_t n = 1; n <= 17 - a; ++n) {
+        bool want = true;
+        for (uint32_t i = 0; i < n; ++i) want = want && PageCommitted(ptr((a + i) << 12));
+        ++both[want];
+        if (RangeCommitted(ptr, a << 12, n << 12) != want) ++bad;
+      }
+    }
+  }
+  CheckEq("range: every (first, pages) over both layouts equals the per-page loop", bad, size_t(0));
+  Check("range: the loop above saw both answers", both[0] > 20 && both[1] > 20);
+  Check("range: 4 bytes over the edge 3|4 false (the last byte's page counts)", !RangeCommitted(&AddrPtr, 0x3FFE, 4));
+  Check("range: 2 bytes up to the edge 3|4 true", RangeCommitted(&AddrPtr, 0x3FFE, 2));
+  Check("range: 4 bytes over the edge 0|1 true", RangeCommitted(&AddrPtr, 0x0FFE, 4));
+  Check("range: n = 0 false", !RangeCommitted(&AddrPtr, 0, 0));
+  Check("range: past 4 GB false", !RangeCommitted([](uint32_t) { return Page(0); }, 0xFFFFFFFCu, 8));
+  Check("range: up to 4 GB true", RangeCommitted([](uint32_t) { return Page(0); }, 0xFFFFFFFCu, 4));
+  // Two pages of one range may lie anywhere: here the second below the first, both unknown to the working set.
+  Check("range: a reserved page below the committed one before it: false",
+        !RangeCommitted([](uint32_t a) { return a < kPage ? Page(9) : Page(4); }, 0, 2 * kPage));
+  Check("fixture: page 8 still guarded after RangeCommitted", Guarded8());
+
+  // A second view of one section, as the save view is: its pages are committed but in no working set until read there.
+  constexpr uint32_t kPages = 80;
+  HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, 100 * kPage, nullptr);
+  uint8_t* const guest = map ? static_cast<uint8_t*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0)) : nullptr;
+  static uint8_t* save = nullptr;
+  save = map ? static_cast<uint8_t*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0)) : nullptr;
+  const bool made = guest != nullptr && save != nullptr && VirtualAlloc(guest, kPages * kPage, MEM_COMMIT, PAGE_READWRITE);
+  Check("fixture: two views, 80 of 100 pages committed", made);
+  if (!made) return;
+  const auto ptr = [](uint32_t a) { return save + a; };
+  uint32_t slow = 99;
+  Check("range: committed, never read through this view: true", RangeCommitted(ptr, 0, kPages << 12, &slow));
+  CheckEq("range: never read: one region, one slow query", slow, 1u);
+  Check("range: past the committed pages: false", !RangeCommitted(ptr, 0, (kPages + 1) << 12));
+  volatile uint8_t sink = 0;
+  for (uint32_t i = 0; i < kPages; ++i) sink = uint8_t(sink + save[i * kPage]);
+  slow = 99;
+  Check("range: read through this view: true", RangeCommitted(ptr, 0, kPages << 12, &slow));
+  CheckEq("range: read: no slow query (wrong: VirtualQuery as before)", slow, 0u);
+  slow = 99;
+  Check("range: the first page not committed, alone: false", !RangeCommitted(ptr, kPages << 12, 4096, &slow));
+  CheckEq("range: that page asked of VirtualQuery", slow, 1u);
+  // Page 40 of the read pages closed: the working set no longer answers for it, so VirtualQuery says no.
+  DWORD old = 0;
+  Check("fixture: page 40 made no access", VirtualProtect(save + 40 * kPage, kPage, PAGE_NOACCESS, &old));
+  Check("range: a page closed after it was read: false", !RangeCommitted(ptr, 0, kPages << 12));
+  Check("range: the pages before it: true", RangeCommitted(ptr, 0, 40 << 12));
+  Check("range: the pages after it: true", RangeCommitted(ptr, 41 << 12, (kPages - 41) << 12));
+}
+
 void TestReadOnlySum() {
   Group("ReadOnlyPages sums (T16 fix 2 B2: the wrapper's per-run count rests on it)");
   uint8_t* const x = static_cast<uint8_t*>(VirtualAlloc(nullptr, 6 * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -440,6 +511,7 @@ int main() {
   TestCommitRun();
   TestReadOnly();
   TestCommittedKeys();  // T16 fix 2: before TestGuardedCopy (page 8 must still be its own region, M5)
+  TestRangeCommitted();
   TestReadOnlySum();
   TestGuestViewRuns();
   TestGuardedCopy();  // last: its guard row clears page 8's guard bit

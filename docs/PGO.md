@@ -9,7 +9,8 @@ An instrumented build plays a few scripted fights and counts what runs. The rele
 - `pgo/doa4.profdata`: the merged profile (binary, `.gitattributes` marks it so).
 - `pgo/source.txt`: what the profile was made from, four lines: `game=` (SHA-256 of the `git ls-tree -r HEAD` lines
   of the game's inputs: `src`, `generated`, `third_party`, `CMakeLists.txt`, `CMakePresets.json`, `hints.toml`,
-  `dead_or_alive_4_manifest.toml`), `sdk=` (the SDK commit), `llvm=23.1.4` and `names=portable` (see the release
+  `dead_or_alive_4_manifest.toml`; the `generated` lines come from its own checkout, which must be clean and at the
+  commit `generated_pin.txt` names), `sdk=` (the SDK commit), `llvm=23.1.4` and `names=portable` (see the release
   workflow below). Locally `sdk=` is the SDK checkout's HEAD commit, so uncommitted SDK edits are not in the id.
 
 `py -3 -I tools/pgo_source_id.py check --sdk-from pin` (or `worktree:<sdk folder>`) decides:

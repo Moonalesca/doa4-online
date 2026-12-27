@@ -81,13 +81,13 @@ bool RaiseCostumes(const GuestBytes& guest, uint32_t profile, uint8_t char_id);
 // ApplyUnlock and IsUnlocked for CostumeMax::kTable instead (see there).
 void SetSuitCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
 
-// "Earn extra costumes" (cvar doa4_earned_extra_costumes, Extras tab): the imported costumes (DOAX2 suits, DOA2U, DOA3) and the
+// "Earn extra costumes" (cvar doa4_earned_extra_costumes, Extras tab): the imported costumes (DOAX2 suits, DOA2U, DOA3), the added
+// costumes of Alpha-152 and Spartan-458 (doa4_colour_costumes.h; neither has a Story Mode, so theirs come from Time Attack) and the
 // extra-costume tweaks (Helena's opera dress, Kokoro's kimonos, Christie's costume) are earned as the game's own are, one
 // per Story clear or Time Attack award, in list order. On: CostumesComplete compares with the table's whole maximum (the
-// game's own rule) less the colour costumes (SetColourCostumes), the select screen's count copy is raised only for the
-// colour costumes (doa4_suits_hooks.cpp), the tweaks no longer raise counts
+// game's own rule), the select screen's count copy is not raised (doa4_suits_hooks.cpp), the tweaks no longer raise counts
 // or unlock Helena (RaiseCostumes is not called: the app's SyncCostumeCounts), and ApplyUnlock / IsUnlocked count the
-// imported costumes in (CostumeMax::kOwn reads as the table's maximum less the colour costumes). TatamiOpen leaves out the imports and, with it on, the tweak
+// imported costumes in (CostumeMax::kOwn reads as the table's maximum). TatamiOpen leaves out the imports and, with it on, the tweak
 // costumes too (SetTweakCostumes), so the stage needs only the retail costumes, as before; with it on the app's Tatami
 // hook answers by TatamiOpen even without imports. Offline only: a session's hooks run the game's rule on its own save
 // copy. Set from the cvar on the UI tick and by the menu.
@@ -95,11 +95,6 @@ void SetEarnedExtras(bool on);
 bool EarnedExtras();
 // How many costumes the extra-costume tweaks switched on now add to each character (by charId). Set on the UI tick.
 void SetTweakCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
-// How many of the appended costumes are colour costumes (Alpha-152's and Spartan-458's, doa4_colour_costumes.h), by
-// charId; a subset of SetSuitCostumes'. Earn extra costumes leaves them as they were: offered without the save's count, so
-// they are left out of the earned maximum (CostumesComplete, ApplyUnlock, IsUnlocked). Called once at start-up with
-// SetSuitCostumes; all zero by default.
-void SetColourCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
 
 // The Tatami stage's rule (the game's sub_82537350): every costume but Alpha-152's at the game's own maximum, every
 // Story character cleared, every voice but Ein's. Needs a loaded profile.
@@ -149,5 +144,25 @@ int OpenStageCount(const GuestBytes& guest, uint32_t profile);
 // stages have no flags of their own. The costume counts go to `max`: by default each girl's own maximum (SetSuitCostumes), never
 // the suits; kTable (the online session only) is the table's.
 UnlockResult ApplyUnlock(const GuestBytes& guest, uint32_t profile, Unlock what, CostumeMax max = CostumeMax::kOwn);
+
+// Zack's Shop daily costume offers inside shop_profile (DAT_830f5228, dailyOffers at +0x4D08):
+// - costumeCharIndices (BE u16[23]): +0x4E02 (profile indices 0..22 mapped via kProfileIndexToChar)
+// - costumeCount (BE u16):           +0x4E48 (clamped to <= 23)
+// - costumeSoldOut (u8[23]):         +0x4E4A
+inline constexpr uint32_t kShopDailyCostumeIndicesOff = 0x4E02u;
+inline constexpr uint32_t kShopDailyCostumeCountOff = 0x4E48u;
+inline constexpr uint32_t kShopDailyCostumeSoldOutOff = 0x4E4Au;
+inline constexpr uint32_t kShopDailyCostumeMaxEntries = 23u;
+
+// Marks daily Zack's Shop costume offers as sold out (1) for every character whose costumes are
+// complete by CostumesComplete (offline rule), and for Alpha-152, who is never sold there: with costumes earned hers are
+// incomplete, which the retail game never sees. Returns how many flags changed 0 -> 1.
+int SyncShopCostumeSoldOut(const GuestBytes& guest, uint32_t save_profile, uint32_t shop_profile);
+
+// Post-filters sub_824C5BD0's 4-byte playtime milestone reward entries ({kind, pad, cell_hi, cell_lo}),
+// dropping costume entries (kind == 10, cell < 23) whose character is complete (CostumesComplete) or Alpha-152,
+// compacting remaining entries in order, and returning the new count.
+uint32_t FilterCompletedCostumeRewards(const GuestBytes& guest, uint32_t save_profile, uint32_t entries_addr,
+                                       uint32_t count);
 
 }  // namespace doa4::unlocks

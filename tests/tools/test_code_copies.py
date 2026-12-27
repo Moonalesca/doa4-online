@@ -1,7 +1,7 @@
 """Drift test for our hand copies of generated guest functions (costume library plan, Task 3).
 
 src/doa4_file_readers.cpp holds copies of the game's four file-table readers (sub_82402600, sub_824026E8, sub_82402910,
-sub_824029F0). Each copy is the generated body from generated/default/dead_or_alive_4_recomp.9.cpp with one kind of
+sub_824029F0). Each copy is the generated body (generated/default, looked up by name) with one kind of
 change: every load that reads a row of the retail file table (base 0x82C3B2E8, formed by `+ -19736` after
 `lis -32060`; the row's u8 archive at +0 and its be16 entry at +2) reads at Row(call, file) instead, where file is the
 offset register >> 2 (the original indexes by 4 * file). Each changed line ends with the marker `// file_rows`.
@@ -17,10 +17,14 @@ Run: py -3 -I tests/tools/test_code_copies.py   (binds nothing, writes nothing)
 """
 import os
 import re
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GENERATED = os.path.join(ROOT, "generated", "default", "dead_or_alive_4_recomp.9.cpp")
+sys.dont_write_bytecode = True  # the release suite allows no tools/__pycache__
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import generated_function, generated_names  # noqa: E402
+
 COPIES = os.path.join(ROOT, "src", "doa4_file_readers.cpp")
 MARKER = "// file_rows"
 
@@ -55,10 +59,6 @@ def body(lines, header):
             return out
         out.append(line)
     raise LookupError(f"{header!r}: no closing line")
-
-
-def generated_body(lines, name):
-    return body(lines, f"DEFINE_REX_FUNC({name}) {{")
 
 
 def copy_body(lines, name):
@@ -143,10 +143,9 @@ class GeneratedCensus(unittest.TestCase):
     """The generated side alone (passes without our copies): the census's counts hold in the bodies we copy."""
 
     def test_reads_per_reader(self):
-        gen_lines = read_lines(GENERATED)
         found = {}
         for name in EXPECTED:
-            body_lines = generated_body(gen_lines, name)
+            body_lines = generated_function(name)
             reads = table_reads(body_lines)
             found[name] = (sites(reads, body_lines), len(reads))
         print("generated read sites / loads:", found)
@@ -154,21 +153,26 @@ class GeneratedCensus(unittest.TestCase):
         self.assertEqual(sum(s for s, _ in found.values()), 7)  # census Q1: seven read sites
         self.assertEqual(sum(n for _, n in found.values()), 11)  # census Q1: 11 indexed loads
 
-    def test_base_formed_once_in_the_whole_file_per_reader(self):
-        # census Q1: the 4 reader formations (`lis -32060` then `+ -19736`) are the only ones in .9.cpp
-        gen_lines = read_lines(GENERATED)
-        count = sum(1 for line in gen_lines if BASE_RE.match(line) and "-19736;" in line)
-        self.assertEqual(count, 4)
+    def test_only_the_readers_form_the_table_base(self):
+        # census Q1: the 4 readers' formations (`lis -32060` then `+ -19736`) are the only ones in the whole program
+        found = {}
+        for name in generated_names():
+            lines = generated_function(name)
+            if not any("ctx.r" in line and line.endswith(" + -19736;") for line in lines):
+                continue
+            formed = sum(1 for line in lines if BASE_RE.match(line))
+            if formed and any(line.endswith(".s64 = -2101084160;") for line in lines):
+                found[name] = formed
+        self.assertEqual(found, {name: 1 for name in EXPECTED})
 
 
 class CopiesMatchGenerated(unittest.TestCase):
     def setUp(self):
         self.assertTrue(os.path.isfile(COPIES), f"missing {COPIES}")
-        self.gen_lines = read_lines(GENERATED)
         self.our_lines = read_lines(COPIES)
 
     def pair(self, name):
-        return generated_body(self.gen_lines, name), copy_body(self.our_lines, name)
+        return generated_function(name), copy_body(self.our_lines, name)
 
     def test_each_copy_differs_only_by_the_marker_rule(self):
         for name in EXPECTED:
@@ -323,7 +327,6 @@ class PinnedLines(unittest.TestCase):
 # ends with the marker `// window`; every other line equals the generated line it stands for; no generated line is
 # dropped without a marked line in its place. The lines aligned by difflib (no junk heuristic), the marker count and
 # the generated lines the marked ones replace are pinned.
-WINDOW_GENERATED = os.path.join(ROOT, "generated", "default", "dead_or_alive_4_recomp.19.cpp")
 WINDOW_COPY = os.path.join(ROOT, "src", "doa4_select_drawer.cpp")
 WINDOW_NAME = "sub_82528190"
 WINDOW_HEADER = "static void CopyOf_sub_82528190(PPCContext& __restrict ctx, uint8_t* base, Window& window) {"
@@ -333,7 +336,7 @@ WINDOW_MARKERS = 3
 WINDOW_REPLACED = [
     "\tctx.r31.u64 = ctx.r10.u64;",
     "\tsub_823BB470(ctx, base);",
-    "\tctx.cr6.compare<int32_t>(ctx.r31.s32, ctx.r25.s32, ctx.xer);",
+    "\tctx.cr6.Compare<i32>(ctx.r31.s32, ctx.r25.s32, ctx.xer);",
 ]
 
 
@@ -365,7 +368,7 @@ def window_problems(gen, ours):
 class WindowCopyMatchesGenerated(unittest.TestCase):
     def setUp(self):
         self.assertTrue(os.path.isfile(WINDOW_COPY), f"missing {WINDOW_COPY}")
-        self.gen = generated_body(read_lines(WINDOW_GENERATED), WINDOW_NAME)
+        self.gen = generated_function(WINDOW_NAME)
         self.our_lines = read_lines(WINDOW_COPY)
         self.ours = body(self.our_lines, WINDOW_HEADER)
 

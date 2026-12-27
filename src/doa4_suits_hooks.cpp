@@ -63,9 +63,8 @@
 // route=local line. Test switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag
 // bytes and cell 16.
 //
-// With "Earn extra costumes" on (unlocks::EarnedExtras) the copy is raised only for the colour costumes
-// (InstallColourCounts) and the complete rule below compares with the table's maximum less those, so the suits are earned
-// one per Story clear or award, like her own costumes.
+// With "Earn extra costumes" on (unlocks::EarnedExtras) the copy is not raised and the complete rule below
+// compares with the table's maximum, so every added costume is earned, one per Story clear or award, like her own.
 //
 // sub_82408398(r3 = charId) returns r3 = "her costume count >= her maximum" (a leaf; direct callers sub_824082F0 Story-clear
 // unlock, sub_824C3238 award, sub_8249A710, sub_82408F60, sub_824C1E48, sub_824C5BD0). The maximum is the table's, which
@@ -103,6 +102,10 @@
 // (about a second of the select screen). Off, each trace hook is one branch on that flag.
 
 #include "doa4_suits_hooks.h"
+#include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 #include <xmmintrin.h>
 
@@ -128,6 +131,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_acc_runtime.h"
 #include "doa4_costume_filter.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_quick_picker.h"
@@ -135,6 +139,7 @@
 #include "doa4_random_costume_slot.h"
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers.h"
+#include "doa4_suitconv_recipe.h"
 #include "doa4_suits_bust.h"
 #include "doa4_suits_labels.h"
 #include "doa4_unlocks.h"
@@ -158,7 +163,12 @@ extern "C" {
 REX_EXTERN(__imp__sub_82373E50);
 REX_EXTERN(__imp__sub_823701F0);
 REX_EXTERN(__imp__sub_823FE870);
+REX_EXTERN(__imp__sub_823FE9D0);
 REX_EXTERN(__imp__sub_823FE150);
+REX_EXTERN(__imp__sub_82401FE0);
+REX_EXTERN(__imp__sub_82404E20);
+REX_EXTERN(__imp__sub_82791B50);
+REX_EXTERN(__imp__sub_829BB5D0);
 REX_EXTERN(__imp__sub_82455E08);
 REX_EXTERN(__imp__sub_823841D0);
 REX_EXTERN(__imp__sub_82528190);
@@ -215,6 +225,20 @@ std::atomic<int> g_force_logs{0};
 std::atomic<uint64_t> g_fur_skips{0};
 
 uint32_t Be32(uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }
+uint16_t Be16(uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint16_t>(base + a); }
+void PutBe16(uint8_t* base, uint32_t a, uint16_t v) {
+  DOA4_RB_ANNOUNCE(base + a, 2);
+  rex::memory::store_and_swap<uint16_t>(base + a, v);
+}
+void PutBe32(uint8_t* base, uint32_t a, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + a, 4);
+  rex::memory::store_and_swap<uint32_t>(base + a, v);
+}
+
+std::array<std::atomic<bool>, doa4::costumes::kLoadSlotCount> g_slot_is_preview{};
+std::array<uint64_t, doa4::costumes::kLoadSlotCount> g_slot_loaded_acc_gen{};
+std::array<bool, doa4::costumes::kLoadSlotCount> g_slot_was_dyn{};
+std::array<std::optional<std::pair<uint16_t, uint16_t>>, doa4::costumes::kLoadSlotCount> g_slot_active_dyn{};
 
 bool FurGuardOn() {
   static const bool on = [] {
@@ -269,7 +293,6 @@ const std::vector<SceneForce>& Forces() {
 }
 
 doa4::costumes::SuitCounts g_suit_counts;  // written before guest code, read after
-doa4::costumes::SuitCounts g_colour_counts;  // InstallColourCounts: the colour costumes among g_suit_counts
 std::atomic<bool> g_suit_counts_on{false};
 std::atomic<int> g_count_logs{0};
 
@@ -304,13 +327,13 @@ const char* GirlName(uint32_t character) {
 void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) {
   if (!g_suit_counts_on.load(std::memory_order_acquire) || !CountCopyOffline()) return;
   // Earn extra costumes (unlocks::EarnedExtras): the copy keeps the save's count, so the imported costumes show only once
-  // earned (the save's count reaches them, one per Story clear or award, as the game's own costumes). The colour
-  // costumes (Alpha-152's, Spartan-458's; no import or tweak adds to those two) keep the raise they had.
-  const bool earned = doa4::unlocks::EarnedExtras();
+  // earned (the save's count reaches them, one per Story clear or award, as the game's own costumes); the same for the
+  // added costumes of Alpha-152 and Spartan-458.
+  if (doa4::unlocks::EarnedExtras()) return;
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
                                [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
   const std::vector<doa4::costumes::Raised> raised =
-      doa4::costumes::RaiseCountRow(guest, row, earned ? g_colour_counts : g_suit_counts);
+      doa4::costumes::RaiseCountRow(guest, row, g_suit_counts);
   if (g_count_trace && g_count_logs.fetch_add(1, std::memory_order_relaxed) < 60) {
     REXLOG_INFO("[doa4][SUITS] count copy: {} wrote player {} row {:#x} on thread {}; {} girl(s) raised", writer, player,
                 row, rex::platform::GetCallerSystemThreadID(), raised.size());
@@ -341,13 +364,17 @@ const doa4::rpo::gate::RetailMax& RetailMaxOrNone() {
   return m ? *m : kNone;
 }
 
-// The windowed list (Task 13): switched on once in a lobby / DOA ONLINE process before guest code runs.
+// The windowed list (Task 13): switched on once before guest code runs; `g_random_slot` gates the appended RANDOM row
+// independently so Direct-IP match/record/replay processes can use the 13-row window + second-list colour picker while
+// keeping RANDOM off even when np::Online() is false.
 std::atomic<bool> g_select_window{false};
+std::atomic<bool> g_random_slot{false};
 
-// Per-character RANDOM costume slot: enabled whenever the 13-row select window drawer is installed (every normal
-// offline launch and DOA ONLINE process) and not in a legacy 0.3.8 direct-netplay match process.
+// Per-character RANDOM costume slot: enabled only when the 13-row select window was installed with random_slot == true
+// and not in a legacy direct-netplay online session.
 bool RandomCostumeSlotEnabled() {
-  return !doa4::np::Online() && g_select_window.load(std::memory_order_acquire);
+  return !doa4::np::Online() && g_select_window.load(std::memory_order_acquire) &&
+         g_random_slot.load(std::memory_order_acquire);
 }
 
 void AppendRandomRowToCountRow(std::span<uint8_t> row) {
@@ -357,10 +384,10 @@ void AppendRandomRowToCountRow(std::span<uint8_t> row) {
   }
 }
 
-void AppendRoomRandomRow(std::span<uint8_t> row, const doa4::rpo::gate::RetailSelect& select) {
+void AppendRoomRandomRow(std::span<uint8_t> row, const doa4::rpo::gate::RetailSelect& select, bool room_alpha) {
   if (!RandomCostumeSlotEnabled()) return;
   for (size_t i = 0; i < row.size(); ++i) {
-    if (i < doa4::costumes::kCharCount && doa4::rpo::gate::FixedOpen(uint8_t(i), select) && row[i] > 0) {
+    if (i < doa4::costumes::kCharCount && doa4::rpo::gate::FixedOpen(uint8_t(i), select, room_alpha) && row[i] > 0) {
       row[i] = uint8_t(doa4::random_costume_slot::ListCountWithRandom(row[i]));
     }
   }
@@ -571,12 +598,13 @@ uint8_t LiveRetailVarCount(const uint8_t* base, uint8_t character, uint8_t costu
 
 void WriteFixedGridRow(uint8_t* base, uint32_t grid, uint32_t row, const Fixed& f,
                        const doa4::rpo::catalog::Catalog* cat = nullptr) {
+  const bool room_alpha = gate::RoomAlpha152();
   DOA4_RB_ANNOUNCE(base + grid, gate::kGridBytes);
-  gate::WriteFixedGrid(std::span<uint8_t>(base + grid, gate::kGridBytes), *f.select);
+  gate::WriteFixedGrid(std::span<uint8_t>(base + grid, gate::kGridBytes), *f.select, room_alpha);
   DOA4_RB_ANNOUNCE(base + row, doa4::costumes::kCountCopyRow);
   const std::span<uint8_t> row_span(base + row, doa4::costumes::kCountCopyRow);
-  gate::WriteRoomRow(row_span, *f.select, *f.max, cat);
-  AppendRoomRandomRow(row_span, *f.select);
+  gate::WriteRoomRow(row_span, *f.select, *f.max, cat, room_alpha);
+  AppendRoomRandomRow(row_span, *f.select, room_alpha);
 }
 
 void OpenStageFlags(uint8_t* base, uint32_t slot) {
@@ -651,11 +679,13 @@ void WarnWordZero(std::atomic<bool>& warned, const char* function) {
 
 std::function<bool(uint8_t)> g_switch_writer_storage;  // written before guest code, called after
 std::atomic<bool> g_switch_writer_on{false};
+std::atomic<bool> g_offline_alpha152{true};
 
-// The 24th cell's switch: 0 in a room, 1 outside. Without a writer (Alpha-152 not applied at load) nothing at all.
+// The 24th cell's switch: follows room Alpha-152 inside a room and offline Alpha-152 outside.
 void SyncSelectSwitch(uint8_t* base, bool retail_only) {
   if (!g_switch_writer_on.load(std::memory_order_acquire)) return;
-  const uint8_t want = gate::SwitchByte(retail_only);
+  const bool room_alpha = retail_only && gate::RoomAlpha152();
+  const uint8_t want = gate::SwitchByte(retail_only, room_alpha, g_offline_alpha152.load(std::memory_order_acquire));
   if (base[doa4::suits::kSelectSwitch] == want) return;
   g_switch_writer_storage(want);
 }
@@ -759,11 +789,15 @@ void doa4::suits::InstallSuitCounts(const costumes::SuitCounts& counts) {
 
 doa4::costumes::SuitCounts doa4::suits::InstalledSuitCounts() { return g_suit_counts; }
 
-void doa4::suits::InstallColourCounts(const costumes::SuitCounts& counts) { g_colour_counts = counts; }
-
-void doa4::suits::InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer) {
+void doa4::suits::InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer, bool offline_alpha152) {
+  g_offline_alpha152.store(offline_alpha152, std::memory_order_release);
   g_switch_writer_storage = std::move(writer);
   g_switch_writer_on.store(true, std::memory_order_release);
+}
+
+bool doa4::suits::WriteSelectSwitch(uint8_t value) {
+  if (!g_switch_writer_on.load(std::memory_order_acquire)) return false;
+  return g_switch_writer_storage(value);
 }
 
 void doa4::suits::InstallRpoRemoteDimsProvider(const doa4::GuestBytes& guest) {
@@ -773,7 +807,7 @@ void doa4::suits::InstallRpoRemoteDimsProvider(const doa4::GuestBytes& guest) {
       [guest](int player, int character, int costume) -> sel::DimsQuery {
         if (!InSharedRoomSelectGuest(guest)) return {false, std::nullopt};
         const SlotOwner owner = SharedSelectSlotOwnerGuest(guest, player);
-        if (!owner.known || owner.is_local) return {false, std::nullopt};
+        if (!owner.known || owner.is_local) return {false, std::nullopt, /*by_number=*/true};
         // Remote slot in DOA ONLINE shared select: never fall back to local g_outfits.
         if (owner.peer_number != 0 && character >= 0 && character < int(cat::kCharCount) && costume >= 0 &&
             costume < 255) {
@@ -781,7 +815,8 @@ void doa4::suits::InstallRpoRemoteDimsProvider(const doa4::GuestBytes& guest) {
           if (peer_cat) {
             const cat::CatalogEntry* entry = cat::FindByCostume(*peer_cat, uint8_t(character), uint8_t(costume));
             if (entry && (entry->underwear > 1 || entry->rows > 1)) {
-              return {true, sel::Dims{int(entry->underwear), int(entry->rows), int(entry->default_row)}};
+              return {true, sel::Dims{int(entry->underwear), int(entry->rows), int(entry->default_row)},
+                      /*by_number=*/true};
             }
           }
         }
@@ -818,13 +853,16 @@ void doa4::suits::InstallLabelTable(uint32_t table, uint32_t records) {
 
 uint32_t doa4::suits::InstalledLabelTable() { return g_label_table.load(std::memory_order_acquire); }
 
-void doa4::suits::InstallSelectWindow(const doa4::labels::DigitInk* ink) {
+void doa4::suits::InstallSelectWindow(const doa4::labels::DigitInk* ink, bool random_slot) {
   if (ink) {
     g_window_ink_storage = *ink;
     g_window_ink.store(&g_window_ink_storage, std::memory_order_release);
   }
+  g_random_slot.store(random_slot, std::memory_order_release);
   g_select_window.store(true, std::memory_order_release);
 }
+
+bool doa4::suits::SelectWindowRandomSlot() { return RandomCostumeSlotEnabled(); }
 
 doa4::select_window::Mode doa4::suits::WindowMode(uint32_t pointer_word) {
   const uint32_t table = g_label_table.load(std::memory_order_acquire);
@@ -888,31 +926,32 @@ REX_HOOK_RAW(sub_82523C18) {
     return;
   }
   const bool shared = InSharedRoomSelect(base);
+  const bool room_alpha = gate::RoomAlpha152();
   const auto local_cat = LocalCatalogCopy();
   for (uint32_t p = 0; p < kSelectSlots; ++p) {
     DOA4_RB_ANNOUNCE(base + GridOf(p), gate::kGridBytes);
-    gate::WriteFixedGrid(std::span<uint8_t>(base + GridOf(p), gate::kGridBytes), *fixed.select);
+    gate::WriteFixedGrid(std::span<uint8_t>(base + GridOf(p), gate::kGridBytes), *fixed.select, room_alpha);
     OpenStageFlags(base, p);
     const std::span<uint8_t> row_span(base + RowOf(p), doa4::costumes::kCountCopyRow);
     if (shared) {
       const SlotOwner owner = SharedSelectSlotOwner(base, int(p));
       if (owner.known && owner.is_local) {
         DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);
-        gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
+        gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, room_alpha);
       } else if (owner.known && !owner.is_local) {
         const std::optional<doa4::rpo::catalog::Catalog> peer_cat =
             owner.peer_number ? doa4::rpo::live::MemberCatalogCopy(owner.peer_number) : std::nullopt;
         DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);
-        gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, peer_cat ? &*peer_cat : nullptr);
+        gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, peer_cat ? &*peer_cat : nullptr, room_alpha);
       } else {
         DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);
-        gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, nullptr);
+        gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, nullptr, room_alpha);
       }
     } else {
       DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);
-      gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
+      gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, room_alpha);
     }
-    AppendRoomRandomRow(row_span, *fixed.select);
+    AppendRoomRandomRow(row_span, *fixed.select, room_alpha);
   }
   if (line) LogParity(base, "sub_82523C18", "sync", ReadRoom(ctx, base), before);
 }
@@ -970,7 +1009,7 @@ REX_HOOK_RAW(sub_82523A38) {
   const uint64_t own = line ? gate::ParityDigest(unlocks) : 0;
   const auto local_cat = LocalCatalogCopy();
   DOA4_RB_ANNOUNCE(base + kSelectSnapshot, gate::kSnapshotBytes);
-  gate::WriteRoomSnapshot(snapshot, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
+  gate::WriteRoomSnapshot(snapshot, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, gate::RoomAlpha152());
   if (line) {
     REXLOG_INFO("[doa4][RPO] select parity: snapshot own={:016x} room={:016x} thread={}", own,
                 gate::ParityDigest(unlocks), rex::platform::GetCallerSystemThreadID());
@@ -1064,7 +1103,15 @@ REX_HOOK_RAW(sub_82523638) {
   const auto local_cat = (uint32_t(lr) == gate::kMode3RandomReturn) ? LocalCatalogCopy() : std::nullopt;
   const gate::FixedPick pick = gate::SelectStandInOrRandomPick(
       uint32_t(lr), *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, gate::HostDraw31, guest_draw);
+  uint8_t variant = 0;
   if (uint32_t(lr) == gate::kMode3RandomReturn) {
+    const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+    std::optional<doa4::random_costume_slot::PartsPolicy> policy;
+    if (const std::optional<int> first_model =
+            doa4::doa2u_select::Variant0Model(guest, int(pick.character), int(pick.costume))) {
+      policy = doa4::random_costume_slot::LocalPolicyOf(int(pick.character), *first_model);
+    }
+    variant = doa4::random_costume_slot::RollRandomCharacterVariant(policy, gate::HostDraw31);
     static std::atomic<int> s_mode3_logged{0};
     if (s_mode3_logged.fetch_add(1) < 32) {
       REXLOG_INFO("[doa4][RANDOM] mode3 fighter: charId 0x{:x} costume #{} (DOA ONLINE: host roll, thread {})",
@@ -1075,7 +1122,7 @@ REX_HOOK_RAW(sub_82523638) {
   rex::memory::store_and_swap<uint32_t>(base + costume_at, pick.costume);
   ctx.r3.u64 = pick.character;
   ctx.r4.u64 = pick.costume & 0xFF;
-  ctx.r5.u64 = 0;
+  ctx.r5.u64 = variant;
   sub_82526B78(ctx, base);
   ctx.lr = lr;
   rex::memory::store_and_swap<uint32_t>(base + model_at, ctx.r3.u32);
@@ -1126,7 +1173,8 @@ void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterCo
   if (new_char >= doa4::rpo::catalog::kCharCount) return;
   const auto local_cat = LocalCatalogCopy();
   const uint32_t raw_actual =
-      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr);
+      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr,
+                          gate::RoomAlpha152());
   const uint32_t list_count = qp::PickerCountWithRandom(raw_actual);
   const uint32_t actual_count = rcs::ActualCountFromList(list_count);
   rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, list_count);
@@ -1209,7 +1257,7 @@ REX_HOOK_RAW(sub_82527210) {
   SyncSelectSwitch(base, true);
   __imp__sub_82527210(ctx, base);
   DOA4_RB_ANNOUNCE(base + kSelectGrids, gate::kGridBytes);
-  gate::WriteFixedGrid(std::span<uint8_t>(base + kSelectGrids, gate::kGridBytes), *fixed.select);
+  gate::WriteFixedGrid(std::span<uint8_t>(base + kSelectGrids, gate::kGridBytes), *fixed.select, gate::RoomAlpha152());
 }
 
 // In-room quick picker modal loop entry (sub_8253A8D8, recomp.20.cpp:9856): resets DOA2U/window state on entry & exit.
@@ -1259,12 +1307,66 @@ REX_HOOK_RAW(sub_82539538) {
   }
 }
 
+// Returns a bitmask of variant rows of (character, costume) currently committed by any player/slot across both teams
+// for a mirror-variant DOAX2 swimsuit (bit r = row r taken, 0 <= r < rows). Uncommitted slots hold 0xFF and RANDOM
+// holds 0xFE, so matching costume (< 254) matches only actively locked-in fighters across VS, Sparring, Tag, Team
+// Battle, and Online shared select; backing out with B clears kCommittedCostumes to 0xFF immediately.
+extern "C" uint32_t doa4_taken_mirror_rows(const uint8_t* base, uint32_t select_struct, int character, int costume,
+                                           int underwear, int rows) {
+  namespace sel = doa4::doa2u_select;
+  if (sel::PlayerIndex(select_struct) < 0 || character < 0 || character >= int(doa4::costumes::kCharCount) ||
+      costume < 0 || costume >= 254 || rows <= 1) {
+    return 0u;
+  }
+  const int u = underwear > 1 ? underwear : 1;
+  uint32_t mask = 0u;
+  for (uint32_t off = 0u; off < 30u; ++off) {
+    if (base[kCommittedCharacters + off] == uint8_t(character) &&
+        base[kCommittedCostumes + off] == uint8_t(costume)) {
+      const int var = int(base[kCommittedVariants + off]);
+      const int row = var / u;
+      if (row >= 0 && row < rows && row < 32) mask |= (1u << uint32_t(row));
+    }
+  }
+  return mask;
+}
+
+uint32_t QuickPickerTakenMirrorRows(const uint8_t* base, uint32_t character, uint32_t costume,
+                                    const doa4::doa2u_select::Dims* dims) {
+  if (!dims || !dims->mirror_variants || dims->rows <= 1 || character >= doa4::costumes::kCharCount ||
+      costume >= 254u) {
+    return 0u;
+  }
+  const uint32_t opp_slot = base[kRoomBase + kRoomSwapOffset] != 0u ? 1u : 0u;
+  const uint8_t opp_char = base[kRoomBase + kRoomActiveFightersOffset + 2u * opp_slot];
+  const uint8_t opp_model = base[kRoomBase + kRoomActiveFightersOffset + 2u * opp_slot + 1u];
+  if (opp_char != uint8_t(character) || opp_model == 0xFFu) return 0u;
+  const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+  const doa4::costume_lists::Tables t = doa4::costume_lists::Read(guest, character);
+  if (costume >= t.maximum || t.list == 0u || t.variants == 0u) return 0u;
+  uint32_t idx = 0u;
+  for (uint32_t c = 0u; c < costume; ++c) idx += guest.Read(t.variants + c);
+  const uint32_t vcount = guest.Read(t.variants + costume);
+  const int u = dims->underwear > 1 ? dims->underwear : 1;
+  uint32_t mask = 0u;
+  for (uint32_t v = 0u; v < vcount && idx + v < t.length; ++v) {
+    if (guest.Read(t.list + idx + v) == opp_model) {
+      const int row = int(v) / u;
+      if (row >= 0 && row < dims->rows && row < 32) mask |= (1u << uint32_t(row));
+    }
+  }
+  return mask;
+}
+
 // In-room quick picker duplicate check (sub_8253A6C0, recomp.20.cpp:9556): while browsing costumes in state 3,
-// never treat the appended RANDOM cursor as a duplicate of the opponent's active costume (even if the opponent's
-// resolved costume index numerically equals list_count - 1).
+// 1) never treat the appended RANDOM cursor as a duplicate of the opponent's active costume (even if the opponent's
+//    resolved costume index numerically equals list_count - 1);
+// 2) for DOAX2 swimsuits with multiple colour variants (mirror_variants), allow selecting the same costume slot as
+//    long as at least one colour variant remains untaken by the opponent.
 REX_HOOK_RAW(sub_8253A6C0) {
   namespace qp = doa4::quick_picker;
   namespace rcs = doa4::random_costume_slot;
+  namespace sel = doa4::doa2u_select;
   if (FixedIf(gate::InRoom())) {
     const uint32_t picker = ctx.r3.u32;
     const uint32_t cos_ptr = ctx.r5.u32;
@@ -1274,6 +1376,16 @@ REX_HOOK_RAW(sub_8253A6C0) {
       if (rcs::IsRandomCursor(cand, list_count)) {
         ctx.r3.u64 = 0;
         return;
+      }
+      const uint32_t ch = Be32Bytes(base, picker + qp::kCharOffset);
+      if (ch < doa4::costumes::kCharCount) {
+        const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+        const sel::Dims* dims = sel::DimsAt(guest, int(ch), int(cand));
+        if (dims && dims->mirror_variants && dims->rows > 1) {
+          const uint32_t taken = QuickPickerTakenMirrorRows(base, ch, cand, dims);
+          ctx.r3.u64 = sel::AllRowsTaken(dims->rows, taken) ? 1u : 0u;
+          return;
+        }
       }
     }
   }
@@ -1323,11 +1435,12 @@ REX_HOOK_RAW(sub_825399A8) {
     rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);
   };
 
+  const uint32_t cursor_taken = QuickPickerTakenMirrorRows(base, character, costume, cursor_dims);
   const sel::SelectStep step = qp::HandleCostumeInput(
       g_qp_state, int(character), int(costume), cursor_dims, pressed,
       [&] { return qp::CostumeDirectionStep(held, dir_repeat) != 0; },
       [&] { __imp__sub_825399A8(ctx, base); },
-      [&] { PlayQuickPickerSound(ctx, base, sel::kConfirmSound); });
+      [&] { PlayQuickPickerSound(ctx, base, sel::kConfirmSound); }, cursor_taken);
 
   if (step == sel::SelectStep::kOpened) {
     run_draw_only();
@@ -1337,6 +1450,8 @@ REX_HOOK_RAW(sub_825399A8) {
     const sel::Dims* open_dims =
         character < doa4::rpo::catalog::kCharCount ? sel::DimsAt(guest, int(character), g_qp_state.doa2u.costume)
                                                    : nullptr;
+    const uint32_t open_taken =
+        QuickPickerTakenMirrorRows(base, character, uint32_t(g_qp_state.doa2u.costume), open_dims);
     const int list_step = qp::ListDirectionStep(held, dir_repeat);
     qp::HandleOpenListInput(
         g_qp_state, list_step, pressed, open_dims,
@@ -1346,7 +1461,8 @@ REX_HOOK_RAW(sub_825399A8) {
           rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(folded_variant));
           rex::memory::store_and_swap<uint32_t>(base + picker + qp::kPrevCostumeOffset, costume);
           rex::memory::store_and_swap<uint32_t>(base + picker + qp::kStateOffset, 4u);
-        });
+        },
+        open_taken);
     run_draw_only();
     return;
   }
@@ -1452,7 +1568,17 @@ REX_HOOK_RAW(sub_8253A590) {
     costume = (costume + 1u) % count;
   }
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
-  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, 0u);
+  uint8_t variant = 0;
+  {
+    const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+    std::optional<doa4::random_costume_slot::PartsPolicy> policy;
+    if (const std::optional<int> first_model =
+            doa4::doa2u_select::Variant0Model(guest, int(pick.character), int(costume))) {
+      policy = doa4::random_costume_slot::LocalPolicyOf(int(pick.character), *first_model);
+    }
+    variant = doa4::random_costume_slot::RollRandomCharacterVariant(policy, gate::HostDraw31);
+  }
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(variant));
   DOA4_RB_ANNOUNCE(base + picker + qp::kRandomFlagOffset, 1);
   base[picker + qp::kRandomFlagOffset] = 1u;
 }
@@ -1502,6 +1628,10 @@ REX_HOOK_RAW(sub_8253A160) {
 
 // The commit's line (doa4_doa2u_hooks.cpp, the hook on sub_82525848, first thing on every path): what every slot holds
 // when a pick is committed. `player`: the select struct's index, -1 when it has none.
+extern "C" bool doa4_rpo_acc_blocked() {
+  return doa4::rpo::gate::InRoom() || doa4::rpo::gate::RetailOnly();
+}
+
 extern "C" void doa4_rpo_commit_line(uint8_t* base, int player) {
   if (!FixedIf(gate::InRoom())) return;
   static std::atomic<int> lines{0};
@@ -1638,8 +1768,18 @@ extern "C" bool doa4_costume_filter_costume_confirmed_by_opponent(PPCContext& ct
                                                                   uint8_t costume) {
   namespace cf = doa4::costume_filter;
   namespace rcs = doa4::random_costume_slot;
+  namespace sel = doa4::doa2u_select;
   if (player < 0 || player >= cf::kPlayers || character < 0 || character >= int(doa4::costumes::kCharCount)) {
     return false;
+  }
+  // A swimsuit judged by its colours is only blocked once every colour is taken, as in sub_825267D0.
+  if (sel::AnyOutfitsOrRemote()) {
+    const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+    const std::optional<sel::Dims> dims = sel::DimsForPlayer(guest, player, character, int(costume));
+    if (sel::JudgedByColour(dims)) {
+      return sel::AllRowsTaken(dims->rows, doa4_taken_mirror_rows(base, select_struct, character, int(costume),
+                                                                  dims->underwear, dims->rows));
+    }
   }
   const uint32_t list_count = SelectStructListCount(base, select_struct, uint32_t(character));
   const uint32_t actual_count = RandomCostumeSlotEnabled() ? rcs::ActualCountFromList(list_count) : list_count;
@@ -1904,24 +2044,41 @@ REX_HOOK_RAW(sub_82522F88) {
 }
 
 // Costume duplicate check during character select (sub_825267D0, recomp.19.cpp:38864, called by sub_825265E0):
-// 1) A candidate on the RANDOM row is never a duplicate (allows mirror-match RANDOM vs RANDOM, and prevents infinite
+// 1) For DOAX2 swimsuits with multiple colour variants (dims->mirror_variants && rows > 1), allow opposing teams to
+//    select the same COS. slot as long as at least one colour variant remains untaken; return 1 only when all R
+//    colour variants are already committed by the opposing team. Retail costumes and DOA2U outfits stay unchanged.
+// 2) A candidate on the RANDOM row is never a duplicate (allows mirror-match RANDOM vs RANDOM, and prevents infinite
 //    skipping on a 1-costume character when the opponent already picked COS. 1).
-// 2) An opposing player hovering or confirmed on RANDOM holds (other_list_count - 1) in other_s[112 + other_ch], which
+// 3) An opposing player hovering or confirmed on RANDOM holds (other_list_count - 1) in other_s[112 + other_ch], which
 //    in mixed-catalog DOA ONLINE shared select can numerically equal a peer's real costume index: mask opposing RANDOM
 //    cursors to 0xFF across __imp__sub_825267D0 and restore unconditionally afterward.
 REX_HOOK_RAW(sub_825267D0) {
   namespace rcs = doa4::random_costume_slot;
   namespace sel = doa4::doa2u_select;
-  if (!RandomCostumeSlotEnabled()) {
-    __imp__sub_825267D0(ctx, base);
-    return;
-  }
   const uint32_t s = ctx.r3.u32;
   const uint32_t cand = ctx.r4.u32 & 0xFFu;
-  const uint8_t ch = base[s + sel::kCharacterOffset];
-  if (ch < doa4::costumes::kCharCount && rcs::IsRandomCursor(cand, SelectStructListCount(base, s, ch))) {
+  const int player = sel::PlayerIndex(s);
+  uint8_t ch = base[s + sel::kCharacterOffset];
+  const uint32_t grid = Be32Bytes(base, s + 68u);
+  const uint8_t cell = base[s + 28u];
+  if (grid != 0u && cell < 24u && Be32Bytes(base, grid + uint32_t(cell) * 40u + 36u) == 3u) {
+    ch = base[grid + uint32_t(cell) * 40u];
+  }
+  const bool random_on = RandomCostumeSlotEnabled();
+  const bool cand_is_random =
+      random_on && ch < doa4::costumes::kCharCount && rcs::IsRandomCursor(cand, SelectStructListCount(base, s, ch));
+  if (cand_is_random) {
     ctx.r3.u64 = 0;
     return;
+  }
+  if (player >= 0 && ch < doa4::costumes::kCharCount && sel::AnyOutfitsOrRemote()) {
+    const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+    const std::optional<sel::Dims> dims = sel::DimsForPlayer(guest, player, int(ch), int(cand));
+    if (sel::JudgedByColour(dims)) {
+      const uint32_t taken = doa4_taken_mirror_rows(base, s, int(ch), int(cand), dims->underwear, dims->rows);
+      ctx.r3.u64 = sel::AllRowsTaken(dims->rows, taken) ? 1u : 0u;
+      return;
+    }
   }
   if (ch < doa4::costumes::kCharCount) {
     const uint32_t local_actual = rcs::ActualCountFromList(SelectStructListCount(base, s, ch));
@@ -1930,6 +2087,10 @@ REX_HOOK_RAW(sub_825267D0) {
       ctx.r3.u64 = 1;
       return;
     }
+  }
+  if (!random_on) {
+    __imp__sub_825267D0(ctx, base);
+    return;
   }
   struct SavedCursor {
     uint32_t addr = 0;
@@ -2521,7 +2682,18 @@ REX_HOOK_RAW(sub_82526B78) {
   const uint8_t character = uint8_t(ctx.r3.u32 & 0xFFu);
   // sub_82523120 loads costume (r4) and variant (r5) via extsb (recomp.19.cpp:31075, 31083): mask to 8 bits so
   // costumes 128..254 are never sign-extended past 255 and OOB 0xFF stays cleanly identifiable.
-  const uint32_t costume = ctx.r4.u32 & 0xFFu, variant = ctx.r5.u32 & 0xFFu;
+  const uint32_t costume = ctx.r4.u32 & 0xFFu;
+  uint32_t variant = ctx.r5.u32 & 0xFFu;
+  const auto roll_rng = [&]() -> uint32_t {
+    if (gate::RetailOnly()) return gate::HostDraw31();
+    const PPCContext saved = ctx;
+    const unsigned csr = _mm_getcsr();
+    sub_824061A0(ctx, base);
+    const uint32_t v = ctx.r3.u32 & 0x7FFFFFFFu;
+    ctx = saved;
+    _mm_setcsr(csr);
+    return v;
+  };
   int slot = -1;
   int wire_slot = -1;
   bool is_remote = false;
@@ -2548,10 +2720,23 @@ REX_HOOK_RAW(sub_82526B78) {
       if (owner.known && !owner.is_local) {
         is_remote = true;
         const auto local_idx = doa4::rpo::live::LocalCatalogIndex();
+        const std::optional<cat::Catalog> peer_cat =
+            owner.peer_number ? doa4::rpo::live::MemberCatalogCopy(owner.peer_number) : std::nullopt;
+        if (rcs::IsRandomCharacterLookupSite(lr) && character < doa4::costumes::kCharCount && costume < 255u) {
+          std::optional<rcs::PartsPolicy> policy;
+          if (peer_cat) {
+            if (const cat::CatalogEntry* entry = cat::FindByCostume(*peer_cat, character, uint8_t(costume))) {
+              if (entry->rows > 1 || entry->underwear > 1) {
+                policy = rcs::PolicyFromRemoteCatalogEntry(character, entry->underwear, entry->rows, entry->default_row);
+              }
+            }
+          }
+          const uint8_t rolled_var = rcs::RollRandomCharacterVariant(policy, roll_rng);
+          variant = rolled_var;
+          ctx.r5.u64 = rolled_var;
+        }
         if (local_idx && costume < 255u) {
           const uint8_t safe_variant = variant < 255u ? uint8_t(variant) : uint8_t(0);
-          const std::optional<cat::Catalog> peer_cat =
-              owner.peer_number ? doa4::rpo::live::MemberCatalogCopy(owner.peer_number) : std::nullopt;
           const std::optional<cat::ResolvedPick> resolved = cat::ResolveRemoteCostume(
               *local_idx, peer_cat ? &*peer_cat : nullptr, character, uint8_t(costume), safe_variant);
           if (resolved) {
@@ -2569,6 +2754,16 @@ REX_HOOK_RAW(sub_82526B78) {
         }
       }
     }
+  }
+  if (!is_remote && rcs::IsRandomCharacterLookupSite(lr) && character < doa4::costumes::kCharCount && costume < 255u) {
+    const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+    std::optional<rcs::PartsPolicy> policy;
+    if (const std::optional<int> first_model = sel::Variant0Model(guest, int(character), int(costume))) {
+      policy = rcs::LocalPolicyOf(int(character), *first_model);
+    }
+    const uint8_t rolled_var = rcs::RollRandomCharacterVariant(policy, roll_rng);
+    variant = rolled_var;
+    ctx.r5.u64 = rolled_var;
   }
   if (lr == 0x825231DCu) {
     ctx.r4.u64 = costume;
@@ -2591,7 +2786,174 @@ REX_HOOK_RAW(sub_82526B78) {
   }
 }
 
+// Bump the 4-slot .tpr arena allocated by sub_82404E20 from 4 x 0x1400000 (80 MiB) to
+// 4 x 0x1800000 (96 MiB) when the accessory runtime is active, giving every slot >= +0x280000 headroom.
+REX_HOOK_RAW(sub_82791B50) {
+  if (doa4::acc::RuntimeLoaded() && ctx.lr == 0x82404E5Cu && ctx.r3.u32 == 0x05000000u) {
+    ctx.r3.u64 = 4ull * doa4::acc::kDynamicSlotMaxTpr;
+  }
+  __imp__sub_82791B50(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82404E20) {
+  __imp__sub_82404E20(ctx, base);
+  if (doa4::acc::RuntimeLoaded()) {
+    constexpr uint32_t kArenaTableBase = 0x83035D50u;
+    const uint32_t slot0_ptr = Be32(base, kArenaTableBase + 20u);
+    if (slot0_ptr != 0u) {
+      const uint32_t stride = static_cast<uint32_t>(doa4::acc::kDynamicSlotMaxTpr);
+      for (uint32_t i = 0; i < doa4::costumes::kLoadSlotCount; ++i) {
+        PutBe32(base, kArenaTableBase + 20u + 56u * i, slot0_ptr + i * stride);
+      }
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_82401FE0) {
+  // sub_823FE150 (loc_823FE580, lr == 0x823FE5A0) computes the head-part .tpr read cap as
+  // hardcoded 0x1400000 - split_tpr. When the accessory runtime enlarges each slot to
+  // kDynamicSlotMaxTpr (0x1800000), add the extra +0x400000 slot room so split-head girls
+  // with enlarged body budgets still have full room for their retail head .tpr parts.
+  if (doa4::acc::RuntimeLoaded() && ctx.lr == 0x823FE5A0u) {
+    ctx.r6.u64 += (doa4::acc::kDynamicSlotMaxTpr - 0x1400000u);
+  }
+  __imp__sub_82401FE0(ctx, base);
+}
+
+// Keep CRI AFS lookup outputs synchronized with live DynamicMemorySource byte lengths and fixed
+// overlay offsets so dynamically spliced .tpr/.cat swaps never read truncated or shifted data.
+REX_HOOK_RAW(sub_829BB5D0) {
+  const uint32_t ptid = ctx.r3.u32;
+  const uint32_t entry = ctx.r4.u32;
+  const uint32_t out_off_ea = ctx.r7.u32;
+  const uint32_t out_sec_ea = ctx.r8.u32;
+  const uint32_t out_sz_ea = ctx.r9.u32;
+  __imp__sub_829BB5D0(ctx, base);
+  uint64_t dyn_off = 0;
+  uint64_t dyn_sz = 0;
+  // Not gated on the Extras toggle or a DOA ONLINE room: only a load that began with a dynamic pair asks for these
+  // entries, and it must see their true sizes to its end even when accessories are switched off half-way.
+  if (ctx.r3.s32 >= 0 && ptid <= 0xFFu &&
+      doa4::acc::TryGetDynamicEntryInfo(static_cast<uint8_t>(ptid), entry, &dyn_off, &dyn_sz)) {
+    const uint32_t ptinfo_ea = Be32(base, 0x835974A0u + 4u * ptid);
+    const uint32_t base_sector = ptinfo_ea != 0u ? Be32(base, ptinfo_ea + 276u) : 0u;
+    const uint32_t sz32 = static_cast<uint32_t>(dyn_sz);
+    const uint32_t sectors = (sz32 + 2047u) / 2048u;
+    const uint32_t off_sectors = base_sector + static_cast<uint32_t>(dyn_off / 2048ull);
+    if (out_off_ea != 0u) PutBe32(base, out_off_ea, off_sectors);
+    if (out_sec_ea != 0u) PutBe32(base, out_sec_ea, sectors);
+    if (out_sz_ea != 0u) PutBe32(base, out_sz_ea, sz32);
+  }
+}
+
+REX_HOOK_RAW(sub_823FE9D0) {
+  const uint32_t slot = ctx.r3.u32 & 0xFFu;
+  const uint8_t req_char = static_cast<uint8_t>(ctx.r4.u32 & 0xFFu);
+  const uint8_t req_model = static_cast<uint8_t>(ctx.r5.u32 & 0xFFu);
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  const uint32_t r31_val = ctx.r31.u32;
+  const uint32_t r28_val = ctx.r28.u32;
+  __imp__sub_823FE9D0(ctx, base);
+  if (ctx.r3.u32 == 0u || slot >= doa4::costumes::kLoadSlotCount || !doa4::acc::RuntimeLoaded()) {
+    return;
+  }
+  const bool room_blocked = doa4_rpo_acc_blocked() || !doa4::acc::AccessoriesEnabled();
+  if (lr == 0x823E47B4u) {
+    // sub_823E4748 Pass 1: trying to reuse load slot `slot` for fight-plan fighter `fighter_idx`.
+    int fighter_idx = -1;
+    constexpr uint32_t kFightPlanRowBase = 0x830AD08Cu + 3u;
+    if (r31_val >= kFightPlanRowBase) {
+      const uint32_t delta = r31_val - kFightPlanRowBase;
+      if ((delta % 12u) == 0u && (delta / 12u) < doa4::costumes::kLoadSlotCount) {
+        fighter_idx = static_cast<int>(delta / 12u);
+      }
+    }
+    if (fighter_idx < 0) {
+      const uint32_t rem = r28_val & 0xFFu;
+      if (rem >= 1u && rem <= doa4::costumes::kLoadSlotCount) {
+        fighter_idx = static_cast<int>(doa4::costumes::kLoadSlotCount - rem);
+      }
+    }
+    uint16_t base_tpr = 0u, base_cat = 0u;
+    if (req_char < doa4::costumes::kCharCount && req_model != 0xFFu) {
+      const uint32_t ptr = Be32(base, doa4::costumes::kModelTable + 8u * req_char + 4u);
+      if (ptr != 0u) {
+        base_tpr = Be16(base, ptr + 8u * req_model);
+        base_cat = Be16(base, ptr + 8u * req_model + 2u);
+      }
+    }
+    const bool reject = room_blocked
+        ? doa4::acc::GuestSlotHasAccessories(int(slot))
+        : (req_model != 0xFFu &&
+           doa4::acc::SlotNeedsReloadFor(int(slot), /*is_preview=*/false, fighter_idx, req_char,
+                                         doa4::acc::MatchFallbackMode::kNone, base_tpr, base_cat));
+    if (reject) {
+      REXLOG_INFO("[doa4][ACC] sub_823FE9D0 rejecting stale slot {} for fighter {} char={:#x} model={}",
+                  slot, fighter_idx, req_char, req_model);
+      ctx.r3.u64 = 0u;
+    }
+  } else if (lr == 0x823FEF3Cu) {
+    // sub_823FEF10 generic free-slot reuse (CPU / unowned): never reuse an accessorized slot.
+    if (doa4::acc::GuestSlotHasAccessories(int(slot))) {
+      REXLOG_INFO("[doa4][ACC] sub_823FE9D0 rejecting accessorized slot {} for generic loader char={:#x}",
+                  slot, req_char);
+      ctx.r3.u64 = 0u;
+    }
+  }
+}
+
 REX_HOOK_RAW(sub_823FE870) {
+  const uint32_t req_slot = ctx.r3.u32 & 0xFFu;
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  // 0x8252B408 (sub_8252B408) is the character-select preview caller; all others are match loads.
+  const bool is_preview = (lr == 0x8252B408u);
+  int fighter_hint = -1;
+  doa4::acc::MatchFallbackMode fallback_mode = doa4::acc::MatchFallbackMode::kNone;
+  if (!is_preview) {
+    if (lr == 0x823EFA94u) {
+      if (ctx.r31.u32 < doa4::costumes::kLoadSlotCount) {
+        fighter_hint = static_cast<int>(ctx.r31.u32);
+      } else {
+        fallback_mode = doa4::acc::MatchFallbackMode::kNone;
+      }
+    } else if (lr == 0x823E485Cu) {
+      constexpr uint32_t kFightPlanRowBase = 0x830AD08Cu + 3u;
+      const uint32_t ptr30 = ctx.r30.u32;
+      if (ptr30 >= kFightPlanRowBase) {
+        const uint32_t delta = ptr30 - kFightPlanRowBase;
+        if ((delta % 12u) == 0u && (delta / 12u) < doa4::costumes::kLoadSlotCount) {
+          fighter_hint = static_cast<int>(delta / 12u);
+        }
+      }
+      if (fighter_hint < 0) {
+        const uint32_t rem = ctx.r29.u32 & 0xFFu;
+        if (rem >= 1u && rem <= doa4::costumes::kLoadSlotCount) {
+          fighter_hint = static_cast<int>(doa4::costumes::kLoadSlotCount - rem);
+        } else {
+          fallback_mode = doa4::acc::MatchFallbackMode::kNone;
+        }
+      }
+    } else if (lr == 0x823EEAD0u) {
+      fallback_mode = doa4::acc::MatchFallbackMode::kTeamParity;
+    } else {
+      // Covers 0x823FEFD0 (sub_823FEF10 generic free-slot loader) and any other unmapped caller.
+      // Never borrow another fighter/team's AccessorySelection for unowned or CPU slots.
+      fallback_mode = doa4::acc::MatchFallbackMode::kNone;
+    }
+  }
+  const auto read_slot_snaps = [&]() {
+    std::array<doa4::acc::LoadSlotSnap, doa4::costumes::kLoadSlotCount> snaps{};
+    for (uint32_t s = 0; s < doa4::costumes::kLoadSlotCount; ++s) {
+      const uint32_t row = doa4::costumes::kLoadSlots + s * doa4::costumes::kLoadSlotBytes;
+      snaps[s] = doa4::acc::LoadSlotSnap{base[row + 0u], base[row + 2u], base[row + 3u],
+                                         base[row + 4u]};
+    }
+    return snaps;
+  };
+  const auto pre_snaps = read_slot_snaps();
+  if (req_slot < doa4::costumes::kLoadSlotCount) {
+    g_slot_is_preview[req_slot].store(is_preview, std::memory_order_release);
+  }
   if (g_force_on.load(std::memory_order_acquire)) {  // DOA4_LIBRARY_TEST_FORCE, a lobby process only
     const uint32_t character = ctx.r4.u32 & 0xFF, asked = ctx.r5.u32 & 0xFF;
     const uint32_t to = character < doa4::costumes::kCharCount ? g_force_storage[character] : 255u;
@@ -2636,7 +2998,58 @@ REX_HOOK_RAW(sub_823FE870) {
       }
     }
   }
+  const uint8_t req_char = static_cast<uint8_t>(ctx.r4.u32 & 0xFFu);
+  const uint8_t req_model = static_cast<uint8_t>(ctx.r5.u32 & 0xFFu);
+  const bool room_blocked = doa4_rpo_acc_blocked() || !doa4::acc::AccessoriesEnabled();
+  if (room_blocked && doa4::acc::RuntimeLoaded()) {
+    doa4::acc::ClearAllSelections();
+  }
+  uint16_t req_base_tpr = 0u, req_base_cat = 0u;
+  if (req_char < doa4::costumes::kCharCount && req_model != 0xFFu) {
+    const uint32_t ptr = Be32(base, doa4::costumes::kModelTable + 8u * req_char + 4u);
+    if (ptr != 0u) {
+      req_base_tpr = Be16(base, ptr + 8u * req_model);
+      req_base_cat = Be16(base, ptr + 8u * req_model + 2u);
+    }
+  }
+  const uint8_t pred_slot = doa4::acc::PredictChosenLoadSlot(req_slot, pre_snaps);
+  if (pred_slot < doa4::costumes::kLoadSlotCount && doa4::acc::RuntimeLoaded() &&
+      req_char < doa4::costumes::kCharCount && req_model != 0xFFu) {
+    const uint32_t pred_row = doa4::costumes::kLoadSlots + pred_slot * doa4::costumes::kLoadSlotBytes;
+    const bool same_char_model = (base[pred_row + 3u] == req_char && base[pred_row + 4u] == req_model);
+    const bool need_reload = room_blocked
+        ? doa4::acc::GuestSlotHasAccessories(int(pred_slot))
+        : doa4::acc::SlotNeedsReloadFor(int(pred_slot), is_preview, fighter_hint, req_char,
+                                        fallback_mode, req_base_tpr, req_base_cat);
+    if (same_char_model && need_reload) {
+      // Bypass sub_823FE870's (row[3]==char && row[4]==model) early-return so sub_823FE150 reloads
+      // the newly spliced (or cleared) costume into this load slot.
+      DOA4_RB_ANNOUNCE(base + pred_row + 3u, 2);
+      base[pred_row + 3u] = 0xFFu;
+      base[pred_row + 4u] = 0xFFu;
+      doa4::acc::InvalidateGuestLoadedSlot(int(pred_slot));
+      REXLOG_INFO("[doa4][ACC] sub_823FE870 forcing reload on slot {} ({}) char={:#x} model={} base=({},{})",
+                  pred_slot, is_preview ? "preview" : "match", req_char, req_model, req_base_tpr, req_base_cat);
+    }
+  }
   __imp__sub_823FE870(ctx, base);
+  const auto post_snaps = read_slot_snaps();
+  const uint8_t chosen_slot =
+      (req_slot < doa4::costumes::kLoadSlotCount)
+          ? static_cast<uint8_t>(req_slot)
+          : doa4::acc::DetectChosenLoadSlot(req_slot, pre_snaps, post_snaps);
+  if (chosen_slot < doa4::costumes::kLoadSlotCount) {
+    g_slot_is_preview[chosen_slot].store(is_preview, std::memory_order_release);
+    if (!is_preview && !room_blocked && doa4::acc::RuntimeLoaded()) {
+      doa4::acc::BindMatchLoadSlot(static_cast<int>(chosen_slot), fighter_hint, req_char,
+                                   fallback_mode);
+    }
+    if (doa4::acc::RuntimeLoaded() && post_snaps[chosen_slot].status == 0u &&
+        req_char < doa4::costumes::kCharCount && req_model != 0xFFu) {
+      doa4::acc::RecordGuestSlotPending(int(chosen_slot), is_preview, fighter_hint, req_char,
+                                        fallback_mode, req_base_tpr, req_base_cat, room_blocked);
+    }
+  }
 }
 
 // sub_823FE150(slot r3): the loader's tick, once per slot per frame, from sub_823FBE18 on the update thread. In a mixed session this is the one
@@ -2676,7 +3089,107 @@ REX_HOOK_RAW(sub_823FE150) {
                   base[doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes + 4]);
     }
   }
+  const uint32_t row = doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes;
+  const uint8_t status_before = base[row];
+  const uint8_t ch = base[row + 3u];
+  const uint8_t mdl = base[row + 4u];
+  uint32_t patch_record_addr = 0u;
+  uint16_t saved_tpr = 0u, saved_cat = 0u;
+  const auto record_addr_for = [&](uint8_t c, uint8_t m) -> uint32_t {
+    if (c >= doa4::costumes::kCharCount) return 0u;
+    const uint32_t ptr = Be32(base, doa4::costumes::kModelTable + 8u * c + 4u);
+    return ptr ? ptr + 8u * m : 0u;
+  };
+  // Whether accessories may be worn is decided once, when a load starts (status 0). A load that started with a dynamic
+  // pair keeps it to its end: its states 5, 6 and 9 wait for the files the model record named when the reads were
+  // queued, so taking the pair away half-way (accessories switched off, a DOA ONLINE room entered) would leave the load
+  // waiting for ever.
+  const bool room_blocked = doa4_rpo_acc_blocked() || !doa4::acc::AccessoriesEnabled();
+  const doa4::acc::PairStep pair_step = doa4::acc::PairStepFor(status_before);
+  if (pair_step == doa4::acc::PairStep::kDecide) {
+    g_slot_active_dyn[slot].reset();
+    if (room_blocked) {
+      if (doa4::acc::RuntimeLoaded()) {
+        doa4::acc::ClearAllSelections();
+        const uint32_t rec_addr = record_addr_for(ch, mdl);
+        const uint16_t base_tpr = rec_addr ? Be16(base, rec_addr) : 0u;
+        const uint16_t base_cat = rec_addr ? Be16(base, rec_addr + 2u) : 0u;
+        doa4::acc::RecordGuestSlotBare(int(slot), ch, base_tpr, base_cat);
+      }
+      if (g_slot_was_dyn[slot]) {
+        PutBe32(base, row + doa4::costumes::kLoadSlotPrevious, 0u);
+      }
+      g_slot_loaded_acc_gen[slot] = 0u;
+      g_slot_was_dyn[slot] = false;
+    } else if (doa4::acc::RuntimeLoaded()) {
+      const uint32_t rec_addr = record_addr_for(ch, mdl);
+      const bool is_preview = g_slot_is_preview[slot].load(std::memory_order_acquire);
+      if (rec_addr != 0u) {
+        const uint16_t base_tpr = Be16(base, rec_addr);
+        const uint16_t base_cat = Be16(base, rec_addr + 2u);
+        g_slot_active_dyn[slot] = doa4::acc::ResolveDynamicPair(int(slot), is_preview, base_tpr, base_cat);
+        if (g_slot_active_dyn[slot].has_value()) {
+          REXLOG_INFO("[doa4][ACC] slot {} ({}) char={:#x} model={} base=({},{}) -> dyn=({},{})",
+                      slot, is_preview ? "preview" : "match", ch, mdl, base_tpr, base_cat,
+                      g_slot_active_dyn[slot]->first, g_slot_active_dyn[slot]->second);
+        } else {
+          const std::string err = doa4::acc::LastResolveError();
+          if (!err.empty()) {
+            REXLOG_WARN("[doa4][ACC] slot {} ({}) char={:#x} model={} base=({},{}) resolve failed: {}",
+                        slot, is_preview ? "preview" : "match", ch, mdl, base_tpr, base_cat, err);
+          }
+        }
+      } else {
+        doa4::acc::RecordGuestSlotBare(int(slot), ch, 0u, 0u);
+      }
+      const uint64_t new_gen = doa4::acc::SlotGeneration(int(slot), is_preview);
+      const bool is_dyn = g_slot_active_dyn[slot].has_value();
+      if (new_gen != g_slot_loaded_acc_gen[slot] || is_dyn != g_slot_was_dyn[slot]) {
+        PutBe32(base, row + doa4::costumes::kLoadSlotPrevious, 0u);
+      }
+      g_slot_loaded_acc_gen[slot] = new_gen;
+      g_slot_was_dyn[slot] = is_dyn;
+    }
+  } else if (pair_step == doa4::acc::PairStep::kDrop) {
+    g_slot_active_dyn[slot].reset();
+  }
+  if (g_slot_active_dyn[slot].has_value()) {
+    patch_record_addr = record_addr_for(ch, mdl);
+    if (patch_record_addr != 0u) {
+      saved_tpr = Be16(base, patch_record_addr);
+      saved_cat = Be16(base, patch_record_addr + 2u);
+      PutBe16(base, patch_record_addr, g_slot_active_dyn[slot]->first);
+      PutBe16(base, patch_record_addr + 2u, g_slot_active_dyn[slot]->second);
+    }
+  }
   __imp__sub_823FE150(ctx, base);
+  if (patch_record_addr != 0u) {
+    PutBe16(base, patch_record_addr, saved_tpr);
+    PutBe16(base, patch_record_addr + 2u, saved_cat);
+  }
+  if (!room_blocked && status_before == 0u && base[row] == 1u && doa4::acc::RuntimeLoaded()) {
+    const uint32_t split_tpr =
+        (ch < doa4::costumes::kCharCount) ? Be32(base, doa4::costumes::kSplitTable + 8u * ch) : 0u;
+    if (split_tpr != 0u) {
+      // Split-head character: set body cap (and head load offset) to at least girl->budget_tpr
+      // so expanded-VBUF spliced bodies never truncate or collide with the head part at
+      // slot_ptr + row[8] (head read cap is bumped to 0x1800000 - row[8] in sub_82401FE0).
+      uint32_t body_cap = split_tpr;
+      for (const doa4::suitconv::GirlRecipe& g : doa4::suitconv::Girls()) {
+        if (g.character == ch) {
+          body_cap = std::max(
+              body_cap, static_cast<uint32_t>(std::min<uint64_t>(g.budget_tpr, doa4::acc::kDynamicSlotMaxTpr)));
+          break;
+        }
+      }
+      PutBe32(base, row + 8u, body_cap);
+    } else if ((base[row + 28u] & 2u) == 0u) {
+      PutBe32(base, row + 8u, static_cast<uint32_t>(doa4::acc::kDynamicSlotMaxTpr));
+    }
+  }
+  if (doa4::acc::PairStepFor(base[row]) == doa4::acc::PairStep::kDrop) {
+    g_slot_active_dyn[slot].reset();
+  }
   doa4::costumes::EndLoaderTick(tick, guest, slot);
 }
 
@@ -2807,6 +3320,25 @@ int AgeWanted() {
 
 REX_HOOK_RAW(sub_82373E50) {
   const uint32_t state = ctx.r3.u32;
+#if defined(DOA4_ROLLBACK)
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerMorph,
+                                                 rex::savestate::IsGpuDiscardActive());
+#endif
+  if (doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kWorkerMeshGroup)) {
+    // Preserve the exact 1-bit parity clear at *(state + 0x50) so the mesh-group object stays clean
+    // for the next live frame while skipping bust-age + vertex morph / draw-list submission.
+    if (state != 0u) {
+      constexpr uint32_t kFxBufferParityAddr = 0x83301930u;
+      const uint32_t parity = Be32(base, kFxBufferParityAddr) & 0x3Fu;
+      const uint32_t mask = (parity < 32u) ? (1u << parity) : 0u;
+      const uint32_t flags = Be32(base, state + 0x50u);
+      if ((flags & mask) != 0u) {
+        DOA4_RB_ANNOUNCE(base + state + 0x50u, 4u);
+        rex::memory::store_and_swap<uint32_t>(base + state + 0x50u, flags ^ mask);
+      }
+    }
+    return;
+  }
   const uint32_t mpp = state ? Be32(base, state) : 0;
   namespace bust = doa4::suits::bust;
   const bool bust_state = bust::IsBustState(state);
