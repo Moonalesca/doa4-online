@@ -178,20 +178,20 @@ struct GuestFrame {
   ~GuestFrame() { ctx.r1 = r1; }
 };
 
-// sub_8276A6F0(store, 1, the 64 bytes at kProjection by value), as the end of sub_8245ACF0 calls it: six doublewords in
-// r5..r10, the last two on the stack at +80.
-void SetProjection(PPCContext& ctx, uint8_t* base) {
+// sub_8276A6F0(store, 1, the 64 bytes of `matrix` by value), as the end of sub_8245ACF0 calls it: six doublewords in
+// r5..r10, the last two on the stack at +80. `matrix` is host memory in guest byte order.
+void SetProjection(PPCContext& ctx, uint8_t* base, const uint8_t* matrix) {
   GuestFrame frame(ctx, base);
   ctx.r3.u64 = as::kMatrixStore;
   ctx.r4.u64 = 1;
-  ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection);
-  ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 8);
-  ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 16);
-  ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);
-  ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);
-  ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);
+  ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(matrix);
+  ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 8);
+  ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 16);
+  ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 24);
+  ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 32);
+  ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 40);
   DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);
-  std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);
+  std::memcpy(base + frame.sp + 80, matrix + 48, 16);
   __imp__sub_8276A6F0(ctx, base);
 }
 
@@ -255,6 +255,9 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   if (first) before = ReadFields(base, device);
   const auto saved_r3 = ctx.r3;
   const auto saved_lr = ctx.lr;
+  // Not the same as the camera's projection in ultrawide, where the game's install widens it for the panel.
+  uint8_t store_projection[64];
+  std::memcpy(store_projection, base + as::kMatrixStore + 64, 64);
 
   // What a stage's draw does for her at the start of a match frame: the resources, the gate, the scene copy.
   __imp__sub_8245A2B0(ctx, base);
@@ -282,7 +285,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   Put32(base, as::kViewport + 8, uint32_t(call.screen.w));
   Put32(base, as::kViewport + 12, uint32_t(call.screen.h));
   SetViewport(ctx, base, device);
-  SetProjection(ctx, base);
+  SetProjection(ctx, base, base + as::kProjection);
 
   // sub_8245D538's three steps (its two tests, the gate and a shown character 16, hold here). Her colour row for the
   // previewed costume goes in around them (doa4_alpha_colours.h; the hook on sub_8245C270 does not see this __imp__ call),
@@ -312,7 +315,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   std::memcpy(base + as::kProjection, projection, 64);
   DOA4_RB_ANNOUNCE(base + as::kViewProjection, 64);
   std::memcpy(base + as::kViewProjection, view_projection, 64);
-  SetProjection(ctx, base);
+  SetProjection(ctx, base, store_projection);
   Put32(base, as::kGate, call.gate);
   ctx.r3 = saved_r3;
   ctx.lr = saved_lr;
