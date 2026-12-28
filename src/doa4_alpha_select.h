@@ -182,6 +182,14 @@ inline Fold PanelFold(const Rect& p, const Size& s) {
   return f;
 }
 
+// In ultrawide the panels are narrowed, and the game's projection install widens every other fighter by `inverse` (1 / the
+// 2D scale) to make up for it (doa4_ultrawide_copies.cpp, PortraitProjection). That widening is not in the camera
+// matrices her pass starts from, so the fold carries it; the panel's place and height stay.
+inline Fold WidenFold(Fold f, float inverse) {
+  f.kx *= inverse;
+  return f;
+}
+
 // (m) x (fold), in place. m is 16 floats row by row, a vector being a row (clip = v x m): each row's x and y take the
 // fold, its z and w stay.
 inline void FoldMatrix(float* m, const Fold& f) {

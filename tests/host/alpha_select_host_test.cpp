@@ -14,6 +14,8 @@
 // - a view's players, the gate, the viewport and the device are read from the addresses the game's own code uses;
 // - the panel fold maps the panel's clip square onto the panel's rectangle of the whole screen (y up in clip units, down
 //   in pixels), applied to a matrix as (matrix) x (fold) in the game's row-vector layout;
+// - in ultrawide the fold also carries the widening the game's projection install gives every other fighter, so she lands
+//   where an ordinary fighter does in the narrowed panel, the same height as before;
 // - the glow projection is (camera projection) x (zoom), with the zoom's scale given and its offset taken from the
 //   matrix the game built; in a match (camera = the game's centred projection) that is the matrix the game built;
 // - the scissor rectangle is the panel's left, top, right, bottom;
@@ -30,7 +32,9 @@
 // logged there, the scissor corners 83 93 and 622 431.
 
 #include "../../src/doa4_alpha_select.h"
+#include "../../src/doa4_ultrawide.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -477,6 +481,37 @@ static void TestPanelFold() {
   {  // the whole screen folds onto itself
     const as::Fold f = as::PanelFold({0, 0, 1280, 720}, {1280, 720});
     CHECK(f.kx == 1.0f && f.ky == 1.0f && f.tx == 0.0f && f.ty == 0.0f);
+  }
+}
+
+// 21:9 and 32:9: a point of her lands where an ordinary fighter's does, whose projection x is widened by 1 / scale inside
+// the narrowed panel.
+static void TestWidenFold() {
+  namespace uw = doa4::ultrawide;
+  for (const uw::Constants& c : {uw::kConstants21x9, uw::kConstants32x9}) {
+    const float scale = std::bit_cast<float>(c.scale), inverse = std::bit_cast<float>(c.inverse);
+    const float left = std::bit_cast<float>(c.offset);
+    const as::Size screen{1280, 720};
+    const as::Rect panel{int32_t(83 * scale + left), 93, int32_t(539 * scale), 338};
+    const as::Fold plain = as::PanelFold(panel, screen), f = as::WidenFold(plain, inverse);
+    CHECK(f.ky == plain.ky && f.tx == plain.tx && f.ty == plain.ty);
+    float m[16];
+    std::memcpy(m, kPanelViewProjection, sizeof(m));
+    as::FoldMatrix(m, f);
+    const float point[4] = {0.3f, 1.2f, 4.0f, 1.0f};
+    float clip[4] = {}, folded[4] = {};
+    for (int col = 0; col < 4; ++col) {
+      for (int row = 0; row < 4; ++row) {
+        clip[col] += point[row] * kPanelViewProjection[4 * row + col];
+        folded[col] += point[row] * m[4 * row + col];
+      }
+    }
+    float want_x, want_y, got_x, got_y, narrow_x, narrow_y;
+    PanelPixel(panel, inverse * clip[0] / clip[3], clip[1] / clip[3], &want_x, &want_y);
+    ScreenPixel(screen, folded[0] / folded[3], folded[1] / folded[3], &got_x, &got_y);
+    CHECK(Near(got_x, want_x, 0.02f) && Near(got_y, want_y, 0.02f));
+    PanelPixel(panel, clip[0] / clip[3], clip[1] / clip[3], &narrow_x, &narrow_y);
+    CHECK(!Near(got_x, narrow_x, 1.0f));  // NOT the squashed place
   }
 }
 
@@ -973,6 +1008,7 @@ int main() {
   TestDecide();
   TestOpeningScreen();
   TestPanelFold();
+  TestWidenFold();
   TestFoldMatrix();
   TestZoomProjection();
   TestScissorAndGlowCall();

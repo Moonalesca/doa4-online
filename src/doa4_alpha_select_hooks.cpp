@@ -37,6 +37,7 @@
 // session the pass stands down, doa4_alpha_select.h), so two PCs of an online session do the same thing on the same frame.
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -70,6 +71,7 @@
 #include "doa4_lobby_tv.h"
 #include "doa4_sdk.h"
 #include "doa4_tweaks.h"
+#include "doa4_ultrawide.h"
 #include "net/np_session.h"
 #include "rollback/rb_announce.h"
 
@@ -267,7 +269,8 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   std::memcpy(view_projection, base + as::kViewProjection, 64);
   const uint32_t scissor_on = Get32(base, device + as::kDeviceScissorOn);
   for (uint32_t i = 0; i < 4; ++i) scissor_rect[i] = Get32(base, device + as::kDeviceScissorRect + 4 * i);
-  const as::Fold fold = as::PanelFold(call.panel, call.screen);
+  as::Fold fold = as::PanelFold(call.panel, call.screen);
+  if (doa4::ultrawide::Active()) fold = as::WidenFold(fold, std::bit_cast<float>(doa4::ultrawide::Values().inverse));
   for (const uint32_t matrix : {as::kProjection, as::kViewProjection}) {
     float m[16];
     GetFloats(base, matrix, m, 16);
