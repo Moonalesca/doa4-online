@@ -67,9 +67,13 @@ struct Fake {
     for (const ab::Command& c : ab::kCommands) Be32(pack + c.offset, ab::CommandAddress(pack, c.doa4));
     for (uint32_t i = 0; i < 48; ++i) Be32(pack + aa::kCommandCells + 4 * i, pack + 0x7C00 + 4 * i);
     for (uint32_t i = 0; i < aa::kGrabRowSize * aa::kGrabRowCount; ++i) mem[pack + kGrabField + i] = uint8_t(i);
-    for (const uint32_t i : {0u, 2u}) {
-      mem[pack + kGrabField + i] = 0;
-      mem[pack + kGrabField + i + 1] = 0xAA;
+    for (const aa::GrabFix& x : aa::kGrabFixes) {
+      mem[pack + kGrabField + x.row * aa::kGrabRowSize + 2 * x.column] = uint8_t(x.doa4 >> 8);
+      mem[pack + kGrabField + x.row * aa::kGrabRowSize + 2 * x.column + 1] = uint8_t(x.doa4);
+    }
+    for (const aa::Fix& x : aa::kFixes) {
+      const std::vector<uint8_t> old = aa::detail::Bytes(x.doa4, false);
+      for (uint32_t i = 0; i < old.size(); ++i) mem[pack + x.offset + i] = old[i];
     }
   }
   // DOA4's own file, with the pointers this code touches turned into addresses as sub_823FB900 does.
@@ -119,7 +123,10 @@ void TestTables() {
   // Every byte written once, and none that the balance writes too.
   const std::vector<uint8_t> grabs = [] {
     std::vector<uint8_t> v(aa::kGrabRowSize * aa::kGrabRowCount);
-    v[1] = v[3] = 0xAA;
+    for (const aa::GrabFix& x : aa::kGrabFixes) {
+      v[x.row * aa::kGrabRowSize + 2 * x.column] = uint8_t(x.doa4 >> 8);
+      v[x.row * aa::kGrabRowSize + 2 * x.column + 1] = uint8_t(x.doa4);
+    }
     return v;
   }();
   const aa::Plan plan = aa::Build(1, PackOf(1), kBuffers, grabs, kAnimationCells, kBoth);
@@ -147,6 +154,9 @@ void TestTables() {
   }
   CHECK(aa::detail::Bytes(aa::kDiveAttackRow.bytes, false).size() == 0x40);
   for (const aa::Script& s : aa::kAnimationScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
+  for (const aa::Fix& x : aa::kFixes) {
+    CHECK(Whole(x.doa4) && Whole(x.dimensions) && x.doa4.size() == x.dimensions.size() && x.doa4 != x.dimensions);
+  }
   CHECK(aa::kVictimTiming.bytes.size() == 32);
   for (const aa::Script& s : aa::kScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
   // Row 0's old value is checked.
@@ -258,6 +268,13 @@ void TestUnexpected() {
   f.writes = 0;
   CHECK(aa::StepSlot(g, 2, kBuffers) == aa::Result::kFailed);
   CHECK(aa::StepSlot(g, 1, kBuffers) == aa::Result::kNothing);  // no pack there
+  CHECK(f.writes == 0);
+  // The same with one old value that is not DOA4's.
+  f.LoadAlpha(2);
+  f.mem[PackOf(2) + aa::kFixes[0].offset] = 0x77;
+  CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
+  f.writes = 0;
+  CHECK(aa::StepSlot(g, 2, kBuffers) == aa::Result::kFailed);
   CHECK(f.writes == 0);
 }
 

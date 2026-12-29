@@ -43,8 +43,8 @@ uint32_t AttackBuffers() {
   return address;
 }
 
-// The dive's and the K strike's animations, from alpha152_dimensions.bin beside the exe (tools/alpha152_dimensions.py
-// makes it). Read in the first fight that needs it and kept; without the file those two attacks stay out.
+// The dive's and the back + P strike's animations, from alpha152_dimensions.bin beside the exe
+// (tools/alpha152_dimensions.py makes it). Read in the first fight that needs it and kept; without the file those two attacks stay out.
 const doa4::alpha_attacks::Animations& AttackAnimations(const doa4::GuestBytes& guest) {
   namespace aa = doa4::alpha_attacks;
   static const aa::Animations animations = [&guest] {
@@ -52,7 +52,7 @@ const doa4::alpha_attacks::Animations& AttackAnimations(const doa4::GuestBytes& 
     const auto path = rex::platform::GetExecutableFolder() / "alpha152_dimensions.bin";
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-      REXLOG_INFO("[doa4][ALPHA152] attacks: no alpha152_dimensions.bin; without the dive and the new K strike");
+      REXLOG_INFO("[doa4][ALPHA152] attacks: no alpha152_dimensions.bin; without the dive and the back + P strike");
       return found;
     }
     std::vector<uint8_t> file(aa::kMaxFileSize + 1);
@@ -61,11 +61,12 @@ const doa4::alpha_attacks::Animations& AttackAnimations(const doa4::GuestBytes& 
     auto* space = doa4::sdk::GuestSpace();
     const uint32_t address = space && !file.empty() ? space->SystemHeapAlloc(uint32_t(file.size())) : 0u;
     if (address == 0 || !aa::Relocate(file, address, &found)) {
-      REXLOG_WARN("[doa4][ALPHA152] attacks: alpha152_dimensions.bin cannot be used; without the dive and K strike");
+      REXLOG_WARN("[doa4][ALPHA152] attacks: alpha152_dimensions.bin cannot be used; without the dive and that strike");
       return aa::Animations{};
     }
     for (uint32_t i = 0; i < file.size(); ++i) guest.Write(address + i, file[i]);
-    REXLOG_INFO("[doa4][ALPHA152] attacks: animations of the dive and the K strike loaded ({} bytes)", file.size());
+    REXLOG_INFO("[doa4][ALPHA152] attacks: animations of the dive and the back + P strike loaded ({} bytes)",
+                file.size());
     return found;
   }();
   return animations;
