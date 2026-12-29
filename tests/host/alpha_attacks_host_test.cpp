@@ -28,6 +28,8 @@ int g_failures = 0;
   } while (0)
 
 constexpr uint32_t kBase = 0x12000000, kBuffers = 0x13000000, kGrabField = 0x18000;
+constexpr uint32_t kAnimationCells = 0x14000000;
+constexpr aa::Animations kBoth = {0x15000100, 0x15002000};
 constexpr uint32_t PackOf(uint32_t slot) { return kBase + slot * 0x40000; }
 
 struct Fake {
@@ -65,9 +67,13 @@ struct Fake {
     for (const ab::Command& c : ab::kCommands) Be32(pack + c.offset, ab::CommandAddress(pack, c.doa4));
     for (uint32_t i = 0; i < 48; ++i) Be32(pack + aa::kCommandCells + 4 * i, pack + 0x7C00 + 4 * i);
     for (uint32_t i = 0; i < aa::kGrabRowSize * aa::kGrabRowCount; ++i) mem[pack + kGrabField + i] = uint8_t(i);
-    for (const uint32_t i : {0u, 2u}) {
-      mem[pack + kGrabField + i] = 0;
-      mem[pack + kGrabField + i + 1] = 0xAA;
+    for (const aa::GrabFix& x : aa::kGrabFixes) {
+      mem[pack + kGrabField + x.row * aa::kGrabRowSize + 2 * x.column] = uint8_t(x.doa4 >> 8);
+      mem[pack + kGrabField + x.row * aa::kGrabRowSize + 2 * x.column + 1] = uint8_t(x.doa4);
+    }
+    for (const aa::Fix& x : aa::kFixes) {
+      const std::vector<uint8_t> old = aa::detail::Bytes(x.doa4, false);
+      for (uint32_t i = 0; i < old.size(); ++i) mem[pack + x.offset + i] = old[i];
     }
   }
   // DOA4's own file, with the pointers this code touches turned into addresses as sub_823FB900 does.
@@ -92,6 +98,11 @@ struct Fake {
     }
     return true;
   }
+  // The slot's table of animations is its own file, as after loading.
+  void Animations(uint32_t slot) {
+    Be32(ab::kPackPointers + slot * ab::kPackPointersStride + 4 * aa::kAnimationField, kAnimationCells + slot * 0x1000);
+    for (uint32_t i = 0; i < 1024; ++i) Be32(kAnimationCells + slot * 0x1000 + 4 * i, 0x16000000 + i);
+  }
   void Fighter(uint32_t side, uint32_t slot) {
     const uint32_t f = ab::kFighters + side * ab::kFighterStride;
     mem[f + ab::kFighterHumanOffset] = 1;
@@ -112,10 +123,13 @@ void TestTables() {
   // Every byte written once, and none that the balance writes too.
   const std::vector<uint8_t> grabs = [] {
     std::vector<uint8_t> v(aa::kGrabRowSize * aa::kGrabRowCount);
-    v[1] = v[3] = 0xAA;
+    for (const aa::GrabFix& x : aa::kGrabFixes) {
+      v[x.row * aa::kGrabRowSize + 2 * x.column] = uint8_t(x.doa4 >> 8);
+      v[x.row * aa::kGrabRowSize + 2 * x.column + 1] = uint8_t(x.doa4);
+    }
     return v;
   }();
-  const aa::Plan plan = aa::Build(1, PackOf(1), kBuffers, grabs);
+  const aa::Plan plan = aa::Build(1, PackOf(1), kBuffers, grabs, kAnimationCells, kBoth);
   CHECK(plan.ok);
   std::set<uint32_t> bytes;
   for (const aa::Write& w : plan.writes) {
@@ -133,32 +147,51 @@ void TestTables() {
     const size_t size = p.bytes.size() / 2;
     CHECK(size == 1 || size == 2 || size == 10 || size == 16 || size == 0x40);
   }
+  for (const aa::Patch& p : aa::kAnimationPatches) {
+    CHECK(Whole(p.bytes));
+    const size_t size = aa::detail::Bytes(p.bytes, false).size();
+    CHECK(size == 10 || size == 16 || size == 0x40);
+  }
+  CHECK(aa::detail::Bytes(aa::kDiveAttackRow.bytes, false).size() == 0x40);
+  for (const aa::Script& s : aa::kAnimationScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
+  for (const aa::Fix& x : aa::kFixes) {
+    CHECK(Whole(x.doa4) && Whole(x.dimensions) && x.doa4.size() == x.dimensions.size() && x.doa4 != x.dimensions);
+  }
   CHECK(aa::kVictimTiming.bytes.size() == 32);
   for (const aa::Script& s : aa::kScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
   // Row 0's old value is checked.
   std::vector<uint8_t> other = grabs;
   other[1] = 0xAB;
-  CHECK(!aa::Build(1, PackOf(1), kBuffers, other).ok);
+  CHECK(!aa::Build(1, PackOf(1), kBuffers, other, kAnimationCells, kBoth).ok);
   std::printf("buffer: %u + saved bytes of %zu writes, of %u\n", plan.saved, plan.writes.size(), aa::kSlotBufferSize);
 }
 
-void CheckAttacks(Fake& f, uint32_t slot) {
+void CheckAttacks(Fake& f, uint32_t slot, bool dive) {
   const uint32_t pack = PackOf(slot), buffer = kBuffers + slot * aa::kSlotBufferSize;
   const doa4::GuestBytes g = f.Bytes();
   CHECK(f.Programs(slot, 31).empty());
   CHECK(f.Programs(slot, 12).empty());
   CHECK(f.Programs(slot, 14).size() == 1);
   CHECK(f.Programs(slot, 25).size() == 4);
-  CHECK(f.Programs(slot, 18).size() == 4 + 52);
+  CHECK(f.Programs(slot, 18).size() == (dive ? 4u + 108 : 4u + 52));
   CHECK(f.Programs(slot, 30).size() == 97);
   // Plain P+K gives move 328; the last entry points at the program's last byte.
   const uint32_t pk = f.Programs(slot, 25).back();
   CHECK(g.Read(pk) == 0x06 && g.Read(pk - 5) == 0x48 && g.Read(pk - 4) == 0x01 && g.Read(pk - 3) == 0x22);
-  // The first short teleport: move 418, facing, F.
+  // 6KKKK: no program of the kick list gives 535 after 536 any more.
+  for (const uint32_t p : f.Programs(slot, 30)) CHECK(p != pack + 0x6CEE);
+  // The first way out of the float: move 418, facing, P or F.
   const uint32_t first = f.Programs(slot, 18)[4];
-  CHECK(g.Read(first) == 0x23 && g.Read(first - 1) == 0x02 && g.Read(first - 3) == 0x01);
+  const uint16_t result = aa::NewId(dive ? 632 : 636);
+  CHECK(g.Read(first) == 0x23 && g.Read(first - 1) == 0x02 && g.Read(first - 3) == (dive ? 0x02 : 0x01));
   CHECK(g.Read(first - 7) == 0x01 && g.Read(first - 8) == 0xA2);
-  CHECK(g.Read(first - 11) == uint8_t(aa::NewId(636)) && g.Read(first - 10) == aa::NewId(636) >> 8);
+  CHECK(g.Read(first - 11) == uint8_t(result) && g.Read(first - 10) == result >> 8);
+  if (dive) {
+    const uint32_t cells = kAnimationCells + slot * 0x1000;
+    CHECK(f.Get32(cells + 4 * 301) == kBoth.dive && f.Get32(cells + 4 * 637) == kBoth.strike);
+    CHECK(g.Read(pack + aa::MoveAt(aa::NewId(632)) + 5) == aa::kDiveRow);
+    CHECK(g.Read(pack + aa::MoveAt(442)) == 0x02 && g.Read(pack + aa::MoveAt(442) + 1) == 0x7D);
+  }
   // The added grab row leads to the new throw, and the rows before it are the pack's.
   const uint32_t rows = f.Get32(ab::kPackPointers + slot * ab::kPackPointersStride + 4 * aa::kGrabRowsField);
   CHECK(rows >= buffer && rows < buffer + aa::kSlotBufferSize);
@@ -178,23 +211,24 @@ void CheckAttacks(Fake& f, uint32_t slot) {
   }
 }
 
-void TestOnOff(Fake& f, uint32_t slot) {
+void TestOnOff(Fake& f, uint32_t slot, const aa::Animations& animations) {
+  f.Animations(slot);
   f.Fighter(0, slot);
   const doa4::GuestBytes g = f.Bytes();
   const auto before = f.mem;
   const uint32_t buffer = kBuffers + slot * aa::kSlotBufferSize;
-  CHECK(aa::StepSlot(g, slot, kBuffers) == aa::Result::kNothing);  // DOA4's balance: DOA4's attacks
+  CHECK(aa::StepSlot(g, slot, kBuffers, animations) == aa::Result::kNothing);  // DOA4's balance: DOA4's attacks
   CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
   CHECK(aa::StepSlot(g, slot, 0) == aa::Result::kNothing);
-  CHECK(aa::StepSlot(g, slot, kBuffers) == aa::Result::kAdded);
+  CHECK(aa::StepSlot(g, slot, kBuffers, animations) == aa::Result::kAdded);
   CHECK(ab::Classify(g, slot) == ab::Pack::kDimensions);  // the balance still knows the pack
-  CheckAttacks(f, slot);
+  CheckAttacks(f, slot, animations.Ready());
   f.writes = 0;
   CHECK(ab::StepSide(g, 0, true) == ab::Result::kNothing);
-  CHECK(aa::StepSlot(g, slot, kBuffers) == aa::Result::kNothing);
+  CHECK(aa::StepSlot(g, slot, kBuffers, animations) == aa::Result::kNothing);
   CHECK(f.writes == 0);
   CHECK(ab::StepSide(g, 0, false) == ab::Result::kToDoa4);
-  CHECK(aa::StepSlot(g, slot, kBuffers) == aa::Result::kRemoved);
+  CHECK(aa::StepSlot(g, slot, kBuffers, animations) == aa::Result::kRemoved);
   for (const auto& [address, value] : before) CHECK(g.Read(address) == value);
   for (const auto& [address, value] : f.mem) {
     if (!before.contains(address)) {
@@ -202,21 +236,26 @@ void TestOnOff(Fake& f, uint32_t slot) {
     }
   }
   CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
-  CHECK(aa::StepSlot(g, slot, kBuffers) == aa::Result::kAdded);
+  CHECK(aa::StepSlot(g, slot, kBuffers, animations) == aa::Result::kAdded);
 }
 
 void TestReloadAndMirror() {
   Fake f;
   f.LoadAlpha(0);
   f.LoadAlpha(1);
-  TestOnOff(f, 0);
+  TestOnOff(f, 0, {});
+  {
+    Fake with;
+    with.LoadAlpha(3);
+    TestOnOff(with, 3, kBoth);
+  }
   const doa4::GuestBytes g = f.Bytes();
   CHECK(f.ListOf(1, 18) < kBuffers);  // the other one is as it was
   f.LoadAlpha(0);                     // the game loads the pack again
   CHECK(aa::StepSlot(g, 0, kBuffers) == aa::Result::kNothing);
   CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
   CHECK(aa::StepSlot(g, 0, kBuffers) == aa::Result::kAdded);
-  CheckAttacks(f, 0);
+  CheckAttacks(f, 0, false);
 }
 
 void TestUnexpected() {
@@ -230,6 +269,55 @@ void TestUnexpected() {
   CHECK(aa::StepSlot(g, 2, kBuffers) == aa::Result::kFailed);
   CHECK(aa::StepSlot(g, 1, kBuffers) == aa::Result::kNothing);  // no pack there
   CHECK(f.writes == 0);
+  // The same with one old value that is not DOA4's.
+  f.LoadAlpha(2);
+  f.mem[PackOf(2) + aa::kFixes[0].offset] = 0x77;
+  CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
+  f.writes = 0;
+  CHECK(aa::StepSlot(g, 2, kBuffers) == aa::Result::kFailed);
+  CHECK(f.writes == 0);
+}
+
+// The animation file: channel offsets become addresses, and anything else is refused.
+void TestAnimationFile() {
+  const auto make = [](uint32_t second) {
+    std::vector<uint8_t> file(aa::kFileMagic.begin(), aa::kFileMagic.end());
+    const auto be32 = [&](uint32_t v) { aa::detail::AppendBe32(file, v); };
+    for (const uint32_t id : {301u, second}) {
+      be32(id);
+      be32(8 + 4 * aa::kChannels);
+      be32(8);
+      be32(0x11111111);
+      be32(0x22222222);
+      for (uint32_t c = 0; c < aa::kChannels; ++c) be32(c == 0 ? 0 : c == 1 ? aa::kNoChannel : 4);
+    }
+    return file;
+  };
+  std::vector<uint8_t> file = make(637);
+  aa::Animations a;
+  CHECK(aa::Relocate(file, 0x15000000, &a));
+  CHECK(a.dive == 0x15000000 + 8 + 12 + 8 && a.strike == a.dive + 4 * aa::kChannels + 12 + 8);
+  const auto word = [&](uint32_t address) {
+    const uint32_t i = address - 0x15000000;
+    return (uint32_t(file[i]) << 24) | (uint32_t(file[i + 1]) << 16) | (uint32_t(file[i + 2]) << 8) | file[i + 3];
+  };
+  CHECK(word(a.dive) == 0x15000000 + 20 && word(a.dive + 4) == 0 && word(a.dive + 8) == 0x15000000 + 24);
+  CHECK(word(a.strike) == a.strike - 8);
+  aa::Animations none;
+  for (size_t size = 0; size < make(637).size(); ++size) {
+    std::vector<uint8_t> cut = make(637);
+    cut.resize(size);
+    CHECK(!aa::Relocate(cut, 0x15000000, &none));
+  }
+  file = make(638);
+  CHECK(!aa::Relocate(file, 0x15000000, &none));
+  file = make(637);
+  file[8 + 12 + 8 + 4 * 5 + 1] = 0x7F;  // a channel outside the block
+  CHECK(!aa::Relocate(file, 0x15000000, &none));
+  file = make(637);
+  file.push_back(0);
+  CHECK(!aa::Relocate(file, 0x15000000, &none));
+  CHECK(!none.Ready());
 }
 
 // The file itself: what the lists keep is there, and what the new moves take is free.
@@ -255,11 +343,12 @@ void TestFile(const std::vector<uint8_t>& file) {
     if (type == 10 || type == 4) throw_rows.insert(f.mem[e + 5]);
   }
   for (const aa::NewMove& m : aa::kNewMoves) CHECK(!started.contains(m.doa4));
-  CHECK(!strike_rows.contains(aa::kChainRow) && !strike_rows.contains(aa::kChainEndRow));
+  CHECK(!strike_rows.contains(aa::kChainRow) && !strike_rows.contains(aa::kChainEndRow) &&
+        !strike_rows.contains(aa::kDiveRow));
   CHECK(!throw_rows.contains(aa::kThrowRow));
   // Moves 609 and 611 are throw attempts on the same rows as before.
   CHECK(f.mem[pack + aa::MoveAt(609) + 4] == 0x10 && f.mem[pack + aa::MoveAt(611) + 4] == 0x10);
-  TestOnOff(f, 0);
+  TestOnOff(f, 0, kBoth);
   uint32_t kept = 0, added = 0;
   for (uint32_t i = 0; f.ListOf(0, i) != 0; ++i) {
     for (const uint32_t p : f.Programs(0, i)) {
@@ -277,6 +366,7 @@ int main(int argc, char** argv) {
   TestTables();
   TestReloadAndMirror();
   TestUnexpected();
+  TestAnimationFile();
   if (argc > 1) {
     std::ifstream in(argv[1], std::ios::binary);
     const std::vector<uint8_t> file{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};

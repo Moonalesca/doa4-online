@@ -6,10 +6,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <fstream>
+#include <vector>
 
 #include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/platform/file.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
@@ -41,6 +44,35 @@ uint32_t AttackBuffers() {
   return address;
 }
 
+// The dive's and the back + P strike's animations, from alpha152_dimensions.bin beside the exe
+// (tools/alpha152_dimensions.py makes it). Read in the first fight that needs it and kept; without the file those two attacks stay out.
+const doa4::alpha_attacks::Animations& AttackAnimations(const doa4::GuestBytes& guest) {
+  namespace aa = doa4::alpha_attacks;
+  static const aa::Animations animations = [&guest] {
+    aa::Animations found;
+    const auto path = rex::platform::GetExecutableFolder() / "alpha152_dimensions.bin";
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      REXLOG_INFO("[doa4][ALPHA152] attacks: no alpha152_dimensions.bin; without the dive and the back + P strike");
+      return found;
+    }
+    std::vector<uint8_t> file(aa::kMaxFileSize + 1);
+    in.read(reinterpret_cast<char*>(file.data()), std::streamsize(file.size()));
+    file.resize(size_t(in.gcount()));
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t address = space && !file.empty() ? space->SystemHeapAlloc(uint32_t(file.size())) : 0u;
+    if (address == 0 || !aa::Relocate(file, address, &found)) {
+      REXLOG_WARN("[doa4][ALPHA152] attacks: alpha152_dimensions.bin cannot be used; without the dive and that strike");
+      return aa::Animations{};
+    }
+    for (uint32_t i = 0; i < file.size(); ++i) guest.Write(address + i, file[i]);
+    REXLOG_INFO("[doa4][ALPHA152] attacks: animations of the dive and the back + P strike loaded ({} bytes)",
+                file.size());
+    return found;
+  }();
+  return animations;
+}
+
 // Brings the attacks of the pack in fighter `side`'s slot in line with its balance.
 void StepAttacks(const doa4::GuestBytes& guest, uint32_t side) {
   namespace aa = doa4::alpha_attacks;
@@ -50,7 +82,7 @@ void StepAttacks(const doa4::GuestBytes& guest, uint32_t side) {
   if (guest.Read(fighter + ab::kFighterActiveOffset) == 0) return;
   const uint32_t slot = guest.Read(fighter + ab::kFighterSlotOffset);
   if (!ab::IsAlphaPack(guest, slot)) return;
-  switch (aa::StepSlot(guest, slot, AttackBuffers())) {
+  switch (aa::StepSlot(guest, slot, AttackBuffers(), AttackAnimations(guest))) {
     case aa::Result::kNothing:
       break;
     case aa::Result::kAdded:
