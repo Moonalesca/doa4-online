@@ -30,8 +30,8 @@ void Put32(Bytes& b, size_t o, uint32_t v) { Put16(b, o, v >> 16), Put16(b, o + 
 
 constexpr uint32_t kGameSize = 0x4800, kPack = 0xC0, kPackSize = 0x5000;
 constexpr uint32_t kAnimRows = kPack + kPackSize, kAnimBody = kAnimRows + 32, kAnimSize = 44 * 4 + 16;
-constexpr uint32_t kJumpRows = kAnimBody + 2 * kAnimSize, kLinkRows = kJumpRows + 48, kFileSize = kLinkRows + 3 * 12;
-constexpr uint32_t kNewMove = 100;
+constexpr uint32_t kLinkRows = kAnimBody + 2 * kAnimSize, kFileSize = kLinkRows + 3 * 12;
+constexpr uint32_t kNewMove = 100, kDummy = 0x21900000;
 constexpr uint32_t kBlock = 0x30000000, kTable = 0x20000000;
 
 uint32_t GameField(uint32_t i) { return i == 0 ? 0x88 : 0x88 + i * 0x200; }
@@ -42,7 +42,8 @@ void Seal(Bytes& b) {
   Put32(b, 8, p4::Crc32(std::span<const uint8_t>(b).subspan(0x10)));
 }
 
-// Moves 100-102 are new. Links: 50 -> 100 on a hit with a jump, from frame 12 to 40; 100 -> 101; 101 -> 102 on a hit.
+// Moves 100-102 are new. Links: 50 -> 100 on a hit, from frame 12 to 40; 100 -> 101; 101 -> 102 on a hit. Animation 700
+// takes an entry that shares dummy 650, animation 701 an empty one.
 Bytes GoodFile() {
   Bytes b(kFileSize);
   b[0] = 'P', b[1] = '4', b[2] = 'T', b[3] = '1';
@@ -56,19 +57,18 @@ Bytes GoodFile() {
   Put32(b, 0xA4, 2), Put32(b, 0xA8, kAnimRows);
   for (uint32_t a = 0; a < 2; ++a) {
     Put16(b, kAnimRows + 12 * a, 700 + a);
+    Put16(b, kAnimRows + 12 * a + 2, a == 0 ? 650 : 0);
     Put32(b, kAnimRows + 12 * a + 4, kAnimBody + a * kAnimSize);
     Put32(b, kAnimRows + 12 * a + 8, kAnimSize);
     for (uint32_t c = 0; c < 44; ++c) Put32(b, kAnimBody + a * kAnimSize + 4 * c, 44 * 4 + (c % 4) * 4);
   }
-  Put32(b, 0xAC, 1), Put32(b, 0xB0, kJumpRows);
-  Put16(b, kJumpRows + 2, 100);
-  Put32(b, 0xB4, 3), Put32(b, 0xB8, kLinkRows);
-  const uint32_t links[3][6] = {{50, 100, 12, 40, 0, 1}, {100, 101, 6, 0xFFFF, 0xFFFF, 0}, {101, 102, 10, 0xFFFF, 0xFFFF, 1}};
+  Put32(b, 0xAC, 3), Put32(b, 0xB0, kLinkRows);
+  const uint32_t links[3][5] = {{50, 100, 12, 40, 1}, {100, 101, 6, 0xFFFF, 0}, {101, 102, 10, 0xFFFF, 1}};
   for (uint32_t l = 0; l < 3; ++l) {
-    for (uint32_t w = 0; w < 5; ++w) Put16(b, kLinkRows + 12 * l + 2 * w, links[l][w]);
-    b[kLinkRows + 12 * l + 10] = uint8_t(links[l][5]);
+    for (uint32_t w = 0; w < 4; ++w) Put16(b, kLinkRows + 12 * l + 2 * w, links[l][w]);
+    b[kLinkRows + 12 * l + 8] = uint8_t(links[l][4]);
   }
-  Put32(b, 0xBC, kNewMove);
+  Put32(b, 0xB4, kNewMove);
   Seal(b);
   return b;
 }
@@ -76,9 +76,8 @@ Bytes GoodFile() {
 struct Game {
   std::unordered_map<uint32_t, uint8_t> mem;
   p4::Test test;
-  int rebased = 0, starts = 0, jumps = 0;
-  uint32_t last_move = 0, last_row = 0, last_flag = 0;
-  bool refuse_jump = false;
+  int rebased = 0, starts = 0;
+  uint32_t last_move = 0, last_flag = 0;
 
   doa4::GuestBytes Bytes() {
     return {[this](uint32_t a) {
@@ -92,16 +91,11 @@ struct Game {
   uint32_t Get32(uint32_t a) { return Bytes().ReadBe32(a); }
   uint32_t Get16(uint32_t a) { return Get32(a) >> 16; }
   p4::Calls Calls() {
-    const auto go = [this](uint32_t side, uint32_t move) {
-      Set16(Fighter(side) + p4::kMoveOffset, move);
-      Set16(Fighter(side) + p4::kNextMoveOffset, 0xFFFF);
-      last_move = move;
-    };
     return {[this](uint32_t) { ++rebased; },
-            [this, go](uint32_t side, uint32_t move, uint32_t flag) { ++starts, last_flag = flag, go(side, move); },
-            [this, go](uint32_t side, uint32_t move, uint32_t row) {
-              ++jumps, last_row = row;
-              if (!refuse_jump) go(side, move);
+            [this](uint32_t side, uint32_t move, uint32_t flag) {
+              Set16(Fighter(side) + p4::kMoveOffset, move);
+              Set16(Fighter(side) + p4::kNextMoveOffset, 0xFFFF);
+              ++starts, last_move = move, last_flag = flag;
             }};
   }
   static uint32_t Fighter(uint32_t side) { return p4::kFighters + side * p4::kFighterStride; }
@@ -112,7 +106,7 @@ struct Game {
     Set32(p4::kPackBuffers + slot * p4::kPackBuffersStride, Loaded(slot));
     for (uint32_t i = 0; i < p4::kFields; ++i) Set32(Pointer(slot, i), Loaded(slot) + GameField(i) + (kasumi ? 0 : 4));
     Set32(Pointer(slot, p4::kAnimField), kTable + slot * 0x1000);
-    for (uint32_t i = 0; i < 1024; ++i) Set32(kTable + slot * 0x1000 + 4 * i, i < 600 ? 0x21000000 + i : 0);
+    for (uint32_t i = 0; i < 1024; ++i) Set32(kTable + slot * 0x1000 + 4 * i, i < 600 ? 0x21000000 + i : i <= 700 ? kDummy : 0);
   }
   void Stand(uint32_t side, uint32_t slot) {
     mem[Fighter(side) + p4::kActiveOffset] = 1;
@@ -148,7 +142,7 @@ void TestParse() {
   CHECK(p4::Crc32(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("123456789"), 9)) == 0xCBF43926u);
   CHECK(p4::Parse(GoodFile(), f).empty());
   CHECK(f.anims.size() == 2 && f.links.size() == 3 && f.first_new_move == kNewMove);
-  CHECK(f.links[0].jump == 0 && f.links[0].needs_hit && f.links[1].jump == -1 && !f.links[1].needs_hit);
+  CHECK(f.links[0].needs_hit && !f.links[1].needs_hit && f.links[0].latest == 40 && f.anims[0].dummy == 650);
   CHECK(!p4::Parse({}, f).empty());
   {  // every length short of the whole file is refused
     const Bytes good = GoodFile();
@@ -171,18 +165,15 @@ void TestParse() {
   refused(0xA0, 0xFFFFFFF0);             // and with a size that wraps
   refused(kPack + 4 * 7, kPackSize);     // a field outside the pack
   refused(kPack + 4 * 2, 0x88);          // no move table
-  refused(0xBC, 500);                    // no new moves
+  refused(0xB4, 500);                    // no new moves
   refused(0xA4, 0x40000000);             // counts that wrap
   refused(0xAC, 0x40000000);
-  refused(0xB4, 0x40000000);
-  refused(0xB4, 0);                      // no link
+  refused(0xAC, 0);                      // no link
   refused(kAnimBody + 4 * 43, kAnimSize);  // a channel outside its animation
   refused(kAnimRows + 12, 700, true);    // the same number twice
   refused(kAnimRows, 1024, true);        // a number outside the table
+  refused(kAnimRows + 2, 701, true);     // a dummy that is replaced itself
   refused(kLinkRows + 2, 5000, true);    // a move that is not there
-  refused(kLinkRows + 8, 1, true);       // a jump row that is not there
-  refused(kJumpRows + 2, 101, true);     // the row of another move
-  refused(kJumpRows + 6, 0x0100, true);  // a row the game would only use at a move's end
 }
 
 void TestPacks() {
@@ -212,14 +203,16 @@ void TestPacks() {
   g.Load(0);                                                        // loaded again: DOA4's until the next step
   CHECK(g.test.Classify(g.Bytes(), 0) == p4::Pack::kGame && g.Side(0, true) == p4::Result::kToTest);
   g.Load(0, false);  // another fighter in the slot
-  CHECK(g.Side(0, true) == p4::Result::kNothing && g.Get32(kTable + 4 * 700) == 0);
+  CHECK(g.Side(0, true) == p4::Result::kNothing && g.Get32(kTable + 4 * 700) == kDummy);
   g.mem[Game::Fighter(1) + p4::kActiveOffset] = 0;
   CHECK(g.Side(1, true) == p4::Result::kNothing);
 
   Game used = Fight();  // an animation number that is taken: nothing is changed
   used.Set32(kTable + 4 * 701, 0x21234567);
   CHECK(used.Side(0, true) == p4::Result::kAnimationInUse && used.rebased == 0);
-  CHECK(used.Get32(kTable + 4 * 700) == 0 && used.test.Classify(used.Bytes(), 0) == p4::Pack::kGame);
+  CHECK(used.Get32(kTable + 4 * 700) == kDummy && used.test.Classify(used.Bytes(), 0) == p4::Pack::kGame);
+  used.Set32(kTable + 4 * 701, 0), used.Set32(kTable + 4 * 700, 0x21234567);
+  CHECK(used.Side(0, true) == p4::Result::kAnimationInUse);
   CHECK(!p4::Test().ready());
 }
 
@@ -234,20 +227,17 @@ void TestLinks() {
   g.InMove(0, 50, 100, 11, 0, true);
   CHECK(!g.Step(0) && g.Next(0) == 100);
   g.InMove(0, 50, 100, 12, 0, true);
-  CHECK(g.Step(0) && g.jumps == 1 && g.last_move == 100 && g.Get16(g.last_row + 2) == 100);
+  CHECK(g.Step(0) && g.starts == 1 && g.last_move == 100 && g.last_flag == 0);
 
   g.InMove(0, 50, 100, 30, 2, false);  // guarded or missed: dropped when the move ends
   CHECK(!g.Step(0) && g.Next(0) == 0xFFFF);
   g.InMove(0, 50, 100, 41, 0, true);  // too late
   CHECK(!g.Step(0) && g.Next(0) == 0xFFFF);
-  g.InMove(0, 50, 100, 20, 0, true);  // no room behind her
-  g.refuse_jump = true;
-  CHECK(!g.Step(0) && g.Next(0) == 0xFFFF && g.jumps == 2);
 
   g.InMove(0, 100, 101, 5, 0, false);
   CHECK(!g.Step(0));
   g.InMove(0, 100, 101, 6, 0, false);
-  CHECK(g.Step(0) && g.starts == 1 && g.last_flag == 0);
+  CHECK(g.Step(0) && g.starts == 2 && g.last_flag == 0);
   g.InMove(0, 100, 101, 2, 2, false);  // the move ends before the link's frame
   CHECK(g.Step(0) && g.last_flag == 3);
 

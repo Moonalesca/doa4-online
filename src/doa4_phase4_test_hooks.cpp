@@ -62,14 +62,6 @@ Calls GameCalls(PPCContext& ctx, uint8_t* base) {
         ctx.r5.u64 = flag;
         sub_82504020(ctx, base);
         ctx.lr = lr;
-      },
-      [&ctx, base](uint32_t side, uint32_t move, uint32_t row) {
-        const auto lr = ctx.lr;
-        ctx.r3.u64 = side;
-        ctx.r4.u64 = move;
-        ctx.r5.u64 = row;
-        sub_824FD2C0(ctx, base);
-        ctx.lr = lr;
       }};
 }
 
