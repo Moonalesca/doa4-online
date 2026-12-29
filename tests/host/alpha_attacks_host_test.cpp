@@ -168,6 +168,8 @@ void CheckAttacks(Fake& f, uint32_t slot, bool dive) {
   // Plain P+K gives move 328; the last entry points at the program's last byte.
   const uint32_t pk = f.Programs(slot, 25).back();
   CHECK(g.Read(pk) == 0x06 && g.Read(pk - 5) == 0x48 && g.Read(pk - 4) == 0x01 && g.Read(pk - 3) == 0x22);
+  // 6KKKK: no program of the kick list gives 535 after 536 any more.
+  for (const uint32_t p : f.Programs(slot, 30)) CHECK(p != pack + 0x6CEE);
   // The first way out of the float: move 418, facing, P or F.
   const uint32_t first = f.Programs(slot, 18)[4];
   const uint16_t result = aa::NewId(dive ? 632 : 636);

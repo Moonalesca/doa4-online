@@ -1,7 +1,7 @@
 // Alpha-152's Dead or Alive Dimensions attacks for a player's Alpha-152: a part of the Dimensions balance
 // (doa4_alpha_balance.h), under the same box.
 //
-// What she gets: Dimensions' command lists (a kick chain of four in place of DOA4's endless kick loop, follow-up kicks
+// What she gets: Dimensions' command lists (kick strings that end in place of DOA4's endless ones, follow-up kicks
 // on K alone, a low kick on down + F+K, F (the guard button) out of her float to come down at once, P out of her float
 // for a dive attack, another strike on plain P+K, a new K strike, other throw inputs, and a new throw), and the moves
 // those lists need and DOA4 has not. The dive and the K strike play two animations that only Dimensions' files have.
@@ -53,10 +53,12 @@ struct NewMove {
   uint16_t dimensions;
   uint16_t doa4;
 };
-inline constexpr std::array<NewMove, 12> kNewMoves = {{
+inline constexpr std::array<NewMove, 13> kNewMoves = {{
     {636, 408}, {637, 412}, {595, 414}, {596, 422}, {598, 441}, {653, 446}, {750, 606}, {751, 607},
     // the dive
     {632, 448}, {633, 487}, {634, 506}, {635, 507},
+    // the last kick of 6KKKK: a copy of the second one (535) that nothing follows, so the string ends
+    {556, 510},
 }};
 constexpr uint16_t NewId(uint16_t dimensions) {
   for (const NewMove& m : kNewMoves) {
@@ -114,7 +116,7 @@ inline constexpr std::array<List, 15> kLists = {{
      "4c02223f02146400100004040002 4c02224402146400100004040002 4b02224302146400100004040002 "
      "4b02224102146400100004040002 6e64 6e53 6e41 6e89 6e9b 6eac 6ec0 6e0b 6e1c 751e 7530 7420 7498 74ac 72e9 "
      "7309 7329 71b9 7359 7369 71c9 767d 768d 76b1 76c1 70d4 70e8 73c5 726d {595}227a011264000400027a0113 7339 "
-     "740d 72b9 75b1 6cd5 6ce2 6cee 7725 77c9 77d9 77e9 77f9 7705 7715 6cc5 {595}22b300126400040002b30013 "
+     "740d 72b9 75b1 6cd5 6ce2 {556}221802146400040002 7725 77c9 77d9 77e9 77f9 7705 7715 6cc5 {595}22b300126400040002b30013 "
      "{596}22{595}146400040002 3f0222{596}146400040002 {598}223f02146400040002 {595}224102146400040002 "
      "{595}224302146400040002 6df9 {595}223c02146400040002 6efe 69d5 69f2 6ac9 6ad6 6d55 7735"},
     // F+K, with down after 490-492
@@ -143,7 +145,7 @@ constexpr uint32_t MoveAt(uint32_t id) { return ab::kMoves + id * ab::kMoveSize;
 constexpr uint32_t TimingAt(uint32_t id) { return ab::kTiming + id * ab::kTimingSize; }
 constexpr uint32_t RowAt(uint32_t row) { return kAttackRows + row * kAttackRowSize; }
 
-inline constexpr std::array<Patch, 23> kPatches = {{
+inline constexpr std::array<Patch, 25> kPatches = {{
     // Move entries: animation, next move, type, row, four flags.
     {MoveAt(NewId(636)), "012e00000d0001010000"},
     {MoveAt(NewId(637)), "013200000d0001010000"},
@@ -153,6 +155,7 @@ inline constexpr std::array<Patch, 23> kPatches = {{
     {MoveAt(NewId(653)), "016f3fff101119190000"},
     {MoveAt(NewId(750)), "019c0000042600000000"},
     {MoveAt(NewId(751)), "019d00830a2600000000"},
+    {MoveAt(NewId(556)), "009a0000020f1e1e0400"},
     // Two throws play another animation.
     {MoveAt(609), "016c"},
     {MoveAt(611), "0171"},
@@ -162,6 +165,7 @@ inline constexpr std::array<Patch, 23> kPatches = {{
     {TimingAt(NewId(595)), "000a0002001b00040000000000270000"},
     {TimingAt(NewId(596)), "000a0002001d00040000000000290000"},
     {TimingAt(NewId(598)), "000a0002001d00040000000000290000"},
+    {TimingAt(NewId(556)), "000d0004001b000400000006002d0000"},
     {TimingAt(NewId(653)), "000a0003001e000400000000002b0000"},
     {TimingAt(NewId(750)), "00520000000000040000000000520000"},
     {TimingAt(609), "00070002001800040000000000210000"},
