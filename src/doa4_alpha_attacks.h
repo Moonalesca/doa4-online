@@ -138,7 +138,7 @@ constexpr uint32_t MoveAt(uint32_t id) { return ab::kMoves + id * ab::kMoveSize;
 constexpr uint32_t TimingAt(uint32_t id) { return ab::kTiming + id * ab::kTimingSize; }
 constexpr uint32_t RowAt(uint32_t row) { return kAttackRows + row * kAttackRowSize; }
 
-inline constexpr std::array<Patch, 21> kPatches = {{
+inline constexpr std::array<Patch, 23> kPatches = {{
     // Move entries: animation, next move, type, row, four flags.
     {MoveAt(NewId(636)), "012e00000d0001010000"},
     {MoveAt(NewId(637)), "013200000d0001010000"},
@@ -161,6 +161,9 @@ inline constexpr std::array<Patch, 21> kPatches = {{
     {TimingAt(NewId(750)), "00520000000000040000000000520000"},
     {TimingAt(609), "00070002001800040000000000210000"},
     {TimingAt(611), "000c0002001a00040000000000280000"},
+    // Damage of the kicks on rows 173 and 174: 12 for DOA4's 20. The chain's third kick (575) is one of them.
+    {RowAt(173) + 0x2B, "0c"},
+    {RowAt(174) + 0x2B, "0c"},
     // Attack rows of the chain.
     {RowAt(kChainRow),
      "404a400b44a7404a40ce404a400e404a404a400e43574358ffffffffffffffff"

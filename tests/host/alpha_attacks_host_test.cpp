@@ -131,7 +131,7 @@ void TestTables() {
   for (const aa::Patch& p : aa::kPatches) CHECK(Whole(p.bytes));
   for (const aa::Patch& p : aa::kPatches) {
     const size_t size = p.bytes.size() / 2;
-    CHECK(size == 2 || size == 10 || size == 16 || size == 0x40);
+    CHECK(size == 1 || size == 2 || size == 10 || size == 16 || size == 0x40);
   }
   CHECK(aa::kVictimTiming.bytes.size() == 32);
   for (const aa::Script& s : aa::kScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
@@ -167,6 +167,9 @@ void CheckAttacks(Fake& f, uint32_t slot) {
   CHECK(g.Read(rows) * 256 + g.Read(rows + 1) == 666);
   CHECK(g.Read(pack + aa::MoveAt(aa::NewId(653)) + 5) == aa::kGrabRow);
   CHECK(g.Read(pack + aa::MoveAt(aa::NewId(595)) + 5) == aa::kChainRow);
+  for (const uint32_t row : {173u, 174u, aa::kChainRow, aa::kChainEndRow}) {
+    CHECK(g.Read(pack + aa::RowAt(row) + 0x2B) == 12);
+  }
   const uint32_t hits = f.Get32(pack + aa::kThrowRecords + aa::kThrowRow * aa::kThrowRecordSize + 8);
   CHECK(g.Read(hits) == 50 && g.Read(hits + 1) == 0xFF);
   for (const aa::Script& s : aa::kScripts) {

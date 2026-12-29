@@ -7,7 +7,7 @@ if not defined DOA4_LLVM_BIN set "DOA4_LLVM_BIN=C:\Program Files\LLVM\bin"
 set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_alpha_attacks_test"
 if not exist "%OUT%" mkdir "%OUT%"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0alpha_attacks_host_test.cpp" /Fo"%OUT%\\" /Fe"%OUT%\alpha_attacks_host_test.exe" %*
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0alpha_attacks_host_test.cpp" /Fo"%OUT%\\" /Fe"%OUT%\alpha_attacks_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
