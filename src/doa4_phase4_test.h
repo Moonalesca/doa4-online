@@ -9,14 +9,16 @@
 // one copy of the new pack a slot in memory of our own; the game's sub_823FB900 turns its offsets into addresses the
 // first time a slot needs it. StepSide() runs before each step of the two fighters and points a Kasumi's slot at that
 // copy or back at the game's. Pointer 22, the animation table, always stays the game's: the new animations go into
-// entries of it that no move uses (empty, or sharing one dummy animation with many others). No state is kept about what a slot holds: its pointers say it, so a slot the game loads
-// again is simply DOA4's again.
+// entries of it that no move uses (empty, or sharing one dummy animation with many others). No state is kept about what
+// a slot holds: its pointers say it, so a slot the game loads again is simply DOA4's again.
 //
 // The links. "In move A, the player has asked for move B" is the game's own string: a command of the pack puts B in the
 // fighter's next-move field. Step() decides when a link's B starts: from its frame on, and for needs_hit only after the
 // strike hit (the byte the game itself asks for moves that follow only on a hit, 0 when it was guarded). Until then the
-// game leaves a waiting move alone. When A comes to its end without a hit, B is dropped. Her teleports are ordinary moves:
-// the travel is in the animation, as in DOA4's own, so the game keeps her inside the stage.
+// game leaves a waiting move alone. When A comes to its end without a hit, B is dropped. A kick of two hits is two moves,
+// and the game forgets a waiting move when the second starts: a link with `carry` never starts B from A but hands it on
+// to that second move (Hold() and Release() around the game's step). Her teleports are ordinary moves: the travel is in
+// the animation, as in DOA4's own, so the game keeps her inside the stage.
 //
 // Header-only and free of the SDK, for tests/host/phase4_test_host_test.cpp.
 #pragma once
@@ -69,6 +71,7 @@ struct Anim {
 struct Link {
   uint16_t from, to, earliest, latest;
   bool needs_hit;
+  uint16_t carry;  // the second move of A's kick, 0 = an ordinary link
 };
 
 struct File {
@@ -154,8 +157,10 @@ inline std::string Parse(std::vector<uint8_t> bytes, File& out) {
   for (uint32_t i = 0; i < link_count; ++i) {
     const uint32_t o = links + kRowSize * i;
     const Link l{uint16_t(Be16At(b, o)),     uint16_t(Be16At(b, o + 2)), uint16_t(Be16At(b, o + 4)),
-                 uint16_t(Be16At(b, o + 6)), b[o + 8] != 0};
-    if (l.from == 0 || l.to == 0 || l.from >= moves || l.to >= moves || l.earliest > l.latest) return "bad link";
+                 uint16_t(Be16At(b, o + 6)), b[o + 8] != 0,            uint16_t(Be16At(b, o + 10))};
+    if (l.from == 0 || l.to == 0 || l.from >= moves || l.to >= moves || l.carry >= moves || l.earliest > l.latest) {
+      return "bad link";
+    }
     f.links.push_back(l);
   }
   out = std::move(f);
@@ -166,6 +171,11 @@ inline std::string Parse(std::vector<uint8_t> bytes, File& out) {
 struct Calls {
   std::function<void(uint32_t pack)> rebase;                               // sub_823FB900
   std::function<void(uint32_t side, uint32_t move, uint32_t flag)> start;  // sub_82504020
+};
+
+// A waiting move that Hold() has taken out of a fighter's next-move field for one step of the game.
+struct Held {
+  uint16_t from = 0, carry = 0, next = kNone;
 };
 
 enum class Pack : uint8_t { kOther, kGame, kTest };
@@ -245,11 +255,8 @@ class Test {
   bool Step(const GuestBytes& g, const Calls& calls, uint32_t side) const {
     if (!ready_ || side >= kSides) return false;
     const uint32_t fighter = kFighters + side * kFighterStride;
-    const uint32_t next = ReadBe16(g, fighter + kNextMoveOffset);
-    if (next == kNone || g.Read(fighter + kBorrowedOffset) != 0) return false;
-    if (Classify(g, g.Read(fighter + kSlotOffset)) != Pack::kTest) return false;
-    const Link* link = Find(ReadBe16(g, fighter + kMoveOffset), next);
-    if (link == nullptr) return false;
+    const Link* link = Waiting(g, fighter);
+    if (link == nullptr || link->carry != 0) return false;
 
     const uint8_t phase = g.Read(fighter + kPhaseOffset);
     const bool ending = phase == 1 || phase == 2;
@@ -264,6 +271,27 @@ class Test {
 
     calls.start(side, link->to, phase == 2 ? 3 : 0);  // the flag the game's own steps give in each case
     return true;
+  }
+
+  // Before the game's step of fighter `side`: takes out a waiting move that a carry link keeps from starting here.
+  Held Hold(const GuestBytes& g, uint32_t side) const {
+    if (!ready_ || side >= kSides) return {};
+    const uint32_t fighter = kFighters + side * kFighterStride;
+    const Link* link = Waiting(g, fighter);
+    if (link == nullptr || link->carry == 0) return {};
+    Drop(g, fighter);
+    return {link->from, link->carry, link->to};
+  }
+
+  // After it: puts the move back when she is still in the kick, in its first move or by now in its second.
+  void Release(const GuestBytes& g, uint32_t side, const Held& held) const {
+    if (held.next == kNone) return;
+    const uint32_t fighter = kFighters + side * kFighterStride;
+    const uint32_t move = ReadBe16(g, fighter + kMoveOffset);
+    if ((move != held.from && move != held.carry) || g.Read(fighter + kBorrowedOffset) != 0) return;
+    if (ReadBe16(g, fighter + kNextMoveOffset) != kNone) return;
+    g.Write(fighter + kNextMoveOffset, uint8_t(held.next >> 8));
+    g.Write(fighter + kNextMoveOffset + 1, uint8_t(held.next));
   }
 
  private:
@@ -321,6 +349,14 @@ class Test {
     if (!missing) return true;
     for (size_t i = 0; i < anims_.size(); ++i) WriteBe32(g, table + 4u * file_.anims[i].id, anims_[i]);
     return true;
+  }
+
+  // The link of the move a fighter is in and the move that waits, if there is one.
+  const Link* Waiting(const GuestBytes& g, uint32_t fighter) const {
+    const uint32_t next = ReadBe16(g, fighter + kNextMoveOffset);
+    if (next == kNone || g.Read(fighter + kBorrowedOffset) != 0) return nullptr;
+    if (Classify(g, g.Read(fighter + kSlotOffset)) != Pack::kTest) return nullptr;
+    return Find(ReadBe16(g, fighter + kMoveOffset), next);
   }
 
   const Link* Find(uint32_t from, uint32_t to) const {

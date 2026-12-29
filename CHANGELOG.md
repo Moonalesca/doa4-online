@@ -18,7 +18,7 @@
   keeps her DOA4 moves. The box is under **Alpha-152 playable** in the Esc menu's Extras tab, on by default.
 - **Phase 4 test moves (Kasumi), a test:** A box in the Esc menu's Extras tab, off by default. Kasumi gets a few of
   Phase 4's moves: when 8K hits, P+K teleports her into the air, where K kicks; when that hits, P+K teleports her to the
-  ground, where K kicks again. It needs a file made from your own DOA4 and DOA6 Last Round, which isn't part of the
+  ground, where K kicks again. 4K and 6K also go to the ground teleport. It needs a file made from your own DOA4 and DOA6 Last Round, which isn't part of the
   download. Offline only.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 

@@ -65,19 +65,21 @@ Calls GameCalls(PPCContext& ctx, uint8_t* base) {
       }};
 }
 
-// True: a link's move has started in this step.
-bool LinkStep(PPCContext& ctx, uint8_t* base) {
-  if (!Global().ready()) return false;
+// The step of one kind of move: a link's move starts, or the game's own step runs.
+void MoveStep(PPCContext& ctx, uint8_t* base, void (*game_step)(PPCContext&, uint8_t*)) {
+  if (!Global().ready()) return game_step(ctx, base);
   const auto r3 = ctx.r3;
   const uint32_t side = r3.u32 & 0xFF;
   const GuestBytes guest = Guest(base);
   if (Global().Step(guest, GameCalls(ctx, base), side)) {
     REXLOG_INFO("[doa4][PHASE4] player {}: link to move {}", side + 1,
                 guest.ReadBe32(kFighters + side * kFighterStride + kMoveOffset) >> 16);
-    return true;
+    return;
   }
+  const Held held = Global().Hold(guest, side);
   ctx.r3 = r3;
-  return false;
+  game_step(ctx, base);
+  Global().Release(guest, side, held);
 }
 
 }  // namespace
@@ -110,14 +112,6 @@ void BeforeFightStep(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace doa4::phase4_test
 
-REX_HOOK_RAW(sub_82511C40) {
-  if (!doa4::phase4_test::LinkStep(ctx, base)) __imp__sub_82511C40(ctx, base);
-}
-
-REX_HOOK_RAW(sub_82512008) {
-  if (!doa4::phase4_test::LinkStep(ctx, base)) __imp__sub_82512008(ctx, base);
-}
-
-REX_HOOK_RAW(sub_82513118) {
-  if (!doa4::phase4_test::LinkStep(ctx, base)) __imp__sub_82513118(ctx, base);
-}
+REX_HOOK_RAW(sub_82511C40) { doa4::phase4_test::MoveStep(ctx, base, __imp__sub_82511C40); }
+REX_HOOK_RAW(sub_82512008) { doa4::phase4_test::MoveStep(ctx, base, __imp__sub_82512008); }
+REX_HOOK_RAW(sub_82513118) { doa4::phase4_test::MoveStep(ctx, base, __imp__sub_82513118); }

@@ -30,7 +30,7 @@ void Put32(Bytes& b, size_t o, uint32_t v) { Put16(b, o, v >> 16), Put16(b, o + 
 
 constexpr uint32_t kGameSize = 0x4800, kPack = 0xC0, kPackSize = 0x5000;
 constexpr uint32_t kAnimRows = kPack + kPackSize, kAnimBody = kAnimRows + 32, kAnimSize = 44 * 4 + 16;
-constexpr uint32_t kLinkRows = kAnimBody + 2 * kAnimSize, kFileSize = kLinkRows + 3 * 12;
+constexpr uint32_t kLinkRows = kAnimBody + 2 * kAnimSize, kFileSize = kLinkRows + 4 * 12;
 constexpr uint32_t kNewMove = 100, kDummy = 0x21900000;
 constexpr uint32_t kBlock = 0x30000000, kTable = 0x20000000;
 
@@ -42,8 +42,8 @@ void Seal(Bytes& b) {
   Put32(b, 8, p4::Crc32(std::span<const uint8_t>(b).subspan(0x10)));
 }
 
-// Moves 100-102 are new. Links: 50 -> 100 on a hit, from frame 12 to 40; 100 -> 101; 101 -> 102 on a hit. Animation 700
-// takes an entry that shares dummy 650, animation 701 an empty one.
+// Moves 100-102 are new. Links: 50 -> 100 on a hit, from frame 12 to 40; 100 -> 101; 101 -> 102 on a hit;
+// 100 -> 102 is handed on to 101. Animation 700 takes an entry that shares dummy 650, animation 701 an empty one.
 Bytes GoodFile() {
   Bytes b(kFileSize);
   b[0] = 'P', b[1] = '4', b[2] = 'T', b[3] = '1';
@@ -62,11 +62,13 @@ Bytes GoodFile() {
     Put32(b, kAnimRows + 12 * a + 8, kAnimSize);
     for (uint32_t c = 0; c < 44; ++c) Put32(b, kAnimBody + a * kAnimSize + 4 * c, 44 * 4 + (c % 4) * 4);
   }
-  Put32(b, 0xAC, 3), Put32(b, 0xB0, kLinkRows);
-  const uint32_t links[3][5] = {{50, 100, 12, 40, 1}, {100, 101, 6, 0xFFFF, 0}, {101, 102, 10, 0xFFFF, 1}};
-  for (uint32_t l = 0; l < 3; ++l) {
+  Put32(b, 0xAC, 4), Put32(b, 0xB0, kLinkRows);
+  const uint32_t links[4][6] = {
+      {50, 100, 12, 40, 1, 0}, {100, 101, 6, 0xFFFF, 0, 0}, {101, 102, 10, 0xFFFF, 1, 0}, {100, 102, 0, 0xFFFF, 0, 101}};
+  for (uint32_t l = 0; l < 4; ++l) {
     for (uint32_t w = 0; w < 4; ++w) Put16(b, kLinkRows + 12 * l + 2 * w, links[l][w]);
     b[kLinkRows + 12 * l + 8] = uint8_t(links[l][4]);
+    Put16(b, kLinkRows + 12 * l + 10, links[l][5]);
   }
   Put32(b, 0xB4, kNewMove);
   Seal(b);
@@ -141,7 +143,7 @@ void TestParse() {
   p4::File f;
   CHECK(p4::Crc32(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("123456789"), 9)) == 0xCBF43926u);
   CHECK(p4::Parse(GoodFile(), f).empty());
-  CHECK(f.anims.size() == 2 && f.links.size() == 3 && f.first_new_move == kNewMove);
+  CHECK(f.anims.size() == 2 && f.links.size() == 4 && f.first_new_move == kNewMove);
   CHECK(f.links[0].needs_hit && !f.links[1].needs_hit && f.links[0].latest == 40 && f.anims[0].dummy == 650);
   CHECK(!p4::Parse({}, f).empty());
   {  // every length short of the whole file is refused
@@ -173,6 +175,7 @@ void TestParse() {
   refused(kAnimRows + 12, 700, true);    // the same number twice
   refused(kAnimRows, 1024, true);        // a number outside the table
   refused(kAnimRows + 2, 701, true);     // a dummy that is replaced itself
+  refused(kLinkRows + 10, 5000, true);
   refused(kLinkRows + 2, 5000, true);    // a move that is not there
 }
 
@@ -249,12 +252,43 @@ void TestLinks() {
   CHECK(!g.Step(2));
 }
 
+void TestCarry() {
+  Game g = Fight();
+  g.Side(0, true);
+  g.InMove(0, 100, 102, 9, 2, true);
+  CHECK(!g.Step(0) && g.starts == 0 && g.Next(0) == 102);  // never started from the first move
+  p4::Held held = g.test.Hold(g.Bytes(), 0);
+  CHECK(held.next == 102 && g.Next(0) == 0xFFFF);  // the game's step sees nothing waiting
+  g.test.Release(g.Bytes(), 0, held);
+  CHECK(g.Next(0) == 102);  // still in the first move
+
+  held = g.test.Hold(g.Bytes(), 0);
+  g.InMove(0, 101, 0xFFFF, 0, 0, false);  // the second move started
+  g.test.Release(g.Bytes(), 0, held);
+  CHECK(g.Next(0) == 102 && !g.Step(0) && g.Next(0) == 102);
+  CHECK(g.test.Hold(g.Bytes(), 0).next == 0xFFFF && g.Next(0) == 102);  // the ordinary link is left waiting
+  g.InMove(0, 101, 102, 10, 0, true);
+  CHECK(g.Step(0) && g.last_move == 102);
+
+  g.InMove(0, 100, 102, 9, 1, false);  // the kick missed and she stands again: forgotten
+  held = g.test.Hold(g.Bytes(), 0);
+  g.InMove(0, 0, 0xFFFF, 0, 0, false);
+  g.test.Release(g.Bytes(), 0, held);
+  CHECK(g.Next(0) == 0xFFFF);
+  g.InMove(0, 100, 102, 9, 1, false);  // the game has a move of its own waiting
+  held = g.test.Hold(g.Bytes(), 0);
+  g.InMove(0, 101, 7, 0, 0, false);
+  g.test.Release(g.Bytes(), 0, held);
+  CHECK(g.Next(0) == 7);
+}
+
 }  // namespace
 
 int main() {
   TestParse();
   TestPacks();
   TestLinks();
+  TestCarry();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

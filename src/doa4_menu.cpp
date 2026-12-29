@@ -266,7 +266,8 @@ constexpr const char* kAlphaBalanceNote =
 constexpr const char* kPhase4TestLabel = "Phase 4 test moves (Kasumi)";
 constexpr const char* kPhase4TestNote =
     "A test: Kasumi gets a few of Phase 4's moves. When 8K hits, P+K teleports her into the air; K kicks from there, and "
-    "when that hits, P+K teleports her to the ground; K kicks again. Offline only.";
+    "when that hits, P+K teleports her to the ground; K kicks again. 4K and 6K also go to the ground teleport. Offline "
+    "only.";
 constexpr const char* kPhase4TestMissingNote = "Needs the file phase4/kasumi_test.p4t in the user data folder.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
