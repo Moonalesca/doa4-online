@@ -29,6 +29,7 @@
 
 ### Fixed
 - **Alpha-152's preview in 21:9 and 32:9:** She was squashed on the character select screen (three quarters of her width in 21:9, half in 32:9). She now has the same proportions as the other fighters.
+- **Alpha-152's aura on the character select screen:** It spread over the whole screen. It now stays inside her own box.
 
 ## 0.4.48 (2026-12-26)
 
