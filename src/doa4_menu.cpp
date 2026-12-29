@@ -261,8 +261,8 @@ constexpr const char* kStoryRandomCpuCostumesNote =
     "cutscenes. Applies on the next Story run.";
 constexpr const char* kAlphaBalanceLabel = "Alpha-152: Dimensions balance";
 constexpr const char* kAlphaBalanceNote =
-    "Playing as Alpha-152 uses the move values of Dead or Alive Dimensions. The CPU's Alpha-152 in Story, Time "
-    "Attack and Survival is unchanged. Offline only.";
+    "Playing as Alpha-152 uses her attacks and move values of Dead or Alive Dimensions. The CPU's Alpha-152 in Story, "
+    "Time Attack and Survival is unchanged. Offline only.";
 constexpr const char* kPhase4TestLabel = "Phase 4 test moves (Kasumi)";
 constexpr const char* kPhase4TestNote =
     "A test: Kasumi gets a few of Phase 4's moves. When 8K hits, P+K teleports her into the air; K kicks from there, and "

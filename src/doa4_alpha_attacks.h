@@ -1,0 +1,405 @@
+// Alpha-152's Dead or Alive Dimensions attacks for a player's Alpha-152: a part of the Dimensions balance
+// (doa4_alpha_balance.h), under the same box.
+//
+// What she gets: Dimensions' command lists (a kick chain of four in place of DOA4's endless kick loop, follow-up kicks
+// on K alone, a low kick on down + F+K, a short teleport on F (the guard button) out of a landing pose, another strike
+// on plain P+K, other throw inputs, and a new throw), and the moves those lists need and DOA4 has not. All of it plays
+// animations DOA4 has. Her teleport attack (P out of a landing pose) and her new K strike need two animations that are
+// only in Dimensions' files: they are not here.
+//
+// Where it goes: new command lists, programs, grab rows and move scripts are written to a buffer of our own (one a
+// load slot), and the pointers of the loaded pack are set to them. The new moves take the ids of DOA4 strikes that
+// nothing starts (kNewMoves), and attack rows that no strike uses, so no table of the pack grows.
+//
+// The state lives in guest memory only: a pack has the attacks when its command list 18 points into the slot's buffer,
+// and the bytes that were replaced are kept in that buffer. A pack the game loads again is simply seen as DOA4's.
+//
+// The tables were read from both games' packs. Offsets are from the pack's start; a program's offset is its last byte,
+// because the game runs programs backwards (sub_82301EC8). `{n}` in a program is Dimensions' move n, one of kNewMoves.
+//
+// Header-only and free of the SDK, for tests/host/alpha_attacks_host_test.cpp.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <string_view>
+#include <vector>
+
+#include "doa4_alpha_balance.h"
+#include "doa4_guest.h"
+
+namespace doa4::alpha_attacks {
+
+namespace ab = doa4::alpha_balance;
+
+inline constexpr uint32_t kSlotBufferSize = 0x2000;
+inline constexpr uint32_t kBufferSize = kSlotBufferSize * ab::kSlots;
+
+// Header fields, as indices in the slot's table of pointers.
+inline constexpr uint32_t kGrabRowsField = 32;
+inline constexpr uint32_t kCommandCells = 0x8098;  // field 1: a pointer to each command list
+inline constexpr uint32_t kAttackRows = 0x2170, kAttackRowSize = 0x40;
+inline constexpr uint32_t kThrowRecords = 0x58F8, kThrowRecordSize = 24;  // field 6: move type 10 (the thrown one)
+inline constexpr uint32_t kScriptCells = 0x11110;                         // field 21: a pointer for each animation id
+inline constexpr uint32_t kGrabRowSize = 38, kGrabRowCount = 17;
+
+// Dimensions' move id -> the DOA4 id that carries it here. The one thrown (751) must come right after the thrower (750):
+// sub_82504418 reads the row index of the entry before.
+struct NewMove {
+  uint16_t dimensions;
+  uint16_t doa4;
+};
+inline constexpr std::array<NewMove, 8> kNewMoves = {{
+    {636, 408}, {637, 412}, {595, 414}, {596, 422}, {598, 441}, {653, 446}, {750, 606}, {751, 607},
+}};
+constexpr uint16_t NewId(uint16_t dimensions) {
+  for (const NewMove& m : kNewMoves) {
+    if (m.dimensions == dimensions) return m.doa4;
+  }
+  return 0;
+}
+
+inline constexpr uint32_t kChainRow = 89, kChainEndRow = 90;  // attack rows no strike of hers uses
+inline constexpr uint32_t kThrowRow = 38;                     // a throw record no throw of hers uses
+inline constexpr uint32_t kGrabRow = kGrabRowCount;           // the row added at the end
+
+// The new command lists. Four hex digits: a program DOA4 has, by its offset; anything longer: a new program's bytes.
+struct List {
+  uint32_t index;
+  std::string_view programs;
+};
+inline constexpr std::array<List, 15> kLists = {{
+    // P out of the pose after a caught hold, to 494: gone
+    {5, "6b64 6b54 6b74 6b84 6b94 6ba4 6bb4 6bc4 6bd4 6bf4 6c04 6c14 6c24"},
+    {8, "7ac0 7b45 7b59 791d 7b25 63f6"},  // the F motion to 547: gone, here and in list 20
+    {12, ""},                              // K commands 208-210: gone, here and in 13-15
+    {13, ""},
+    {14, "660e"},
+    {15, ""},
+    {20,
+     "7aac 960022200002020040000206000100020c00 960022400002020020000206000100020c00 7ad4 "
+     "970022100002020040000206000100020c00 970022400002020010000206000100020c00"},
+    // Plain P+K leaves lists 21 and 25; list 25 gives move 328.
+    {21,
+     "66e1 66f3 de02220000040200100906000200021a 6d30 6412 6363 b10022000004020010000202004000020600020002 "
+     "b10022000004020040000202001000020600020002 6d44 641e 639f 63ab"},
+    {22, "6701 6701 652f 6543 1302221c4000030000020800500002060004000225 65a0 65b8 655a 661e 662a 6d96 6da2"},
+    // Throws
+    {23,
+     "790d 6d0222100990098009900910095009400923000306 6d02221000028000021000024000021a000306 "
+     "6e022210095009400910095009400923000306 6e02221000024000021000024000021a000306 "
+     "6302225000020000020c0050000220000306 6302221000140a000306 6302224000030000020c005000022000030625 "
+     "63022240000300000219005000040100030625 63022290500d1000020c005000022000030625 "
+     "63022290400d1000020c005000022000030625 781c 794b 7958 78f3 7903 {653}220000040200500a06000306 "
+     "{653}22100002020040000206000306 {653}22400002020010000206000306 {653}22500b01000306 7975 "
+     "690222100c01000306 6102220306"},
+    {24, "6401 490122100002020040000206000506 490122400002020010000206000506 6857 66d0"},
+    {25, "7b32 67bd 67c9 4801221b0606"},
+    // P after a caught hold, to 549: gone
+    {29, "72d9 72f9 7319 70f9 7109 7119 7541 6cfd 6d0d 6d1d 76e5 76f5 6d65 6d75 6d85 7745 7755 7765"},
+    // Kicks: the chain, and K alone after 454 455 476 477 492 493
+    {30,
+     "6fed 460222440214640020000202008000020600040002 460222440214640080000202002000020600040002 6ffd "
+     "4602223f0214640020000202008000020600040002 4602223f0214640080000202002000020600040002 "
+     "460222{595}146400a00004040002 460222{595}14640020000202008000020600040002 "
+     "460222{595}14640080000202002000020600040002 6a40 6a2c 6a54 e40122dc01146400040002 e40122dd01146400040002 "
+     "ce0122c701146400040002 d40122c601146400040002 6b24 6b10 f90122ed01146400040002 f40122ec01146400040002 "
+     "7564 7578 758c 75a0 687c 6890 76a0 76d4 780c 68a4 68b8 68dd 4c0222{595}146400100004040002 "
+     "4c02223f02146400100004040002 4c02224402146400100004040002 4b02224302146400100004040002 "
+     "4b02224102146400100004040002 6e64 6e53 6e41 6e89 6e9b 6eac 6ec0 6e0b 6e1c 751e 7530 7420 7498 74ac 72e9 "
+     "7309 7329 71b9 7359 7369 71c9 767d 768d 76b1 76c1 70d4 70e8 73c5 726d {595}227a011264000400027a0113 7339 "
+     "740d 72b9 75b1 6cd5 6ce2 6cee 7725 77c9 77d9 77e9 77f9 7705 7715 6cc5 {595}22b300126400040002b30013 "
+     "{596}22{595}146400040002 3f0222{596}146400040002 {598}223f02146400040002 {595}224102146400040002 "
+     "{595}224302146400040002 6df9 {595}223c02146400040002 6efe 69d5 69f2 6ac9 6ad6 6d55 7735"},
+    // F+K, with down after 490-492
+    {32,
+     "7433 72c8 75e7 760b 75c0 eb0122ea011264001000050506ea0113 ec0122eb011464001000050506 "
+     "ed0122ec011464001000050506 f90122ed011464000506"},
+}};
+
+// Lists built in code: 18 = these, then the short teleports; 31 (F+P to 623 after a caught hold) = nothing.
+inline constexpr std::string_view kList18 = "66ca 678d 67d9 67e9";
+inline constexpr uint32_t kPoseList = 18, kEmptyList = 31;
+
+// The landing poses F (the guard button) leaves with the short teleport. Out of the first group it is 636 when she faces
+// her opponent and 637 (636 with a half turn) when she has her back to it; out of the second the other way round.
+inline constexpr std::array<uint16_t, 16> kPosesFacing = {418, 466, 472, 488, 503, 508, 540, 545,
+                                                          554, 561, 584, 594, 598, 676, 696, 710};
+inline constexpr std::array<uint16_t, 10> kPosesTurned = {457, 460, 479, 482, 495, 498, 642, 646, 684, 638};
+
+// Bytes written into the pack.
+struct Patch {
+  uint32_t offset;
+  std::string_view bytes;  // hex
+};
+constexpr uint32_t MoveAt(uint32_t id) { return ab::kMoves + id * ab::kMoveSize; }
+constexpr uint32_t TimingAt(uint32_t id) { return ab::kTiming + id * ab::kTimingSize; }
+constexpr uint32_t RowAt(uint32_t row) { return kAttackRows + row * kAttackRowSize; }
+
+inline constexpr std::array<Patch, 23> kPatches = {{
+    // Move entries: animation, next move, type, row, four flags.
+    {MoveAt(NewId(636)), "012e00000d0001010000"},
+    {MoveAt(NewId(637)), "013200000d0001010000"},
+    {MoveAt(NewId(595)), "025c0000035916160400"},
+    {MoveAt(NewId(596)), "025d0000035a160d0400"},
+    {MoveAt(NewId(598)), "025d0000035a160d0400"},
+    {MoveAt(NewId(653)), "016f3fff101119190000"},
+    {MoveAt(NewId(750)), "019c0000042600000000"},
+    {MoveAt(NewId(751)), "019d00830a2600000000"},
+    // Two throws play another animation.
+    {MoveAt(609), "016c"},
+    {MoveAt(611), "0171"},
+    // Timing: startup, active, recovery, ...
+    {TimingAt(NewId(636)), "00000000000000000000000100150000"},
+    {TimingAt(NewId(637)), "00000000000000000000000100150000"},
+    {TimingAt(NewId(595)), "000a0002001b00040000000000270000"},
+    {TimingAt(NewId(596)), "000a0002001d00040000000000290000"},
+    {TimingAt(NewId(598)), "000a0002001d00040000000000290000"},
+    {TimingAt(NewId(653)), "000a0003001e000400000000002b0000"},
+    {TimingAt(NewId(750)), "00520000000000040000000000520000"},
+    {TimingAt(609), "00070002001800040000000000210000"},
+    {TimingAt(611), "000c0002001a00040000000000280000"},
+    // Damage of the kicks on rows 173 and 174: 12 for DOA4's 20. The chain's third kick (575) is one of them.
+    {RowAt(173) + 0x2B, "0c"},
+    {RowAt(174) + 0x2B, "0c"},
+    // Attack rows of the chain.
+    {RowAt(kChainRow),
+     "404a400b44a7404a40ce404a400e404a404a400e43574358ffffffffffffffff"
+     "00030a00ffff00140b00000c000000003e99999a000003e703ea000103ed0000"},
+    {RowAt(kChainEndRow),
+     "40d2400944a540404042ffffffffffffffffffff43574358ffffffffffffffff"
+     "00010900ffff000f0000000c000000003e99999a000003e703ea000103ed0000"},
+}};
+inline constexpr Patch kVictimTiming = {TimingAt(NewId(751)), "00520000000000000025000000520000"};
+
+// The new throw: its record (the hit list's address goes in at +8), one hit of 50, and its grab row.
+inline constexpr std::string_view kThrowRecord = "3f8ccccd01010000000000000000000040a0000000000000";
+inline constexpr std::string_view kThrowHits = "32ff";
+inline constexpr std::string_view kNewGrabRow =
+    "ffffffffffffffff{750}{750}02a202a2ffffffffffffffffffffffffffffffff000100030075";
+// Grab row 0 (plain F+P) leads to 666 in place of 170 in its first two columns.
+inline constexpr uint16_t kOldGrab = 170, kNewGrab = 666;
+
+// Move scripts by animation id, for the short teleport.
+struct Script {
+  uint32_t animation;
+  std::string_view words;
+};
+inline constexpr std::array<Script, 2> kScripts = {{
+    {302,
+     "0000025900010002000a001f0003002000000003105f004b0000002a0001000100020000026200010002000a004a000a"
+     "004c00000008000000010009002000020001000b001f000000510001002b0001000e0051000100450000000affff"},
+    {306,
+     "0000025900010002000a001f0003002000000003105f004b0000003200b4002a0001000100020000026200010002000a"
+     "004a000a004c00000008000000010009002000020001000b001f000000510001002b0001000e0051000100450000000a"
+     "ffff"},
+}};
+
+namespace detail {
+
+constexpr int Hex(char c) {
+  return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+// `{n}` becomes the new move's id, low byte first in programs and high byte first elsewhere. Empty when malformed.
+inline std::vector<uint8_t> Bytes(std::string_view text, bool low_first) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] == '{') {
+      uint32_t n = 0;
+      for (++i; i < text.size() && text[i] != '}'; ++i) n = n * 10 + uint32_t(text[i] - '0');
+      ++i;
+      const uint16_t id = NewId(uint16_t(n));
+      if (id == 0) return {};
+      out.push_back(uint8_t(low_first ? id : id >> 8));
+      out.push_back(uint8_t(low_first ? id >> 8 : id));
+      continue;
+    }
+    if (i + 1 >= text.size() || Hex(text[i]) < 0 || Hex(text[i + 1]) < 0) return {};
+    out.push_back(uint8_t(Hex(text[i]) * 16 + Hex(text[i + 1])));
+    i += 2;
+  }
+  return out;
+}
+
+inline void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
+  for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(v >> shift));
+}
+
+}  // namespace detail
+
+struct Write {
+  uint32_t address;
+  std::vector<uint8_t> bytes;
+};
+
+// Everything for one slot: the buffer's contents and the writes that make the pack use them.
+struct Plan {
+  bool ok = false;
+  std::vector<uint8_t> buffer;  // from the slot buffer's start
+  uint32_t saved = 0;           // offset in the buffer where the replaced bytes are kept
+  std::vector<Write> writes;
+};
+
+// `grab_rows`: the pack's own grab rows (kGrabRowCount rows).
+inline Plan Build(uint32_t slot, uint32_t pack, uint32_t buffer, const std::vector<uint8_t>& grab_rows) {
+  Plan plan;
+  std::vector<uint8_t>& out = plan.buffer;
+  bool good = grab_rows.size() == kGrabRowSize * kGrabRowCount;
+  const auto here = [&] { return buffer + uint32_t(out.size()); };
+  const auto align = [&] {
+    while (out.size() % 4 != 0) out.push_back(0);
+  };
+  const auto pointer = [&](uint32_t address, uint32_t value) {
+    Write w{address, {}};
+    detail::AppendBe32(w.bytes, value);
+    plan.writes.push_back(std::move(w));
+  };
+  const auto add = [&](const std::vector<uint8_t>& bytes) {
+    good = good && !bytes.empty();
+    const uint32_t at = here();
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    return at;
+  };
+
+  // A list's new programs first, then the list itself: addresses of the programs' last bytes, ended by a 0.
+  const auto parse = [&](std::string_view text) {
+    std::vector<uint32_t> entries;
+    while (!text.empty()) {
+      const size_t end = text.find(' ');
+      const std::string_view word = text.substr(0, end);
+      text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+      const std::vector<uint8_t> bytes = detail::Bytes(word, true);
+      if (bytes.size() == 2 && word.size() == 4) {
+        entries.push_back(pack + bytes[0] * 256u + bytes[1]);
+      } else {
+        entries.push_back(add(bytes) + uint32_t(bytes.size()) - 1);
+      }
+    }
+    return entries;
+  };
+  const auto finish = [&](uint32_t index, const std::vector<uint32_t>& entries) {
+    align();
+    pointer(pack + kCommandCells + 4 * index, here());
+    for (const uint32_t e : entries) detail::AppendBe32(out, e);
+    detail::AppendBe32(out, 0);
+  };
+  for (const List& list : kLists) finish(list.index, parse(list.programs));
+  finish(kEmptyList, {});
+
+  std::vector<uint32_t> entries = parse(kList18);
+  const auto poses = [&](const auto& sources, uint16_t facing, uint16_t turned) {
+    for (const bool back : {false, true}) {
+      const uint16_t result = NewId(back ? turned : facing);
+      for (const uint16_t source : sources) {
+        // result; now in move `source`; window; F newly pressed; facing the opponent (0x23) or not (0x19)
+        const std::vector<uint8_t> program = {uint8_t(result),
+                                              uint8_t(result >> 8),
+                                              0x22,
+                                              uint8_t(source),
+                                              uint8_t(source >> 8),
+                                              0x14,
+                                              uint8_t(source == 457 ? 0x64 : 0xFF),
+                                              0x00,
+                                              0x01,
+                                              0x00,
+                                              0x02,
+                                              uint8_t(back ? 0x19 : 0x23)};
+        entries.push_back(add(program) + uint32_t(program.size()) - 1);
+      }
+    }
+  };
+  poses(kPosesFacing, 636, 637);
+  poses(kPosesTurned, 637, 636);
+  finish(kPoseList, entries);
+
+  // Grab rows: the pack's, with row 0 changed and a row added.
+  align();
+  pointer(ab::kPackPointers + slot * ab::kPackPointersStride + 4 * kGrabRowsField, here());
+  std::vector<uint8_t> rows = grab_rows;
+  for (uint32_t i = 0; good && i < 4; i += 2) {
+    good = rows[i] * 256u + rows[i + 1] == kOldGrab;
+    rows[i] = uint8_t(kNewGrab >> 8);
+    rows[i + 1] = uint8_t(kNewGrab);
+  }
+  const std::vector<uint8_t> new_row = detail::Bytes(kNewGrabRow, false);
+  good = good && new_row.size() == kGrabRowSize;
+  rows.insert(rows.end(), new_row.begin(), new_row.end());
+  add(rows);
+
+  align();
+  const uint32_t hits = add(detail::Bytes(kThrowHits, false));
+  Write record{pack + kThrowRecords + kThrowRow * kThrowRecordSize, detail::Bytes(kThrowRecord, false)};
+  good = good && record.bytes.size() == kThrowRecordSize;
+  for (uint32_t i = 0; good && i < 4; ++i) record.bytes[8 + i] = uint8_t(hits >> (24 - 8 * i));
+  plan.writes.push_back(std::move(record));
+
+  for (const Script& s : kScripts) {
+    align();
+    pointer(pack + kScriptCells + 4 * s.animation, here());
+    add(detail::Bytes(s.words, false));
+  }
+  const auto patch = [&](const Patch& p) {
+    plan.writes.push_back({pack + p.offset, detail::Bytes(p.bytes, false)});
+    good = good && !plan.writes.back().bytes.empty();
+  };
+  for (const Patch& p : kPatches) patch(p);
+  patch(kVictimTiming);
+
+  align();
+  plan.saved = uint32_t(out.size());
+  uint32_t saved_size = 0;
+  for (const Write& w : plan.writes) saved_size += uint32_t(w.bytes.size());
+  plan.ok = good && plan.saved + saved_size <= kSlotBufferSize;
+  return plan;
+}
+
+enum class Result : uint8_t { kNothing, kAdded, kRemoved, kFailed };
+
+inline bool Has(const GuestBytes& g, uint32_t pack, uint32_t buffer) {
+  const uint32_t list = g.ReadBe32(pack + kCommandCells + 4 * kPoseList);
+  return list >= buffer && list < buffer + kSlotBufferSize;
+}
+
+// Gives the pack of `slot` the attacks when it has the Dimensions balance, and takes them away when it has not.
+// `buffers`: kBufferSize bytes of guest memory, 4-aligned; 0 = none.
+inline Result StepSlot(const GuestBytes& g, uint32_t slot, uint32_t buffers) {
+  if (buffers == 0) return Result::kNothing;
+  const ab::Pack state = ab::Classify(g, slot);
+  if (state != ab::Pack::kDoa4 && state != ab::Pack::kDimensions) return Result::kNothing;
+  const uint32_t pack = g.ReadBe32(ab::kPackBuffers + slot * ab::kPackBuffersStride);
+  const uint32_t buffer = buffers + slot * kSlotBufferSize;
+  const bool has = Has(g, pack, buffer), want = state == ab::Pack::kDimensions;
+  if (has == want) return Result::kNothing;
+
+  // While the pack has the attacks its first kGrabRowCount grab rows are ours; only row 0 differs, and Build checks it.
+  const uint32_t grabs = g.ReadBe32(ab::kPackPointers + slot * ab::kPackPointersStride + 4 * kGrabRowsField);
+  std::vector<uint8_t> rows(kGrabRowSize * kGrabRowCount);
+  for (uint32_t i = 0; i < rows.size(); ++i) rows[i] = g.Read(grabs + i);
+  if (has) {
+    rows[0] = rows[2] = uint8_t(kOldGrab >> 8);
+    rows[1] = rows[3] = uint8_t(kOldGrab);
+  }
+  const Plan plan = Build(slot, pack, buffer, rows);
+  if (!plan.ok) return Result::kFailed;
+
+  uint32_t saved = buffer + plan.saved;
+  if (want) {
+    for (uint32_t i = 0; i < plan.buffer.size(); ++i) g.Write(buffer + i, plan.buffer[i]);
+    for (const Write& w : plan.writes) {
+      for (uint32_t i = 0; i < w.bytes.size(); ++i) g.Write(saved++, g.Read(w.address + i));
+    }
+    for (const Write& w : plan.writes) {
+      for (uint32_t i = 0; i < w.bytes.size(); ++i) g.Write(w.address + i, w.bytes[i]);
+    }
+    return Result::kAdded;
+  }
+  for (const Write& w : plan.writes) {
+    for (uint32_t i = 0; i < w.bytes.size(); ++i) g.Write(w.address + i, g.Read(saved++));
+  }
+  return Result::kRemoved;
+}
+
+}  // namespace doa4::alpha_attacks

@@ -15,7 +15,7 @@
 // The links. "In move A, the player has asked for move B" is the game's own string: a command of the pack puts B in the
 // fighter's next-move field. Step() decides when a link's B starts: from its frame on, and for needs_hit only after the
 // strike hit (the byte the game itself asks for moves that follow only on a hit, 0 when it was guarded). Until then the
-// game leaves a waiting move alone. When A comes to its end without a hit, B is dropped. A kick of two hits is two moves,
+// game leaves a waiting move alone. When A ends without a hit, B is dropped. A kick of two hits is two moves,
 // and the game forgets a waiting move when the second starts: a link with `carry` never starts B from A but hands it on
 // to that second move (Hold() and Release() around the game's step). Her teleports are ordinary moves: the travel is in
 // the animation, as in DOA4's own, so the game keeps her inside the stage.
