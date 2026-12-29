@@ -13,6 +13,7 @@
 
 #include "doa4_alpha_balance.h"
 #include "doa4_guest.h"
+#include "doa4_phase4_test_hooks.h"
 #include "doa4_sdk.h"
 #include "doa4_vanilla.h"
 #include "net/np_session.h"
@@ -52,5 +53,6 @@ REX_HOOK_RAW(sub_82510EF8) {
         break;
     }
   }
+  doa4::phase4_test::BeforeFightStep(ctx, base);  // the game's function takes no arguments
   __imp__sub_82510EF8(ctx, base);
 }

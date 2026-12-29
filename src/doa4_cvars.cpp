@@ -224,6 +224,10 @@ REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
 // DOA4's moveset (doa4_alpha_balance.h). Live, offline only (off in a session and in a DOA ONLINE room), never carried.
 REXCVAR_DEFINE_BOOL(doa4_alpha152_balance, true, "DOA4",
                     "Give a player's Alpha-152 her Dead or Alive Dimensions balance (offline; the boss is unchanged)");
+// Extras tab: Kasumi gets some of Phase 4's moves as a test (doa4_phase4_test.h), when phase4/kasumi_test.p4t is in the
+// user data folder. Live, offline only (off in a session and in a DOA ONLINE room), never carried.
+REXCVAR_DEFINE_BOOL(doa4_phase4_test, false, "DOA4",
+                    "Test: give Kasumi some of Phase 4's moves (offline; needs phase4/kasumi_test.p4t)");
 // Extras tab: randomize CPU costumes in Story Mode (doa4_cpu_costumes.h). Opt-in (default off) because some costumes
 // may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",

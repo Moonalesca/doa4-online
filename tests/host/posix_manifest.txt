@@ -266,3 +266,4 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !xdvdfs | windows header: tests/host/xdvdfs_host_test.cpp:7 windows.h
 !xenos_msaa_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 pc_settings | tests/host/pc_settings_host_test.cpp src/doa4_pc_settings.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
+phase4_test | tests/host/phase4_test_host_test.cpp | -D_GLIBCXX_ASSERTIONS

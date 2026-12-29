@@ -1,0 +1,359 @@
+// Phase 4's test moves on Kasumi (Extras tab, cvar doa4_phase4_test, off by default): the file and the links.
+//
+// The moves are in a file made on the player's own PC from their own DOA4 and DOA6 Last Round, phase4/kasumi_test.p4t
+// in the user data folder. Without it nothing here does anything. The file holds a larger copy of Kasumi's fighter
+// pack (anm.afs entry 6): everything DOA4 has at its old place, the new moves behind it. It also holds the new
+// animations and two small tables, the jumps and the links.
+//
+// The packs. Every load slot (0-3) has 33 pointers into the pack the game loaded for it (0x830AD870). Install() puts
+// one copy of the new pack a slot in memory of our own; the game's sub_823FB900 turns its offsets into addresses the
+// first time a slot needs it. StepSide() runs before each step of the two fighters and points a Kasumi's slot at that
+// copy or back at the game's. Pointer 22, the animation table, always stays the game's: the new animations go into
+// entries of it that are empty. No state is kept about what a slot holds: its pointers say it, so a slot the game loads
+// again is simply DOA4's again.
+//
+// The links. "In move A, the player has asked for move B" is the game's own string: a command of the pack puts B in the
+// fighter's next-move field. Step() decides when a link's B starts: from its frame on, and for needs_hit only after the
+// strike hit (the byte the game itself asks for moves that follow only on a hit, 0 when it was guarded). Until then the
+// game leaves a waiting move alone. When A comes to its end without a hit, B is dropped. A link with a jump row starts
+// B through the game's teleport function (sub_824FD2C0) with that row, which has the layout of the game's own.
+//
+// Header-only and free of the SDK, for tests/host/phase4_test_host_test.cpp.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "doa4_guest.h"
+
+namespace doa4::phase4_test {
+
+inline constexpr uint32_t kFields = 33;       // header fields of a fighter pack
+inline constexpr uint32_t kAnimField = 22;    // the slot's animation table; not from the pack (sub_823FE150)
+inline constexpr uint32_t kMoveSize = 10;
+inline constexpr uint32_t kSlots = 4;
+inline constexpr uint32_t kSides = 2;
+inline constexpr uint32_t kAnimChannels = 44;
+inline constexpr uint32_t kAnimTableSize = 1024;
+inline constexpr uint32_t kJumpSize = 48;
+inline constexpr uint32_t kFileHeaderSize = 0xC0;
+inline constexpr uint32_t kMaxFileSize = 8u << 20;
+inline constexpr uint16_t kNone = 0xFFFF;
+
+inline constexpr uint32_t kPackPointers = 0x830AD870, kPackPointersStride = 132;
+inline constexpr uint32_t kPackBuffers = 0x83035D5C, kPackBuffersStride = 56;  // be32: where a slot's pack is loaded
+inline constexpr uint32_t kFighters = 0x83033B40, kFighterStride = 156;
+inline constexpr uint32_t kActiveOffset = 0x20;     // u8
+inline constexpr uint32_t kMoveOffset = 0x32;       // be16: the move she is in
+inline constexpr uint32_t kNextMoveOffset = 0x34;   // be16: the move asked for, 0xFFFF = none
+inline constexpr uint32_t kBorrowedOffset = 0x36;   // u8: 1 = the move is from the opponent's pack
+inline constexpr uint32_t kStateOffset = 0x37;      // u8: 0 = neutral
+inline constexpr uint32_t kPhaseOffset = 0x3F;      // u8: 1 = the move has ended, 2 = the next move may start
+inline constexpr uint32_t kSlotOffset = 0x98;       // u8
+inline constexpr uint32_t kSideBlocks = 0x83101918, kSideBlockStride = 592;
+inline constexpr uint32_t kElapsedOffset = 0x1E;    // be16: frames into the move
+inline constexpr uint32_t kStrikeHitOffset = 0x37;  // u8: 1 = her strike hit and was not guarded
+
+struct Anim {
+  uint16_t id;
+  uint32_t offset, size;
+};
+
+struct Link {
+  uint16_t from, to, earliest, latest;
+  int16_t jump;
+  bool needs_hit;
+};
+
+struct File {
+  std::vector<uint8_t> bytes;
+  std::array<uint32_t, kFields> game_header{};  // DOA4's own pack
+  std::array<uint32_t, kFields> header{};       // the larger one
+  uint32_t pack = 0, pack_size = 0;
+  uint32_t jumps = 0, jump_count = 0;
+  uint32_t first_new_move = 0;
+  std::vector<Anim> anims;
+  std::vector<Link> links;
+};
+
+inline uint32_t Be16At(std::span<const uint8_t> b, size_t o) { return (uint32_t(b[o]) << 8) | b[o + 1]; }
+inline uint32_t Be32At(std::span<const uint8_t> b, size_t o) { return (Be16At(b, o) << 16) | Be16At(b, o + 2); }
+
+inline uint32_t Crc32(std::span<const uint8_t> bytes) {
+  uint32_t crc = 0xFFFFFFFFu;
+  for (const uint8_t b : bytes) {
+    crc ^= b;
+    for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+
+// Reads a kasumi_test.p4t (every value big-endian). Returns what is wrong with it, empty when it is good.
+inline std::string Parse(std::vector<uint8_t> bytes, File& out) {
+  File f;
+  f.bytes = std::move(bytes);
+  const std::span<const uint8_t> b(f.bytes);
+  const uint32_t size = uint32_t(b.size());
+  if (b.size() < kFileHeaderSize || b.size() > kMaxFileSize) return "wrong size";
+  if (b[0] != 'P' || b[1] != '4' || b[2] != 'T' || b[3] != '1') return "not a Phase 4 test file";
+  if (Be32At(b, 0x0C) != 1) return "made for another version";
+  if (Be32At(b, 0x04) != size) return "incomplete";
+  if (Be32At(b, 0x08) != Crc32(b.subspan(0x10))) return "damaged";
+  const auto inside = [size](uint32_t offset, uint64_t length) {
+    return offset >= kFileHeaderSize && offset % 4 == 0 && offset + length <= size;
+  };
+
+  const uint32_t game_size = Be32At(b, 0x94);
+  f.pack = Be32At(b, 0x9C);
+  f.pack_size = Be32At(b, 0xA0);
+  if (f.pack_size < kFields * 4 || !inside(f.pack, f.pack_size)) return "bad pack";
+  for (uint32_t i = 0; i < kFields; ++i) {
+    f.game_header[i] = Be32At(b, 0x10 + 4 * i);
+    f.header[i] = Be32At(b, f.pack + 4 * i);
+    if (f.game_header[i] >= game_size || f.header[i] >= f.pack_size) return "bad pack header";
+    if (i != kAnimField && (f.game_header[i] == 0) != (f.header[i] == 0)) return "pack headers do not match";
+  }
+  // doa4_move_guard.h measures the move table up to field 2.
+  if (f.header[0] < kFields * 4 || f.header[2] <= f.header[0]) return "bad move table";
+  const uint32_t moves = (f.header[2] - f.header[0]) / kMoveSize;
+  f.first_new_move = Be32At(b, 0xBC);
+  if (f.first_new_move == 0 || f.first_new_move >= moves) return "no new moves";
+
+  const uint32_t anim_count = Be32At(b, 0xA4), anims = Be32At(b, 0xA8);
+  if (anim_count > kAnimTableSize || !inside(anims, uint64_t(anim_count) * 12)) return "bad animation list";
+  for (uint32_t i = 0; i < anim_count; ++i) {
+    const Anim a{uint16_t(Be16At(b, anims + 12 * i)), Be32At(b, anims + 12 * i + 4), Be32At(b, anims + 12 * i + 8)};
+    if (a.id == 0 || a.id >= kAnimTableSize || a.size < kAnimChannels * 4 || !inside(a.offset, a.size)) {
+      return "bad animation";
+    }
+    for (const Anim& other : f.anims) {
+      if (other.id == a.id) return "two animations with one number";
+    }
+    for (uint32_t c = 0; c < kAnimChannels; ++c) {
+      const uint32_t channel = Be32At(b, a.offset + 4 * c);
+      if (channel < kAnimChannels * 4 || channel >= a.size || channel % 4 != 0) return "bad animation channel";
+    }
+    f.anims.push_back(a);
+  }
+
+  f.jump_count = Be32At(b, 0xAC);
+  f.jumps = Be32At(b, 0xB0);
+  if (f.jump_count > 256 || (f.jump_count != 0 && !inside(f.jumps, uint64_t(f.jump_count) * kJumpSize))) {
+    return "bad jump list";
+  }
+  const uint32_t link_count = Be32At(b, 0xB4), links = Be32At(b, 0xB8);
+  if (link_count == 0 || link_count > 1024 || !inside(links, uint64_t(link_count) * 12)) return "bad link list";
+  for (uint32_t i = 0; i < link_count; ++i) {
+    const uint32_t o = links + 12 * i;
+    const Link l{uint16_t(Be16At(b, o)),     uint16_t(Be16At(b, o + 2)), uint16_t(Be16At(b, o + 4)),
+                 uint16_t(Be16At(b, o + 6)), int16_t(Be16At(b, o + 8)),  b[o + 10] != 0};
+    if (l.from == 0 || l.to == 0 || l.from >= moves || l.to >= moves || l.earliest > l.latest) return "bad link";
+    if (l.jump < -1 || l.jump >= int32_t(f.jump_count)) return "bad link jump";
+    if (l.jump >= 0) {
+      // sub_824FD2C0 reads the move from the row, and jumps at any time only when byte 6 is 0.
+      const uint32_t row = f.jumps + uint32_t(l.jump) * kJumpSize;
+      if (Be16At(b, row + 2) != l.to || b[row + 6] != 0) return "a jump does not match its link";
+    }
+    f.links.push_back(l);
+  }
+  out = std::move(f);
+  return {};
+}
+
+// What the test asks of the game while a fight runs.
+struct Calls {
+  std::function<void(uint32_t pack)> rebase;                                  // sub_823FB900
+  std::function<void(uint32_t side, uint32_t move, uint32_t flag)> start;     // sub_82504020
+  std::function<void(uint32_t side, uint32_t move, uint32_t row)> jump;       // sub_824FD2C0
+};
+
+enum class Pack : uint8_t { kOther, kGame, kTest };
+enum class Result : uint8_t { kNothing, kToTest, kToGame, kAnimationInUse };
+
+class Test {
+ public:
+  static uint32_t BlockSize(const File& f) {
+    uint32_t size = kSlots * Align(f.pack_size) + Align(f.jump_count * kJumpSize);
+    for (const Anim& a : f.anims) size += Align(a.size);
+    return size;
+  }
+
+  // Copies the file into `block` (BlockSize() bytes of guest memory).
+  void Install(const GuestBytes& g, uint32_t block, File file) {
+    file_ = std::move(file);
+    const auto copy = [&](uint32_t to, uint32_t from, uint32_t size) {
+      for (uint32_t i = 0; i < size; ++i) g.Write(to + i, file_.bytes[from + i]);
+    };
+    uint32_t at = block;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      packs_[s] = at;
+      rebased_[s] = false;
+      copy(at, file_.pack, file_.pack_size);
+      at += Align(file_.pack_size);
+    }
+    jumps_ = at;
+    copy(at, file_.jumps, file_.jump_count * kJumpSize);
+    at += Align(file_.jump_count * kJumpSize);
+    anims_.clear();
+    for (const Anim& a : file_.anims) {
+      copy(at, a.offset, a.size);
+      for (uint32_t c = 0; c < kAnimChannels; ++c) {
+        WriteBe32(g, at + 4 * c, at + Be32At(file_.bytes, a.offset + 4 * c));
+      }
+      anims_.push_back(at);
+      at += Align(a.size);
+    }
+    ready_ = true;
+  }
+
+  bool ready() const { return ready_; }
+
+  // Which pack a slot points at. kOther: another fighter's, or not one we know.
+  Pack Classify(const GuestBytes& g, uint32_t slot) const {
+    if (!ready_ || slot >= kSlots) return Pack::kOther;
+    if (Points(g, slot, packs_[slot], file_.header)) return Pack::kTest;
+    const uint32_t loaded = g.ReadBe32(kPackBuffers + slot * kPackBuffersStride);
+    return loaded != 0 && Points(g, slot, loaded, file_.game_header) ? Pack::kGame : Pack::kOther;
+  }
+
+  // Before each step of the fighters. `now`: give DOA4's moves back even in the middle of a move.
+  Result StepSide(const GuestBytes& g, const Calls& calls, uint32_t side, bool on, bool now) {
+    const uint32_t fighter = kFighters + side * kFighterStride;
+    if (!ready_ || g.Read(fighter + kActiveOffset) == 0) return Result::kNothing;
+    const uint32_t slot = g.Read(fighter + kSlotOffset);
+    const Pack pack = Classify(g, slot);
+    if (pack == Pack::kOther) return Result::kNothing;
+    if (!on) {
+      if (pack == Pack::kGame || !(now || BothNeutral(g))) return Result::kNothing;
+      Point(g, slot, g.ReadBe32(kPackBuffers + slot * kPackBuffersStride), file_.game_header);
+      return Result::kToGame;
+    }
+    if (!PutAnimations(g, slot)) {
+      if (pack == Pack::kTest) {
+        Point(g, slot, g.ReadBe32(kPackBuffers + slot * kPackBuffersStride), file_.game_header);
+      }
+      return Result::kAnimationInUse;
+    }
+    if (pack == Pack::kTest) return Result::kNothing;
+    if (!rebased_[slot]) {
+      calls.rebase(packs_[slot]);
+      rebased_[slot] = true;
+    }
+    Point(g, slot, packs_[slot], file_.header);
+    return Result::kToTest;
+  }
+
+  // In the step of fighter `side`. True: a link's move has started, and the game's own step is left out this frame.
+  bool Step(const GuestBytes& g, const Calls& calls, uint32_t side) const {
+    if (!ready_ || side >= kSides) return false;
+    const uint32_t fighter = kFighters + side * kFighterStride;
+    const uint32_t next = ReadBe16(g, fighter + kNextMoveOffset);
+    if (next == kNone || g.Read(fighter + kBorrowedOffset) != 0) return false;
+    if (Classify(g, g.Read(fighter + kSlotOffset)) != Pack::kTest) return false;
+    const Link* link = Find(ReadBe16(g, fighter + kMoveOffset), next);
+    if (link == nullptr) return false;
+
+    const uint8_t phase = g.Read(fighter + kPhaseOffset);
+    const bool ending = phase == 1 || phase == 2;
+    const uint32_t block = kSideBlocks + side * kSideBlockStride;
+    const uint32_t elapsed = ReadBe16(g, block + kElapsedOffset);
+    const bool hit = !link->needs_hit || g.Read(block + kStrikeHitOffset) == 1;
+    if (elapsed > link->latest || (ending && !hit)) {
+      Drop(g, fighter);
+      return false;
+    }
+    if (!hit || (elapsed < link->earliest && !ending)) return false;
+
+    if (link->jump >= 0) {
+      calls.jump(side, link->to, jumps_ + uint32_t(link->jump) * kJumpSize);
+      // The game refuses a jump to a place outside the stage.
+      if (ReadBe16(g, fighter + kMoveOffset) != link->to) {
+        Drop(g, fighter);
+        return false;
+      }
+      return true;
+    }
+    calls.start(side, link->to, phase == 2 ? 3 : 0);  // the flag the game's own steps give in each case
+    return true;
+  }
+
+ private:
+  static constexpr uint32_t Align(uint32_t size) { return (size + 15u) & ~15u; }
+
+  static uint32_t ReadBe16(const GuestBytes& g, uint32_t a) { return (uint32_t(g.Read(a)) << 8) | g.Read(a + 1); }
+
+  static void WriteBe32(const GuestBytes& g, uint32_t a, uint32_t v) {
+    if (g.write_be32) {
+      g.write_be32(a, v);
+      return;
+    }
+    for (uint32_t i = 0; i < 4; ++i) g.Write(a + i, uint8_t(v >> (24 - 8 * i)));
+  }
+
+  static void Drop(const GuestBytes& g, uint32_t fighter) {
+    g.Write(fighter + kNextMoveOffset, 0xFF);
+    g.Write(fighter + kNextMoveOffset + 1, 0xFF);
+  }
+
+  static bool BothNeutral(const GuestBytes& g) {
+    for (uint32_t s = 0; s < kSides; ++s) {
+      if (g.Read(kFighters + s * kFighterStride + kStateOffset) != 0) return false;
+    }
+    return true;
+  }
+
+  // sub_823FE150 adds the pack's start to every field, the empty ones too.
+  static bool Points(const GuestBytes& g, uint32_t slot, uint32_t pack, const std::array<uint32_t, kFields>& header) {
+    for (uint32_t i = 0; i < kFields; ++i) {
+      if (i == kAnimField) continue;
+      if (g.ReadBe32(kPackPointers + slot * kPackPointersStride + 4 * i) != pack + header[i]) return false;
+    }
+    return true;
+  }
+
+  static void Point(const GuestBytes& g, uint32_t slot, uint32_t pack, const std::array<uint32_t, kFields>& header) {
+    for (uint32_t i = 0; i < kFields; ++i) {
+      if (i != kAnimField) WriteBe32(g, kPackPointers + slot * kPackPointersStride + 4 * i, pack + header[i]);
+    }
+  }
+
+  // Puts the new animations into the slot's table. Writes nothing when one of the entries holds another animation.
+  bool PutAnimations(const GuestBytes& g, uint32_t slot) const {
+    const uint32_t table = g.ReadBe32(kPackPointers + slot * kPackPointersStride + 4 * kAnimField);
+    if (table == 0) return false;
+    bool missing = false;
+    for (size_t i = 0; i < anims_.size(); ++i) {
+      const uint32_t entry = g.ReadBe32(table + 4u * file_.anims[i].id);
+      if (entry != 0 && entry != anims_[i]) return false;
+      missing |= entry == 0;
+    }
+    if (!missing) return true;
+    for (size_t i = 0; i < anims_.size(); ++i) WriteBe32(g, table + 4u * file_.anims[i].id, anims_[i]);
+    return true;
+  }
+
+  const Link* Find(uint32_t from, uint32_t to) const {
+    for (const Link& l : file_.links) {
+      if (l.from == from && l.to == to) return &l;
+    }
+    return nullptr;
+  }
+
+  File file_;
+  bool ready_ = false;
+  std::array<uint32_t, kSlots> packs_{};
+  std::array<bool, kSlots> rebased_{};
+  uint32_t jumps_ = 0;
+  std::vector<uint32_t> anims_;
+};
+
+// The process's one instance: filled at start (dead_or_alive_4_app.h), used by doa4_phase4_test_hooks.cpp.
+Test& Global();
+
+}  // namespace doa4::phase4_test
