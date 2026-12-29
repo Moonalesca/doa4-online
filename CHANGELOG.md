@@ -13,7 +13,8 @@
 - **Alpha-152: Dimensions balance:** When you play as Alpha-152 offline, her moves now use values from Dead or
   Alive Dimensions: some strikes do less damage or are easier to punish when blocked, and the poses
   she lands in after some attacks and throws no longer catch attacks by themselves. Some of her throws do more damage,
-  as they do there. The CPU's Alpha-152 in Story, Time Attack and Survival
+  as they do there. She no longer teleports on back or forward + P+K, only as part of her other moves, such as after a
+  hold of hers catches an attack. The CPU's Alpha-152 in Story, Time Attack and Survival
   keeps her DOA4 moves. The box is under **Alpha-152 playable** in the Esc menu's Extras tab, on by default.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
