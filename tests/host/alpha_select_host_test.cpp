@@ -916,6 +916,58 @@ static void TestAuraPassHold() {
   }
 }
 
+// Her aura on the select screen. Literals from the game: 0x82E762B4 (set to 1 by sub_8252B458, to 0 by sub_8252B820), the
+// slot byte of a player's record (+33) and of a tag partner's (+8) as sub_82378918 reads them.
+constexpr uint32_t kSelectOpen = 0x82E762B4;
+static void TestPanelAura() {
+  const Readable all;
+  const uint32_t gate = kRenderer + 1312;
+  const auto screen = [&] {  // player 1 on her, loaded, her aura alive on slot 0; the other three views on slots 1..3
+    Mem m = AuraScreen();
+    m.Put32(kSlotFiles, 0x40AA0000u);
+    m.Put32(kSelectOpen, 1);
+    m.Put32(gate, 0);
+    m.Put8(kPlayer0 + 33, 0);
+    m.Put8(kPlayer0 + kPlayerBytes + 33, 1);
+    m.Put8(kTagEven + 8, 2);
+    m.Put8(kTagOdd + 8, 3);
+    return m;
+  };
+  {
+    const Mem m = screen();
+    CHECK(as::HideAura(m, true) && !as::HideAura(m, false));
+    CHECK(as::PanelAura(m, true, 0, all) == kObjects[0]);
+    CHECK(as::PanelAura(m, false, 0, all) == 0);
+    for (uint32_t v : {1u, 2u, 3u, 4u, 0xFFFFFFFFu}) CHECK(as::PanelAura(m, true, v, all) == 0);
+  }
+  for (uint32_t view = 1; view < 4; ++view) {  // each other view gives its own slot's aura
+    Mem m = screen();
+    m.Put8(kSlotTable + 8 * view + 2, 16);
+    m.Put32(kAuras + 12 * view, kObjects[view]);
+    m.Put32(kObjects[view], kAuraVtable);
+    CHECK(as::PanelAura(m, true, view, all) == kObjects[view] && as::PanelAura(m, true, 0, all) == kObjects[0]);
+  }
+  {  // the select screen closed, or a stage being drawn (a match): the game's own draw, and nothing of ours
+    Mem closed = screen(), stage = screen();
+    closed.Put32(kSelectOpen, 0);
+    stage.Put32(gate, 1);
+    CHECK(!as::HideAura(closed, true) && as::PanelAura(closed, true, 0, all) == 0);
+    CHECK(!as::HideAura(stage, true) && as::PanelAura(stage, true, 0, all) == 0);
+  }
+  {  // loading, no aura, not an aura, not readable, a slot out of range
+    Mem loading = screen(), none = screen(), other = screen(), slot = screen();
+    loading.Put32(kSlotFiles, 0);
+    none.Put32(kAuras, 0);
+    other.Put32(kObjects[0], kAuraVtable + 4);
+    slot.Put8(kPlayer0 + 33, 4);
+    CHECK(as::PanelAura(loading, true, 0, all) == 0 && as::PanelAura(none, true, 0, all) == 0);
+    CHECK(as::PanelAura(other, true, 0, all) == 0 && as::PanelAura(slot, true, 0, all) == 0);
+    Readable r;
+    r.bad.insert(kObjects[0] + 16);
+    CHECK(as::PanelAura(screen(), true, 0, r) == 0);
+  }
+}
+
 // The log's bookkeeping (ruling R4: every stand-down is counted, not only the first said).
 static void TestTally() {
   using R = as::Release;
@@ -1015,6 +1067,7 @@ int main() {
   TestAuraSlots();
   TestReleaseAura();
   TestAuraPassHold();
+  TestPanelAura();
   TestTally();
   TestReapedCheck();
   if (g_failures) {

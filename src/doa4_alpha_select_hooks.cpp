@@ -9,6 +9,9 @@
 //                 whole screen's size is noted (the game's function then runs unchanged).
 //   sub_82783BA8  runs a draw list. After the game's own run of it, when the call was the select callback's flush of a
 //                 view whose player is shown and is character 16: her effect pass for that panel (RunPass).
+//                 Before it, for the same views, her aura is queued, so that the game's run draws it in her panel.
+//   sub_82736208  her aura's draw. While the select screen is up it does nothing: there the frame renderer would draw the
+//                 aura over the whole screen (doa4_alpha_select.h, "Her aura on the select screen").
 //   sub_8231A3D8  builds a zoomed projection. During RunPass only, the one sub_8245ACF0 builds for the glow buffer is
 //                 replaced by (the camera's projection) x (the zoom).
 // Two more keep her aura from outliving her preview slot's file (the select hover crash; doa4_alpha_select.h, "Her aura
@@ -90,6 +93,7 @@ REX_EXTERN(__imp__sub_82758738);  // (device, rectangle): the scissor rectangle
 REX_EXTERN(__imp__sub_82758800);  // (device, viewport): the viewport
 REX_EXTERN(__imp__sub_82378918);  // the aura pass
 REX_EXTERN(__imp__sub_82733A90);  // the effect draw
+REX_EXTERN(__imp__sub_82736208);  // her aura's draw: queues its sprites
 // Single-frame 60 fps lobby TV pass helpers (called by REX_HOOK_RAW(sub_824F4E90)).
 // Using the public sub_* names ensures any hook (notably np_det_workers's sub_82566920
 // stage-wait) still runs as in retail codegen.
@@ -623,17 +627,41 @@ REX_HOOK_RAW(sub_8245D598) {
   __imp__sub_8245D598(ctx, base);
 }
 
-REX_HOOK_RAW(sub_82783BA8) {
-  const uint32_t lr = uint32_t(ctx.lr), sp = ctx.r1.u32;
-  __imp__sub_82783BA8(ctx, base);
-  if (lr != as::kFlushReturn || !g_enabled.load(std::memory_order_relaxed)) return;
-  as::Call call = as::ReadCall(GuestMem{base}, ctx.r29.u32);  // r29: the callback's view index, kept across the call
+// The select callback's flush of one view, as the hook below sees it (r29: the callback's view index, kept across the call).
+static as::Call SelectCall(const PPCContext& ctx, const uint8_t* base, uint32_t lr, uint32_t sp) {
+  as::Call call = as::ReadCall(GuestMem{base}, ctx.r29.u32);
   call.enabled = true;
   call.return_address = lr;
   call.sp = sp;
   call.screen = {g_screen_w.load(std::memory_order_relaxed), g_screen_h.load(std::memory_order_relaxed)};
   call.device_ok = Committed(base, call.device, as::kDeviceBytes);
   call.mixed_session = doa4::np::SessionMixedSuitHolders().has_value();  // fixed before guest code runs; equal on both PCs
+  return call;
+}
+
+// Before the view's flush: her aura into the draw lists the flush is about to run. Only for a view her pass will run for.
+static void QueuePanelAura(PPCContext& ctx, uint8_t* base, const as::Call& call) {
+  if (as::Decide(call).verdict != as::Verdict::kAct) return;
+  const uint32_t aura = as::PanelAura(GuestMem{base}, true, call.view, GuestOk{base});
+  if (aura == 0) return;
+  const PPCContext saved = ctx;
+  const uint32_t saved_csr = ctx.fpscr.GetCSR();
+  {
+    GuestFrame frame(ctx, base);
+    ctx.r3.u64 = aura;
+    __imp__sub_82736208(ctx, base);
+  }
+  ctx = saved;
+  ctx.fpscr.SetCSR(saved_csr);
+}
+
+REX_HOOK_RAW(sub_82783BA8) {
+  const uint32_t lr = uint32_t(ctx.lr), sp = ctx.r1.u32;
+  const bool select_view = lr == as::kFlushReturn && g_enabled.load(std::memory_order_relaxed);
+  if (select_view) QueuePanelAura(ctx, base, SelectCall(ctx, base, lr, sp));
+  __imp__sub_82783BA8(ctx, base);
+  if (!select_view) return;
+  const as::Call call = SelectCall(ctx, base, lr, sp);
   const as::Decision decision = as::Decide(call);
   if (decision.verdict == as::Verdict::kAct) {
     RunPass(ctx, base, call);
@@ -658,6 +686,12 @@ REX_HOOK_RAW(sub_82378918) {
   __imp__sub_82378918(ctx, base);
   as::AfterAuraPass(mem, hold);
   NoteHold(hold);
+}
+
+// sub_82736208, her aura's draw. The call for her panel is QueuePanelAura's and does not come through here.
+REX_HOOK_RAW(sub_82736208) {
+  if (as::HideAura(GuestMem{base}, g_enabled.load(std::memory_order_relaxed))) return;
+  __imp__sub_82736208(ctx, base);
 }
 
 // sub_82733A90, the effect draw: after a release, a line on whether the aura was gone first; the draw runs unchanged.
