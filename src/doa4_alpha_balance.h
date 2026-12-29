@@ -2,7 +2,8 @@
 //
 // Dimensions' Alpha-152 is DOA4's with other numbers: the values below are the differences found by comparing her two
 // fighter packs move by move (moves paired by type, animation and timing; a move without a sure partner is left as it
-// is). Two of her commands go as well (kCommands). Her animations, move scripts and AI are not touched.
+// is). Two of her commands go as well (kCommands). Her animations, move scripts and AI are not touched
+// here; her Dimensions attacks are doa4_alpha_attacks.h's.
 //
 // Every load slot (0-3) holds its own copy of its fighter's pack, so one Alpha-152 can have the balance while another
 // keeps DOA4's bytes. StepSide() runs before each step of the two fighters (sub_82510EF8) and brings the pack of each

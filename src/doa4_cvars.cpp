@@ -220,10 +220,11 @@ REXCVAR_DEFINE_STRING(doa4_player_name, "", "DOA4",
 // Game tab, Audio: mute only the in-game music (BGM) track (doa4_music_mute.h). Host-only, live online and offline.
 REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
                     "Mute only the in-game music (BGM) track while keeping SFX and voices audible");
-// Extras tab, under "Alpha-152 playable": a player's Alpha-152 gets her Dead or Alive Dimensions balance; the boss keeps
-// DOA4's moveset (doa4_alpha_balance.h). Live, offline only (off in a session and in a DOA ONLINE room), never carried.
+// Extras tab, under "Alpha-152 playable": a player's Alpha-152 gets her Dead or Alive Dimensions balance and
+// attacks; the boss keeps DOA4's moveset (doa4_alpha_balance.h, doa4_alpha_attacks.h). Live, offline only (off in a
+// session and in a DOA ONLINE room), never carried.
 REXCVAR_DEFINE_BOOL(doa4_alpha152_balance, true, "DOA4",
-                    "Give a player's Alpha-152 her Dead or Alive Dimensions balance (offline; the boss is unchanged)");
+                    "Give a player's Alpha-152 her Dead or Alive Dimensions attacks (offline; the boss is unchanged)");
 // Extras tab: randomize CPU costumes in Story Mode (doa4_cpu_costumes.h). Opt-in (default off) because some costumes
 // may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",

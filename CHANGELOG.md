@@ -16,6 +16,10 @@
   as they do there. She no longer teleports on back or forward + P+K, only as part of her other moves, such as after a
   hold of hers catches an attack. The CPU's Alpha-152 in Story, Time Attack and Survival
   keeps her DOA4 moves. The box is under **Alpha-152 playable** in the Esc menu's Extras tab, on by default.
+- **Alpha-152: Dimensions attacks:** The same box also gives her the attacks she has in Dimensions, where DOA4 has the
+  animation: a chain of four kicks in place of her endless kick loop, follow-up kicks on K alone, another strike on
+  P+K, a short teleport on the guard button out of the poses she lands in, a new throw on down-forward, and other
+  inputs for two throws. DOA4 commands that Dimensions dropped go. The in-game Command List still shows her DOA4 moves.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
 ### Fixed

@@ -7,10 +7,13 @@
 #include <atomic>
 #include <cstdint>
 
+#include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_alpha_attacks.h"
 #include "doa4_alpha_balance.h"
 #include "doa4_guest.h"
 #include "doa4_sdk.h"
@@ -22,6 +25,48 @@
 extern "C" {
 REX_EXTERN(__imp__sub_82510EF8);
 }
+
+namespace {
+
+// The command lists, programs, grab rows and scripts of her Dimensions attacks (doa4_alpha_attacks.h). Made in the first
+// fight that needs it and kept.
+uint32_t AttackBuffers() {
+  static const uint32_t address = [] {
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t made = space ? space->SystemHeapAlloc(doa4::alpha_attacks::kBufferSize) : 0u;
+    if (made == 0) REXLOG_ERROR("[doa4][ALPHA152] attacks: no guest memory; she keeps her DOA4 attacks");
+    return made;
+  }();
+  return address;
+}
+
+// Brings the attacks of the pack in fighter `side`'s slot in line with its balance.
+void StepAttacks(const doa4::GuestBytes& guest, uint32_t side) {
+  namespace aa = doa4::alpha_attacks;
+  namespace ab = doa4::alpha_balance;
+  static std::atomic<bool> warned{false};
+  const uint32_t fighter = ab::kFighters + side * ab::kFighterStride;
+  if (guest.Read(fighter + ab::kFighterActiveOffset) == 0) return;
+  const uint32_t slot = guest.Read(fighter + ab::kFighterSlotOffset);
+  if (!ab::IsAlphaPack(guest, slot)) return;
+  switch (aa::StepSlot(guest, slot, AttackBuffers())) {
+    case aa::Result::kNothing:
+      break;
+    case aa::Result::kAdded:
+      REXLOG_INFO("[doa4][ALPHA152] attacks: player {} has her Dimensions attacks", side + 1);
+      break;
+    case aa::Result::kRemoved:
+      REXLOG_INFO("[doa4][ALPHA152] attacks: player {} has her DOA4 attacks", side + 1);
+      break;
+    case aa::Result::kFailed:
+      if (!warned.exchange(true)) {
+        REXLOG_WARN("[doa4][ALPHA152] attacks: her moveset file is not the expected one; attacks left as they are");
+      }
+      break;
+  }
+}
+
+}  // namespace
 
 REX_HOOK_RAW(sub_82510EF8) {
   namespace ab = doa4::alpha_balance;
@@ -51,6 +96,7 @@ REX_HOOK_RAW(sub_82510EF8) {
         }
         break;
     }
+    StepAttacks(guest, side);
   }
   __imp__sub_82510EF8(ctx, base);
 }
