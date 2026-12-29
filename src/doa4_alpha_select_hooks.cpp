@@ -9,6 +9,9 @@
 //                 whole screen's size is noted (the game's function then runs unchanged).
 //   sub_82783BA8  runs a draw list. After the game's own run of it, when the call was the select callback's flush of a
 //                 view whose player is shown and is character 16: her effect pass for that panel (RunPass).
+//                 Before it, for the same views, her aura is queued, so that the game's run draws it in her panel.
+//   sub_82736208  her aura's draw. While the select screen is up it does nothing: there the frame renderer would draw the
+//                 aura over the whole screen (doa4_alpha_select.h, "Her aura on the select screen").
 //   sub_8231A3D8  builds a zoomed projection. During RunPass only, the one sub_8245ACF0 builds for the glow buffer is
 //                 replaced by (the camera's projection) x (the zoom).
 // Two more keep her aura from outliving her preview slot's file (the select hover crash; doa4_alpha_select.h, "Her aura
@@ -37,6 +40,7 @@
 // session the pass stands down, doa4_alpha_select.h), so two PCs of an online session do the same thing on the same frame.
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -70,6 +74,7 @@
 #include "doa4_lobby_tv.h"
 #include "doa4_sdk.h"
 #include "doa4_tweaks.h"
+#include "doa4_ultrawide.h"
 #include "net/np_session.h"
 #include "rollback/rb_announce.h"
 
@@ -88,6 +93,7 @@ REX_EXTERN(__imp__sub_82758738);  // (device, rectangle): the scissor rectangle
 REX_EXTERN(__imp__sub_82758800);  // (device, viewport): the viewport
 REX_EXTERN(__imp__sub_82378918);  // the aura pass
 REX_EXTERN(__imp__sub_82733A90);  // the effect draw
+REX_EXTERN(__imp__sub_82736208);  // her aura's draw: queues its sprites
 // Single-frame 60 fps lobby TV pass helpers (called by REX_HOOK_RAW(sub_824F4E90)).
 // Using the public sub_* names ensures any hook (notably np_det_workers's sub_82566920
 // stage-wait) still runs as in retail codegen.
@@ -176,20 +182,20 @@ struct GuestFrame {
   ~GuestFrame() { ctx.r1 = r1; }
 };
 
-// sub_8276A6F0(store, 1, the 64 bytes at kProjection by value), as the end of sub_8245ACF0 calls it: six doublewords in
-// r5..r10, the last two on the stack at +80.
-void SetProjection(PPCContext& ctx, uint8_t* base) {
+// sub_8276A6F0(store, 1, the 64 bytes of `matrix` by value), as the end of sub_8245ACF0 calls it: six doublewords in
+// r5..r10, the last two on the stack at +80. `matrix` is host memory in guest byte order.
+void SetProjection(PPCContext& ctx, uint8_t* base, const uint8_t* matrix) {
   GuestFrame frame(ctx, base);
   ctx.r3.u64 = as::kMatrixStore;
   ctx.r4.u64 = 1;
-  ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection);
-  ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 8);
-  ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 16);
-  ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);
-  ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);
-  ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);
+  ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(matrix);
+  ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 8);
+  ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 16);
+  ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 24);
+  ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 32);
+  ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(matrix + 40);
   DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);
-  std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);
+  std::memcpy(base + frame.sp + 80, matrix + 48, 16);
   __imp__sub_8276A6F0(ctx, base);
 }
 
@@ -253,6 +259,9 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   if (first) before = ReadFields(base, device);
   const auto saved_r3 = ctx.r3;
   const auto saved_lr = ctx.lr;
+  // Not the same as the camera's projection in ultrawide, where the game's install widens it for the panel.
+  uint8_t store_projection[64];
+  std::memcpy(store_projection, base + as::kMatrixStore + 64, 64);
 
   // What a stage's draw does for her at the start of a match frame: the resources, the gate, the scene copy.
   __imp__sub_8245A2B0(ctx, base);
@@ -267,7 +276,8 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   std::memcpy(view_projection, base + as::kViewProjection, 64);
   const uint32_t scissor_on = Get32(base, device + as::kDeviceScissorOn);
   for (uint32_t i = 0; i < 4; ++i) scissor_rect[i] = Get32(base, device + as::kDeviceScissorRect + 4 * i);
-  const as::Fold fold = as::PanelFold(call.panel, call.screen);
+  as::Fold fold = as::PanelFold(call.panel, call.screen);
+  if (doa4::ultrawide::Active()) fold = as::WidenFold(fold, std::bit_cast<float>(doa4::ultrawide::Values().inverse));
   for (const uint32_t matrix : {as::kProjection, as::kViewProjection}) {
     float m[16];
     GetFloats(base, matrix, m, 16);
@@ -279,7 +289,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   Put32(base, as::kViewport + 8, uint32_t(call.screen.w));
   Put32(base, as::kViewport + 12, uint32_t(call.screen.h));
   SetViewport(ctx, base, device);
-  SetProjection(ctx, base);
+  SetProjection(ctx, base, base + as::kProjection);
 
   // sub_8245D538's three steps (its two tests, the gate and a shown character 16, hold here). Her colour row for the
   // previewed costume goes in around them (doa4_alpha_colours.h; the hook on sub_8245C270 does not see this __imp__ call),
@@ -309,7 +319,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   std::memcpy(base + as::kProjection, projection, 64);
   DOA4_RB_ANNOUNCE(base + as::kViewProjection, 64);
   std::memcpy(base + as::kViewProjection, view_projection, 64);
-  SetProjection(ctx, base);
+  SetProjection(ctx, base, store_projection);
   Put32(base, as::kGate, call.gate);
   ctx.r3 = saved_r3;
   ctx.lr = saved_lr;
@@ -617,17 +627,41 @@ REX_HOOK_RAW(sub_8245D598) {
   __imp__sub_8245D598(ctx, base);
 }
 
-REX_HOOK_RAW(sub_82783BA8) {
-  const uint32_t lr = uint32_t(ctx.lr), sp = ctx.r1.u32;
-  __imp__sub_82783BA8(ctx, base);
-  if (lr != as::kFlushReturn || !g_enabled.load(std::memory_order_relaxed)) return;
-  as::Call call = as::ReadCall(GuestMem{base}, ctx.r29.u32);  // r29: the callback's view index, kept across the call
+// The select callback's flush of one view, as the hook below sees it (r29: the callback's view index, kept across the call).
+static as::Call SelectCall(const PPCContext& ctx, const uint8_t* base, uint32_t lr, uint32_t sp) {
+  as::Call call = as::ReadCall(GuestMem{base}, ctx.r29.u32);
   call.enabled = true;
   call.return_address = lr;
   call.sp = sp;
   call.screen = {g_screen_w.load(std::memory_order_relaxed), g_screen_h.load(std::memory_order_relaxed)};
   call.device_ok = Committed(base, call.device, as::kDeviceBytes);
   call.mixed_session = doa4::np::SessionMixedSuitHolders().has_value();  // fixed before guest code runs; equal on both PCs
+  return call;
+}
+
+// Before the view's flush: her aura into the draw lists the flush is about to run. Only for a view her pass will run for.
+static void QueuePanelAura(PPCContext& ctx, uint8_t* base, const as::Call& call) {
+  if (as::Decide(call).verdict != as::Verdict::kAct) return;
+  const uint32_t aura = as::PanelAura(GuestMem{base}, true, call.view, GuestOk{base});
+  if (aura == 0) return;
+  const PPCContext saved = ctx;
+  const uint32_t saved_csr = ctx.fpscr.GetCSR();
+  {
+    GuestFrame frame(ctx, base);
+    ctx.r3.u64 = aura;
+    __imp__sub_82736208(ctx, base);
+  }
+  ctx = saved;
+  ctx.fpscr.SetCSR(saved_csr);
+}
+
+REX_HOOK_RAW(sub_82783BA8) {
+  const uint32_t lr = uint32_t(ctx.lr), sp = ctx.r1.u32;
+  const bool select_view = lr == as::kFlushReturn && g_enabled.load(std::memory_order_relaxed);
+  if (select_view) QueuePanelAura(ctx, base, SelectCall(ctx, base, lr, sp));
+  __imp__sub_82783BA8(ctx, base);
+  if (!select_view) return;
+  const as::Call call = SelectCall(ctx, base, lr, sp);
   const as::Decision decision = as::Decide(call);
   if (decision.verdict == as::Verdict::kAct) {
     RunPass(ctx, base, call);
@@ -652,6 +686,12 @@ REX_HOOK_RAW(sub_82378918) {
   __imp__sub_82378918(ctx, base);
   as::AfterAuraPass(mem, hold);
   NoteHold(hold);
+}
+
+// sub_82736208, her aura's draw. The call for her panel is QueuePanelAura's and does not come through here.
+REX_HOOK_RAW(sub_82736208) {
+  if (as::HideAura(GuestMem{base}, g_enabled.load(std::memory_order_relaxed))) return;
+  __imp__sub_82736208(ctx, base);
 }
 
 // sub_82733A90, the effect draw: after a release, a line on whether the aura was gone first; the draw runs unchanged.

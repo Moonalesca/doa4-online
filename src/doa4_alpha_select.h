@@ -182,6 +182,14 @@ inline Fold PanelFold(const Rect& p, const Size& s) {
   return f;
 }
 
+// In ultrawide the panels are narrowed, and the game's projection install widens every other fighter by `inverse` (1 / the
+// 2D scale) to make up for it (doa4_ultrawide_copies.cpp, PortraitProjection). That widening is not in the camera
+// matrices her pass starts from, so the fold carries it; the panel's place and height stay.
+inline Fold WidenFold(Fold f, float inverse) {
+  f.kx *= inverse;
+  return f;
+}
+
 // (m) x (fold), in place. m is 16 floats row by row, a vector being a row (clip = v x m): each row's x and y take the
 // fold, its z and w stay.
 inline void FoldMatrix(float* m, const Fold& f) {
@@ -404,6 +412,39 @@ Found StillListed(const Mem& mem, const Ok& ok, uint32_t node, uint32_t object, 
     p = detail::Be32(mem, p);
   }
   return Found::kNo;
+}
+
+// ======== Her aura on the select screen ========
+//
+// The aura's draw (sub_82736208, the third entry of its vtable, used by nothing else) only queues sprites; they reach the
+// screen at the next flush of the draw lists. The frame renderer queues them once (sub_82354F30) and flushes them
+// (sub_824F10D8) under the whole screen's viewport, before the select callback: in a match that is right, on the select
+// screen it spreads her aura over the whole screen. The callback queues them again only after its last view was flushed,
+// and the next frame's opening empties the lists, so none of it ever reaches a panel.
+//
+// So, while the select screen is up and no stage is drawn, the aura's own draw does nothing (HideAura), and her aura is
+// queued just before the flush of her view, when her pass will run for it (PanelAura): it is drawn under her panel's
+// viewport and camera, and before her body, as in a match.
+inline constexpr uint32_t kSelectOpen = 0x82E762B4;  // be32: 1 from sub_8252B458 (select opens) to sub_8252B820 (closes)
+inline constexpr uint32_t kSlotOffset = 33;          // u8 in a player's record: the slot (sub_82378918, sub_8234F9A8)
+inline constexpr uint32_t kTagSlotOffset = 8;        // u8 in a tag partner's record: the slot (the same two)
+inline constexpr uint32_t kAuraDrawBytes = 20;       // the part of the aura object its draw reads (+16: its particles)
+
+template <class Mem>
+bool HideAura(const Mem& mem, bool enabled) {
+  return enabled && detail::Be32(mem, kSelectOpen) != 0 && detail::Be32(mem, kGate) == 0;
+}
+
+// The aura object to queue for `view`, 0 for none: the view's slot is hers and loaded, and its handle holds an aura.
+template <class Mem, class Ok>
+uint32_t PanelAura(const Mem& mem, bool enabled, uint32_t view, const Ok& ok) {
+  if (view >= kPanels || !HideAura(mem, enabled)) return 0;
+  const uint32_t slot = view < 2 ? mem(kPlayers + view * kPlayerSize + kSlotOffset)
+                                 : mem(((view & 1) == 1 ? kTagOdd : kTagEven) + kTagSlotOffset);
+  if (!HerSlot(mem, enabled, slot) || HerSlotEmpty(mem, enabled, slot)) return 0;
+  const uint32_t object = ReadAura(mem, slot).object;
+  if (object == 0 || !ok(object, kAuraDrawBytes) || detail::Be32(mem, object) != kAuraVtable) return 0;
+  return object;
 }
 
 // Set once at load by the app: whether the option's bytes are in guest memory (the running state, not the saved one).

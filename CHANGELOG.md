@@ -12,6 +12,10 @@
   replay. Adapted from the PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
+### Fixed
+- **Alpha-152's preview in 21:9 and 32:9:** She was squashed on the character select screen (three quarters of her width in 21:9, half in 32:9). She now has the same proportions as the other fighters.
+- **Alpha-152's aura on the character select screen:** It spread over the whole screen. It now stays inside her own box.
+
 ## 0.4.48 (2026-12-26)
 
 ### Added
