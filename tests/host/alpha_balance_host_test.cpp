@@ -54,6 +54,12 @@ struct Fake {
       mem[PackOf(slot) + v.offset + v.size - 1] = uint8_t(v.doa4);
       return true;
     });
+    // Command list 25: back + P+K, forward + P+K, plain P+K, the end.
+    const uint32_t list = PackOf(slot) + 0x7E00;
+    Be32(list, PackOf(slot) + 0x6728);
+    Be32(list + 4, PackOf(slot) + 0x671C);
+    Be32(list + 8, PackOf(slot) + 0x63B1);
+    Be32(list + 12, 0);
   }
   void Fighter(uint32_t side, bool human, uint32_t slot) {
     const uint32_t f = ab::kFighters + side * ab::kFighterStride;
@@ -125,6 +131,33 @@ void TestPlayerAndBoss() {
   for (const auto& [address, value] : before) CHECK(g.Read(address) == value);
 }
 
+// Back + P+K and forward + P+K leave command list 25; plain P+K stays, and the box brings both back.
+void TestCommands() {
+  Fake f;
+  f.LoadAlpha(2);
+  f.Fighter(0, true, 2);
+  const doa4::GuestBytes g = f.Bytes();
+  const uint32_t pack = PackOf(2), list = pack + 0x7E00;
+  CHECK(ab::StepSide(g, 0, true) == ab::Result::kToDimensions);
+  CHECK(g.ReadBe32(list) == pack + 0x63B1);
+  CHECK(g.ReadBe32(list + 4) == 0);
+  CHECK(g.ReadBe32(list + 8) == pack + 0x63B1);
+  CHECK(g.ReadBe32(list + 12) == 0);
+  CHECK(ab::StepSide(g, 0, false) == ab::Result::kToDoa4);
+  CHECK(g.ReadBe32(list) == pack + 0x6728);
+  CHECK(g.ReadBe32(list + 4) == pack + 0x671C);
+  // No byte belongs to both tables.
+  ab::ForEachValue([&](const ab::Value& v) {
+    for (const ab::Command& c : ab::kCommands) CHECK(v.offset + v.size <= c.offset || v.offset >= c.offset + 4);
+    return true;
+  });
+  // A list that is neither game's: nothing is written.
+  f.Be32(list + 4, pack + 0x6750);
+  f.writes = 0;
+  CHECK(ab::StepSide(g, 0, true) == ab::Result::kUnknownPack);
+  CHECK(f.writes == 0);
+}
+
 void TestCpuInVersus() {
   Fake f;
   f.LoadAlpha(3);
@@ -173,6 +206,7 @@ int main() {
   TestTable();
   TestWanted();
   TestPlayerAndBoss();
+  TestCommands();
   TestCpuInVersus();
   TestGuards();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

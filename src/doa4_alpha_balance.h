@@ -2,7 +2,7 @@
 //
 // Dimensions' Alpha-152 is DOA4's with other numbers: the values below are the differences found by comparing her two
 // fighter packs move by move (moves paired by type, animation and timing; a move without a sure partner is left as it
-// is). Her animations, commands, move scripts and AI are not touched.
+// is). Two of her commands go as well (kCommands). Her animations, move scripts and AI are not touched.
 //
 // Every load slot (0-3) holds its own copy of its fighter's pack, so one Alpha-152 can have the balance while another
 // keeps DOA4's bytes. StepSide() runs before each step of the two fighters (sub_82510EF8) and brings the pack of each
@@ -15,9 +15,13 @@
 // Teleports (kTeleports) are the poses she lands in after some of her attacks and throws. In DOA4 they are hold moves
 // (type 5) on hold row 10, which catches every kind of attack and lets her teleport away. In Dimensions they are
 // special moves (type 13, row 0) without the first four timing values. They are neither the teleport of a caught hold
-// nor the one on P+K: the balance changes neither. The game steps both types with the same
-// function (sub_82513118), which reads only the total (value 6) and the next move; those stay. Move 472 keeps two of
+// nor the one on P+K (kCommands). The game steps both types with the same function
+// (sub_82513118), which reads only the total (value 6) and the next move; those stay. Move 472 keeps two of
 // those timing values in Dimensions, but no type-13 move of DOA4 has any, so they are cleared like the others.
+//
+// Commands (kCommands): DOA4 lets her teleport on back + P+K (moves 311-313) and forward + P+K (moves 308-310). In
+// Dimensions no command starts those moves. Both are the first entries of command list 25, a list of program addresses
+// that ends with a 0, so the list becomes its third entry, plain P+K. Her teleport after a caught hold is not changed.
 //
 // Left out on purpose: values of moves whose animation has another length in Dimensions (with 491-493's guard value,
 // which goes with their slower start), and moves 500, 597 and 770, whose timing goes with other changes.
@@ -108,6 +112,20 @@ inline constexpr std::array<Teleport, 44> kTeleports = {{
     {676, {0, 29, 1, 84}}, {684, {0, 34, 7, 83}}, {696, {0, 43, 7, 234}}, {710, {0, 43, 7, 234}},
 }};
 
+// An entry of a command list: be32 guest addresses once the pack is loaded (sub_823FB900 adds the pack's start to the
+// file's offsets). A program is given as its offset from the pack's start, 0 = the end of the list.
+struct Command {
+  uint32_t offset;  // from the pack's start
+  uint32_t doa4;
+  uint32_t dimensions;
+};
+inline constexpr std::array<Command, 2> kCommands = {{
+    {0x7E00, 0x6728, 0x63B1},  // back + P+K -> plain P+K (a copy of the third entry)
+    {0x7E04, 0x671C, 0},       // forward + P+K -> the end
+}};
+
+constexpr uint32_t CommandAddress(uint32_t pack, uint32_t program) { return program == 0 ? 0 : pack + program; }
+
 // Calls fn(value) for every value the balance changes; stops and returns false when fn does.
 template <class Fn>
 constexpr bool ForEachValue(Fn&& fn) {
@@ -147,12 +165,25 @@ inline uint16_t ReadValue(const GuestBytes& g, uint32_t pack, const Value& v) {
   return v.size == 1 ? g.Read(a) : uint16_t((g.Read(a) << 8) | g.Read(a + 1));
 }
 
+inline bool CommandsAre(const GuestBytes& g, uint32_t pack, bool dimensions) {
+  for (const Command& c : kCommands) {
+    if (g.ReadBe32(pack + c.offset) != CommandAddress(pack, dimensions ? c.dimensions : c.doa4)) return false;
+  }
+  return true;
+}
+
 // What the pack of `slot` holds now.
 inline Pack Classify(const GuestBytes& g, uint32_t slot) {
   if (!IsAlphaPack(g, slot)) return Pack::kNotAlpha;
   const uint32_t pack = g.ReadBe32(kPackBuffers + slot * kPackBuffersStride);
-  if (ForEachValue([&](const Value& v) { return ReadValue(g, pack, v) == v.doa4; })) return Pack::kDoa4;
-  if (ForEachValue([&](const Value& v) { return ReadValue(g, pack, v) == v.dimensions; })) return Pack::kDimensions;
+  if (CommandsAre(g, pack, false) &&
+      ForEachValue([&](const Value& v) { return ReadValue(g, pack, v) == v.doa4; })) {
+    return Pack::kDoa4;
+  }
+  if (CommandsAre(g, pack, true) &&
+      ForEachValue([&](const Value& v) { return ReadValue(g, pack, v) == v.dimensions; })) {
+    return Pack::kDimensions;
+  }
   return Pack::kUnknown;
 }
 
@@ -165,6 +196,10 @@ inline void Write(const GuestBytes& g, uint32_t slot, bool dimensions) {
     g.Write(a + v.size - 1, uint8_t(value));
     return true;
   });
+  for (const Command& c : kCommands) {
+    const uint32_t address = CommandAddress(pack, dimensions ? c.dimensions : c.doa4);
+    for (uint32_t i = 0; i < 4; ++i) g.Write(pack + c.offset + i, uint8_t(address >> (24 - 8 * i)));
+  }
 }
 
 enum class Result : uint8_t { kNothing, kToDimensions, kToDoa4, kUnknownPack };
