@@ -12,8 +12,10 @@
 // A pack is only written when its header is Alpha-152's and every value is DOA4's, or every value is this table's. In
 // any other case it is left alone.
 //
-// Teleports: DOA4 makes them hold moves (type 5) on hold row 10, which catches every kind of attack. Dimensions makes
-// them special moves (type 13, row 0) without the first four timing values. The game steps both types with the same
+// Teleports (kTeleports) are the poses she lands in after some of her attacks and throws. In DOA4 they are hold moves
+// (type 5) on hold row 10, which catches every kind of attack and lets her teleport away. In Dimensions they are
+// special moves (type 13, row 0) without the first four timing values. They are neither the teleport of a caught hold
+// nor the one on P+K: the balance changes neither. The game steps both types with the same
 // function (sub_82513118), which reads only the total (value 6) and the next move; those stay. Move 472 keeps two of
 // those timing values in Dimensions, but no type-13 move of DOA4 has any, so they are cleared like the others.
 //
@@ -84,7 +86,7 @@ inline constexpr std::array<Value, 79> kValues = {{
     {0x058E1, 0x0A, 0x0F, 1}, {0x058E2, 0x4B, 0x46, 1}, {0x058E9, 0x14, 0x19, 1}, {0x058F1, 0x14, 0x19, 1},
 }};
 
-// A teleport: its move id and the first four timing values DOA4 gives it.
+// One of those poses: its move id and the first four timing values DOA4 gives it.
 struct Teleport {
   uint16_t move;
   std::array<uint16_t, 4> timing;
