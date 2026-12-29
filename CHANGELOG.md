@@ -10,6 +10,10 @@
   **QUIT GAME** item between DOA ONLINE and STORY, with its own label, picture and help line in every game language; it
   asks with the game's own Yes / No prompt before it closes the game, and does nothing during an online match or a
   replay. Adapted from the PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
+- **Alpha-152: Dimensions balance:** When you play as Alpha-152 offline, her moves now use values from Dead or
+  Alive Dimensions: some strikes do less damage or are easier to punish when blocked, and her teleports no longer catch
+  attacks. Some of her throws do more damage, as they do there. The CPU's Alpha-152 in Story, Time Attack and Survival
+  keeps her DOA4 moves. The box is under **Alpha-152 playable** in the Esc menu's Extras tab, on by default.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
 ### Fixed
