@@ -672,6 +672,15 @@ src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutl
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 5; ++i) detail::Put32(g, kRefract + 4 * i, s.refract[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutline + 4 * i, s.outline[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kTrailWords[i], t.w[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_command_list.h|inline void Put32(std::vector<uint8_t>& out, uint32_t at, uint32_t v) {|1|not-a-write|Put32 into the host's vector
+src/doa4_alpha_command_list.h|const uint32_t address = base + uint32_t(out.size());|1|host-buffer|an address, no access
+src/doa4_alpha_command_list.h|const uint32_t address = base + uint32_t(out.size()) - 2;|1|host-buffer|an address, no access
+src/doa4_alpha_command_list.h|Put32(b.out, at, name);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 4, name);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 8, row.note);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 0xC, command);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 0x14 + 4 * s, sequence);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, BlockOffset(list) + 4 * tab, base + table);|1|host-buffer|Put32 into the host's vector
 src/doa4_alpha_select.h|void Put32(Mem& mem, uint32_t a, uint32_t v) {|1|not-a-write|helper definition; writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
 src/doa4_alpha_select.h|detail::Put32(mem, h, a.object);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
 src/doa4_alpha_select.h|detail::Put32(mem, h + 4, a.node);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
