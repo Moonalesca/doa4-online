@@ -32,3 +32,6 @@ server/bin/
 # a local server's private key wherever a run folder puts it, and test run folders at the checkout's top
 server.key
 /np_runs/
+
+# Animations made from a player's own Dimensions copy (tools/alpha152_dimensions.py)
+alpha152_dimensions.bin

@@ -260,8 +260,8 @@ constexpr const char* kStoryRandomCpuCostumesNote =
     "cutscenes. Applies on the next Story run.";
 constexpr const char* kAlphaBalanceLabel = "Alpha-152: Dimensions balance";
 constexpr const char* kAlphaBalanceNote =
-    "Playing as Alpha-152 uses the move values of Dead or Alive Dimensions. The CPU's Alpha-152 in Story, Time "
-    "Attack and Survival is unchanged. Offline only.";
+    "Playing as Alpha-152 uses her attacks and move values of Dead or Alive Dimensions. The CPU's Alpha-152 in Story, "
+    "Time Attack and Survival is unchanged. Offline only.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {

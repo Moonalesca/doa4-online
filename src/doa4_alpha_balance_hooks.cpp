@@ -6,11 +6,17 @@
 
 #include <atomic>
 #include <cstdint>
+#include <fstream>
+#include <vector>
 
+#include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory.h>
+#include <rex/platform/file.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_alpha_attacks.h"
 #include "doa4_alpha_balance.h"
 #include "doa4_guest.h"
 #include "doa4_sdk.h"
@@ -22,6 +28,77 @@
 extern "C" {
 REX_EXTERN(__imp__sub_82510EF8);
 }
+
+namespace {
+
+// The command lists, programs, grab rows and scripts of her Dimensions attacks (doa4_alpha_attacks.h). Made in the first
+// fight that needs it and kept.
+uint32_t AttackBuffers() {
+  static const uint32_t address = [] {
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t made = space ? space->SystemHeapAlloc(doa4::alpha_attacks::kBufferSize) : 0u;
+    if (made == 0) REXLOG_ERROR("[doa4][ALPHA152] attacks: no guest memory; she keeps her DOA4 attacks");
+    return made;
+  }();
+  return address;
+}
+
+// The dive's and the back + P strike's animations, from alpha152_dimensions.bin beside the exe
+// (tools/alpha152_dimensions.py makes it). Read in the first fight that needs it and kept; without the file those two attacks stay out.
+const doa4::alpha_attacks::Animations& AttackAnimations(const doa4::GuestBytes& guest) {
+  namespace aa = doa4::alpha_attacks;
+  static const aa::Animations animations = [&guest] {
+    aa::Animations found;
+    const auto path = rex::platform::GetExecutableFolder() / "alpha152_dimensions.bin";
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      REXLOG_INFO("[doa4][ALPHA152] attacks: no alpha152_dimensions.bin; without the dive and the back + P strike");
+      return found;
+    }
+    std::vector<uint8_t> file(aa::kMaxFileSize + 1);
+    in.read(reinterpret_cast<char*>(file.data()), std::streamsize(file.size()));
+    file.resize(size_t(in.gcount()));
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t address = space && !file.empty() ? space->SystemHeapAlloc(uint32_t(file.size())) : 0u;
+    if (address == 0 || !aa::Relocate(file, address, &found)) {
+      REXLOG_WARN("[doa4][ALPHA152] attacks: alpha152_dimensions.bin cannot be used; without the dive and that strike");
+      return aa::Animations{};
+    }
+    for (uint32_t i = 0; i < file.size(); ++i) guest.Write(address + i, file[i]);
+    REXLOG_INFO("[doa4][ALPHA152] attacks: animations of the dive and the back + P strike loaded ({} bytes)",
+                file.size());
+    return found;
+  }();
+  return animations;
+}
+
+// Brings the attacks of the pack in fighter `side`'s slot in line with its balance.
+void StepAttacks(const doa4::GuestBytes& guest, uint32_t side) {
+  namespace aa = doa4::alpha_attacks;
+  namespace ab = doa4::alpha_balance;
+  static std::atomic<bool> warned{false};
+  const uint32_t fighter = ab::kFighters + side * ab::kFighterStride;
+  if (guest.Read(fighter + ab::kFighterActiveOffset) == 0) return;
+  const uint32_t slot = guest.Read(fighter + ab::kFighterSlotOffset);
+  if (!ab::IsAlphaPack(guest, slot)) return;
+  switch (aa::StepSlot(guest, slot, AttackBuffers(), AttackAnimations(guest))) {
+    case aa::Result::kNothing:
+      break;
+    case aa::Result::kAdded:
+      REXLOG_INFO("[doa4][ALPHA152] attacks: player {} has her Dimensions attacks", side + 1);
+      break;
+    case aa::Result::kRemoved:
+      REXLOG_INFO("[doa4][ALPHA152] attacks: player {} has her DOA4 attacks", side + 1);
+      break;
+    case aa::Result::kFailed:
+      if (!warned.exchange(true)) {
+        REXLOG_WARN("[doa4][ALPHA152] attacks: her moveset file is not the expected one; attacks left as they are");
+      }
+      break;
+  }
+}
+
+}  // namespace
 
 REX_HOOK_RAW(sub_82510EF8) {
   namespace ab = doa4::alpha_balance;
@@ -51,6 +128,7 @@ REX_HOOK_RAW(sub_82510EF8) {
         }
         break;
     }
+    StepAttacks(guest, side);
   }
   __imp__sub_82510EF8(ctx, base);
 }

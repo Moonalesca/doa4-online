@@ -2,7 +2,8 @@
 //
 // Dimensions' Alpha-152 is DOA4's with other numbers: the values below are the differences found by comparing her two
 // fighter packs move by move (moves paired by type, animation and timing; a move without a sure partner is left as it
-// is). Two of her commands go as well (kCommands). Her animations, move scripts and AI are not touched.
+// is). Two of her commands go as well (kCommands). Her animations, move scripts and AI are not touched
+// here; her Dimensions attacks are doa4_alpha_attacks.h's.
 //
 // Every load slot (0-3) holds its own copy of its fighter's pack, so one Alpha-152 can have the balance while another
 // keeps DOA4's bytes. StepSide() runs before each step of the two fighters (sub_82510EF8) and brings the pack of each
@@ -87,7 +88,7 @@ inline constexpr std::array<Value, 79> kValues = {{
     {0x0587C, 0x46, 0x64, 1}, {0x05881, 0x28, 0x46, 1}, {0x05890, 0x40, 0x64, 1}, {0x05894, 0x46, 0x64, 1},
     {0x0589D, 0x28, 0x46, 1}, {0x058A2, 0x1E, 0x3C, 1}, {0x058A5, 0x37, 0x55, 1}, {0x058A9, 0x32, 0x50, 1},
     {0x058AC, 0x3C, 0x37, 1}, {0x058B4, 0x1E, 0x3C, 1}, {0x058BC, 0x1E, 0x3C, 1}, {0x058DB, 0x14, 0x23, 1},
-    {0x058E1, 0x0A, 0x0F, 1}, {0x058E2, 0x4B, 0x46, 1}, {0x058E9, 0x14, 0x19, 1}, {0x058F1, 0x14, 0x19, 1},
+    {0x058E1, 0x0A, 0x0F, 1}, {0x058E2, 0x4B, 0x46, 1}, {0x058E9, 0x14, 0x0F, 1}, {0x058F1, 0x14, 0x0F, 1},
 }};
 
 // One of those poses: its move id and the first four timing values DOA4 gives it.
