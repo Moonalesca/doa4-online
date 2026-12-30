@@ -157,6 +157,30 @@ void TestTables() {
   for (const aa::Fix& x : aa::kFixes) {
     CHECK(Whole(x.doa4) && Whole(x.dimensions) && x.doa4.size() == x.dimensions.size() && x.doa4 != x.dimensions);
   }
+  // No value writes +0x24 of an attack row, the move she goes on with when the strike hits: Dimensions numbers its
+  // moves differently.
+  const uint32_t rows_end = aa::kAttackRows + 200 * aa::kAttackRowSize;
+  const auto link = [&](uint32_t offset, uint32_t size) {
+    for (uint32_t a = offset; a < offset + size; ++a) {
+      if (a >= aa::kAttackRows && a < rows_end && ((a - aa::kAttackRows) % aa::kAttackRowSize) / 2 == 0x12) return true;
+    }
+    return false;
+  };
+  for (const aa::Fix& x : aa::kFixes) CHECK(!link(x.offset, uint32_t(x.doa4.size() / 2)));
+  ab::ForEachValue([&](const ab::Value& v) {
+    CHECK(!link(v.offset, v.size));
+    return true;
+  });
+  // Every float with a way out has a script that opens (0039) and closes (003a) the time for it.
+  for (const aa::Script& s : aa::kFloatScripts) {
+    CHECK(Whole(s.words) && s.words.size() % 4 == 0 && s.words.starts_with("001e0000") && s.words.ends_with("ffff"));
+    int opens = 0, closes = 0;
+    for (size_t i = 0; i < s.words.size(); i += 4) {
+      opens += s.words.substr(i, 4) == "0039" ? 1 : 0;
+      closes += s.words.substr(i, 4) == "003a" ? 1 : 0;
+    }
+    CHECK(opens >= 1 && closes == 1);  // 0039 is also a frame number in one
+  }
   CHECK(aa::kVictimTiming.bytes.size() == 32);
   for (const aa::Script& s : aa::kScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
   // Row 0's old value is checked.
@@ -205,6 +229,11 @@ void CheckAttacks(Fake& f, uint32_t slot, bool dive) {
   }
   const uint32_t hits = f.Get32(pack + aa::kThrowRecords + aa::kThrowRow * aa::kThrowRecordSize + 8);
   CHECK(g.Read(hits) == 50 && g.Read(hits + 1) == 0xFF);
+  for (const aa::Script& s : aa::kFloatScripts) {
+    const uint32_t script = f.Get32(pack + aa::kScriptCells + 4 * s.animation);
+    CHECK(script >= buffer && script < buffer + aa::kSlotBufferSize && script % 4 == 0);
+    CHECK(g.Read(script) == 0 && g.Read(script + 1) == 0x1E);
+  }
   for (const aa::Script& s : aa::kScripts) {
     const uint32_t script = f.Get32(pack + aa::kScriptCells + 4 * s.animation);
     CHECK(g.Read(script) == 0 && g.Read(script + 1) == 0 && g.Read(script + 2) == 0x02 && g.Read(script + 3) == 0x59);
