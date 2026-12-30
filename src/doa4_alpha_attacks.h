@@ -445,7 +445,7 @@ inline constexpr std::array<Script, 23> kFloatScripts = {{
 
 // Scripts of attacks and holds both games have, where Dimensions' plays differently. 0002 is the speed: 5 is half. It
 // stands in for the longer start of Dimensions' own animations, so that the hit comes when the timing says.
-inline constexpr std::array<Script, 14> kAttackScripts = {{
+inline constexpr std::array<Script, 15> kAttackScripts = {{
     {777,  // 484-486: three hits for DOA4's four
      "001e0000030900010002000a003b0002002500040022003e002d00360001000a009f00020001000e0003101d00420004"
      "00010010000300380001001200210006001a000100140005001b00010019000300380001001b004800210006001a0001"
@@ -483,6 +483,9 @@ inline constexpr std::array<Script, 14> kAttackScripts = {{
      "ffff"},
     {264,  // 151: the same
      "0000010800010002000a003800010021001b0003100d00420005004c0002000200040001000a002a0001000100150005"
+     "00450000000a00470002ffff"},
+    {294,  // 150: the same
+     "0000012600010002000a003800010021001b0003100d00420005004c0002000200040001000a002a0001000100150005"
      "00450000000a00470002ffff"},
     {79,  // 214
      "0000004f00010002000a0020000000031018004200050001000600030034001f00030001000c000c0001000100140009"
