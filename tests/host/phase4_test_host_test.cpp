@@ -217,6 +217,16 @@ void TestPacks() {
   used.Set32(kTable + 4 * 701, 0), used.Set32(kTable + 4 * 700, 0x21234567);
   CHECK(used.Side(0, true) == p4::Result::kAnimationInUse);
   CHECK(!p4::Test().ready());
+
+  Game idle = Fight();  // the idle that plays is started again with the other pack's
+  CHECK(idle.Side(0, true) == p4::Result::kToTest && idle.starts == 1 && idle.last_move == 0 && idle.last_flag == 0);
+  CHECK(idle.Side(0, true) == p4::Result::kNothing && idle.starts == 1);
+  idle.Stand(0, 0);
+  CHECK(idle.Side(0, false) == p4::Result::kToGame && idle.starts == 2 && idle.last_move == 0);
+  idle.InMove(0, 100, 0xFFFF, 3, 0, false);  // not in the middle of a move
+  CHECK(idle.Side(0, true) == p4::Result::kToTest && idle.starts == 2);
+  idle.Stand(0, 0);  // and not when a session starts
+  CHECK(idle.Side(0, false, true) == p4::Result::kToGame && idle.starts == 2);
 }
 
 void TestLinks() {
@@ -224,6 +234,7 @@ void TestLinks() {
   g.InMove(0, 50, 100, 20, 0, true);
   CHECK(!g.Step(0) && g.Next(0) == 100);  // DOA4's pack: the links are not asked
   g.Side(0, true);
+  g.starts = 0;
 
   g.InMove(0, 50, 100, 11, 0, false);
   CHECK(!g.Step(0) && g.Next(0) == 100);  // too early, no hit yet: the player's request waits
@@ -255,6 +266,7 @@ void TestLinks() {
 void TestCarry() {
   Game g = Fight();
   g.Side(0, true);
+  g.starts = 0;
   g.InMove(0, 100, 102, 9, 2, true);
   CHECK(!g.Step(0) && g.starts == 0 && g.Next(0) == 102);  // never started from the first move
   p4::Held held = g.test.Hold(g.Bytes(), 0);

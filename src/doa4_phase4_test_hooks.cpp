@@ -2,7 +2,9 @@
 //
 // The steps of moves of type 1 and 2 (jumping attacks), 3 (strikes) and 13 (her teleports) ask the links first. The
 // packs are looked after before each step of the two fighters, from the hook on sub_82510EF8 that Alpha-152's balance
-// has (doa4_alpha_balance_hooks.cpp), and stand down where it does: a netplay session, a DOA ONLINE room, vanilla.
+// has (doa4_alpha_balance_hooks.cpp), and before sub_82510860, which runs the fighters from the start of a round until
+// the fight begins, so that she already stands in the test's idle there. All of it stands down where Alpha-152's
+// balance does: a netplay session, a DOA ONLINE room, vanilla.
 
 #include "doa4_phase4_test_hooks.h"
 
@@ -24,6 +26,7 @@
 
 extern "C" {
 REX_EXTERN(__imp__sub_823FB900);
+REX_EXTERN(__imp__sub_82510860);
 REX_EXTERN(__imp__sub_82511C40);
 REX_EXTERN(__imp__sub_82512008);
 REX_EXTERN(__imp__sub_82513118);
@@ -111,6 +114,11 @@ void BeforeFightStep(PPCContext& ctx, uint8_t* base) {
 }
 
 }  // namespace doa4::phase4_test
+
+REX_HOOK_RAW(sub_82510860) {
+  doa4::phase4_test::BeforeFightStep(ctx, base);  // the game's function takes no arguments
+  __imp__sub_82510860(ctx, base);
+}
 
 REX_HOOK_RAW(sub_82511C40) { doa4::phase4_test::MoveStep(ctx, base, __imp__sub_82511C40); }
 REX_HOOK_RAW(sub_82512008) { doa4::phase4_test::MoveStep(ctx, base, __imp__sub_82512008); }
