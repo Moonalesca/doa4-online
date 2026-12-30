@@ -18,8 +18,8 @@
   keeps her DOA4 moves. The box is under **Alpha-152 playable** in the Esc menu's Extras tab, on by default.
 - **Alpha-152: Dimensions attacks:** The same box also gives her the attacks she has in Dimensions: kick strings that end
   (DOA4's go on for ever), follow-up kicks on K alone, another strike on P+K, a new throw on down-forward, other inputs
-  for some throws, and Free (the guard button) out of her float to come down at once. Her holds, throws, startup and the
-  way opponents react are Dimensions' in many more moves. DOA4 commands that Dimensions dropped go. Two more attacks, P
+  for some throws, and Free (the guard button) out of her float to come down at once. Her holds, throws, startup, spinning
+  kicks and the way opponents react are Dimensions' in many more moves. DOA4 commands that Dimensions dropped go. Two more attacks, P
   out of her float (a dive) and a new strike on back + P, need two animations of your own copy of Dimensions:
   `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe. The in-game Command List still
   shows her DOA4 moves.

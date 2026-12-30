@@ -48,8 +48,8 @@ inline constexpr uint32_t kScriptCells = 0x11110;                         // fie
 inline constexpr uint32_t kGrabRowSize = 38, kGrabRowCount = 17;
 
 // Dimensions' move id -> the DOA4 id that carries it here: one that no command, link, script or table of hers leads to.
-// Scripts count too: their command 48 goes to the next id, which is how a kick with several hits goes on. The thrown one (751) must come right after the thrower
-// (750): sub_82504418 reads the row index of the entry before.
+// Scripts count too: their command 48 goes to the next id, which is how a kick with several hits goes on. The thrown
+// one (751) must come right after the thrower (750): sub_82504418 reads the row index of the entry before.
 struct NewMove {
   uint16_t dimensions;
   uint16_t doa4;
@@ -146,7 +146,7 @@ constexpr uint32_t MoveAt(uint32_t id) { return ab::kMoves + id * ab::kMoveSize;
 constexpr uint32_t TimingAt(uint32_t id) { return ab::kTiming + id * ab::kTimingSize; }
 constexpr uint32_t RowAt(uint32_t row) { return kAttackRows + row * kAttackRowSize; }
 
-inline constexpr std::array<Patch, 25> kPatches = {{
+inline constexpr std::array<Patch, 27> kPatches = {{
     // Move entries: animation, next move, type, row, four flags.
     {MoveAt(NewId(636)), "012e00000d0001010000"},
     {MoveAt(NewId(637)), "013200000d0001010000"},
@@ -160,7 +160,10 @@ inline constexpr std::array<Patch, 25> kPatches = {{
     // Two throws play another animation.
     {MoveAt(609), "016c"},
     {MoveAt(611), "0171"},
+    // The third and last hit of 484 is DOA4's fourth (487).
+    {MoveAt(486), "030901e802c516160200"},
     // Timing: startup, active, recovery, ...
+    {TimingAt(486), "00000004000a00000000002f000e0000"},
     {TimingAt(NewId(636)), "00000000000000000000000100150000"},
     {TimingAt(NewId(637)), "00000000000000000000000100150000"},
     {TimingAt(NewId(595)), "000a0002001b00040000000000270000"},
@@ -197,7 +200,7 @@ struct Fix {
   std::string_view doa4;
   std::string_view dimensions;
 };
-inline constexpr std::array<Fix, 87> kFixes = {{
+inline constexpr std::array<Fix, 102> kFixes = {{
     {0x00664, "0108", "0126"},  // 150: animation
     {0x0066E, "0126", "0108"},  // 151: animation
     {0x01870, "016b", "016d"},  // 612: animation
@@ -301,6 +304,21 @@ inline constexpr std::array<Fix, 87> kFixes = {{
     {0x102B0, "000500020017000400000000001e0000", "000a0002001900000000000000250000"},  // 615: timing
     {0x10310, "001400020017000400000000002d0000", "00190002001700040000000000320000"},  // 621: timing
     {0x10320, "000d0002000d000400000000001c0000", "00140002000d00040000000000230000"},  // 622: timing
+    {0x04EB4, "4086", "44a3"},  // 501,506: reaction
+    {0x04ED0, "ffeb", "0003"},  // 501,506: the hold that catches it
+    {0x04F10, "ffeb", "0001"},  // 502,507: the hold that catches it
+    {0x04F74, "4086", "44a3"},  // 485: reaction
+    {0x04F90, "ffeb", "0003"},  // 485: the hold that catches it
+    {0x04F9B, "14", "05"},  // 485: damage
+    {0x05034, "4086", "44a3"},  // 463: reaction
+    {0x05074, "4086", "44a3"},  // 464: reaction
+    {0x050BA, "ffffffffffffffffffff", "42724274427242724274"},  // 465: reaction
+    {0x05174, "4086", "44a3"},  // 469: reaction
+    {0x051BA, "ffffffffffffffffffff", "42724274427242724274"},  // 470,471: reaction
+    {0x051D2, "09", "0a"},  // 470,471: height
+    {0x0FA90, "000000020009000000000000000b0000", "00000002001300000000000000150000"},  // 485: timing
+    {0x1019C, "0038", "0032"},  // 597: timing
+    {0x101AC, "001a", "0020"},  // 598: timing
 }};
 
 // The dive, and the back + P strike that takes the place of 442 (same commands). Only with their animations.
@@ -350,9 +368,9 @@ struct Script {
 
 // The scripts of her floats' animations, with the moves that play them. A script opens (39) and closes (3a) the time in
 // which a command may take over from the move (+0x3F of the fighter = 2, sub_82513118). DOA4's floats have no such
-// time: for the move type they have there, they open and close the one in which they catch attacks. These are Dimensions'
-// scripts in DOA4's codes. After the P string and 4KKKK the time is on the way down, not the whole float. The commands
-// for 646 never work, in Dimensions either: its script has no such time.
+// time: for the move type they have there, they open and close the one in which they catch attacks. These are the scripts of
+// Dimensions in DOA4's codes. After the P string and 4KKKK the time is on the way down, not the whole float. The
+// commands for 646 never work, in Dimensions either: its script has no such time.
 inline constexpr std::array<Script, 23> kFloatScripts = {{
     {802,  // 594
      "001e00000314001a001f00030002000a00031002004200040001003d00390001005b005100020001005e001f0000003a"
@@ -423,6 +441,57 @@ inline constexpr std::array<Script, 23> kFloatScripts = {{
     {861,  // 642
      "001e000001b4004c0002000a0003100200420004001f0003002800b4003900010069001f000000510001003a002c000f"
      "ffff"},
+}};
+
+// Scripts of attacks and holds both games have, where Dimensions' plays differently. 0002 is the speed: 5 is half. It
+// stands in for the longer start of Dimensions' own animations, so that the hit comes when the timing says.
+inline constexpr std::array<Script, 14> kAttackScripts = {{
+    {777,  // 484-486: three hits for DOA4's four
+     "001e0000030900010002000a003b0002002500040022003e002d00360001000a009f00020001000e0003101d00420004"
+     "00010010000300380001001200210006001a000100140005001b00010019000300380001001b004800210006001a0001"
+     "001d0005001b00010023000300380001002f0048001f000300210002001a000100330005001b0001003c009f0000002c"
+     "000fffff"},
+    {778,  // 500-502: the first part does not hit
+     "001e0000030a00010002000a0022003e002d0037003b000200250004004c0002000200030001000a00031014009f0002"
+     "0001000c00030038000100120003003800010014004800210006001a000100160005001b00010018000300380001001a"
+     "004800210006001a0001001c0005001b0001001d001f000300010028009f000000010037009f0000002c000fffff"},
+    {622,  // 491, 493: slower start, as in their timing
+     "001e0000026e0001000200050022003e002d0036003b00020025000400010003009f0002000100060003003800010009"
+     "0002000a0001000b00210006001a0001000e00390001000f0005001b0001001a003a0001001c009f000000010023002a"
+     "0001000100330051000100010034005f00620083ffff"},
+    {688,  // 492: the same
+     "001e000002b00001000200050022003e002d0036003b0002002500040010000100060003003800010007009f00020001"
+     "00090002000a0001000b00210006001a0001000e00390001000f0005001b00010011003a0001001c009f000000010023"
+     "002a00010010000100330051000100010034005f00620083ffff"},
+    {109,  // 613: the same
+     "0000006d000100020005000100030003102500420005000100040003003400010006001f0003002400010001000a0003"
+     "00040001000c000c00010001000e0002000a00010011000c00000001001200210013001a000100150005001b00240002"
+     "0001001e001f0000005100020024000300010021005100020001003e002a000100010041005f00620083ffff"},
+    {378,  // 622: the same
+     "0000017a000100020005004c0002000200040003100d00420005000100080002000a0001000e00210004000300620001"
+     "001000050001001c002a000100450000000a00470002ffff"},
+    {379,  // 621: the same
+     "0000017b000100020005004c0002000200040003100d0042000500010002004c00020001000f000100060002000a0001"
+     "00090051000100010013000a00000001001500510001004c00020000001e002100040001001700050001001e002a0001"
+     "00450000000affff"},
+    {179,  // 152, 153: the hold catches for two frames less
+     "000000b300010002000a0021001a0003100d00420005004c000200020004000100150005002a000100450000000affff"},
+    {180,  // 154, 155: the same
+     "000000b400010002000a0021001b0003100d00420005004c000200020004000100150005002a000100450000000affff"},
+    {325,  // 156, 157: the same
+     "000000b500010002000a00100003100d004200050021001c004c000200020004000100150005002a000100450000000a"
+     "ffff"},
+    {264,  // 151: the same
+     "0000010800010002000a003800010021001b0003100d00420005004c0002000200040001000a002a0001000100150005"
+     "00450000000a00470002ffff"},
+    {79,  // 214
+     "0000004f00010002000a0020000000031018004200050001000600030034001f00030001000c000c0001000100140009"
+     "00010016000c0000000100230051000200090001002e00450000000a00470002ffff"},
+    {767,  // 597: the way into the float of 598 is six frames shorter
+     "001e000002ff00010002000a004c000200020003000c000100240002001f00030001000a000310020042000400010028"
+     "000c000000010032002c000fffff"},
+    {823,  // 639
+     "001e000001aa00860002000a00380002002800b400620083ffff"},
 }};
 
 // Move scripts by animation id: F out of the float, then the dive (301, 303, 865, 866) and the back + P strike (637).
@@ -660,6 +729,7 @@ inline Plan Build(uint32_t slot, uint32_t pack, uint32_t buffer, const std::vect
     good = good && !plan.writes.back().bytes.empty();
   };
   for (const Script& s : kFloatScripts) script(s);
+  for (const Script& s : kAttackScripts) script(s);
   for (const Script& s : kScripts) script(s);
   for (const Patch& p : kPatches) patch(p);
   patch(kVictimTiming);

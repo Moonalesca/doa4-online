@@ -181,6 +181,7 @@ void TestTables() {
     }
     CHECK(opens >= 1 && closes == 1);  // 0039 is also a frame number in one
   }
+  for (const aa::Script& s : aa::kAttackScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
   CHECK(aa::kVictimTiming.bytes.size() == 32);
   for (const aa::Script& s : aa::kScripts) CHECK(s.words.size() % 4 == 0 && s.words.ends_with("ffff"));
   // Row 0's old value is checked.
