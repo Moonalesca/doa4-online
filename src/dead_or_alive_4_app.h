@@ -103,6 +103,7 @@
 #include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
+#include "doa4_alpha_command_list.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
 #include "doa4_easy_mode.h"
@@ -6411,6 +6412,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         } else {
           REXLOG_ERROR("[doa4][JANNLEE] Taunt 3 command list patch failed: {}", err);
         }
+      }
+    }
+    {  // Alpha-152's Command List for her Dimensions moveset (doa4_alpha_command_list.h); the fight hook switches it.
+      namespace cl = doa4::alpha_command_list;
+      const uint32_t buf = memory->SystemHeapAlloc(cl::kBufferSize);
+      const std::string err = buf ? cl::Install(guest_, buf, protect_) : "no guest memory";
+      if (err.empty()) {
+        REXLOG_INFO("[doa4][ALPHA152] command list: added at {:#010x}", buf);
+      } else {
+        if (buf) memory->SystemHeapFree(buf);
+        REXLOG_ERROR("[doa4][ALPHA152] command list: {}; DOA4's rows stay", err);
       }
     }
     {  // Phase 4's test moves on Kasumi (doa4_phase4_test.h): only with the player's own file, and only offline.
