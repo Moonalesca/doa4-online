@@ -21,8 +21,11 @@
   for some throws, and Free (the guard button) out of her float to come down at once. Her holds, throws, startup and the
   way opponents react are Dimensions' in many more moves. DOA4 commands that Dimensions dropped go. Two more attacks, P
   out of her float (a dive) and a new strike on back + P, need two animations of your own copy of Dimensions:
-  `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe. The in-game Command List still
-  shows her DOA4 moves.
+  `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe.
+- **Alpha-152: a full Command List:** DOA4 only had five placeholder rows for her. With the same box on, the in-game
+  Command List now shows her strikes, throws, holds and float moves. Throws and float moves have the names Dead or Alive 5
+  Last Round players use for the same inputs; the other strikes have plain labels, because Dimensions has no move names.
+  With the box off, online, or with "Vanilla DoA4 content only", the five rows are back.
 - **Phase 4 test moves (Kasumi), a test:** A box in the Esc menu's Extras tab, off by default. Kasumi gets a few of
   Phase 4's moves: when 8K hits, P+K teleports her into the air, where K kicks; when that hits, P+K teleports her to the
   ground, where K kicks again. 4K and 6K also go to the ground teleport. It needs a file made from your own DOA4 and

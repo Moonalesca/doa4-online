@@ -18,6 +18,7 @@
 
 #include "doa4_alpha_attacks.h"
 #include "doa4_alpha_balance.h"
+#include "doa4_alpha_command_list.h"
 #include "doa4_guest.h"
 #include "doa4_phase4_test_hooks.h"
 #include "doa4_sdk.h"
@@ -99,6 +100,25 @@ void StepAttacks(const doa4::GuestBytes& guest, uint32_t side) {
   }
 }
 
+// The in-game Command List shows the moveset the box gives her (doa4_alpha_command_list.h).
+void StepCommandList(const doa4::GuestBytes& guest, bool on) {
+  namespace ab = doa4::alpha_balance;
+  using List = doa4::alpha_command_list::List;
+  bool here = false;
+  for (uint32_t side = 0; side < ab::kSides; ++side) {
+    const uint32_t fighter = ab::kFighters + side * ab::kFighterStride;
+    here = here || (guest.Read(fighter + ab::kFighterActiveOffset) != 0 &&
+                    ab::IsAlphaPack(guest, guest.Read(fighter + ab::kFighterSlotOffset)));
+  }
+  if (!here) return;
+  const List list = !on                                ? List::kDoa4
+                    : AttackAnimations(guest).Ready() ? List::kDimensions
+                                                      : List::kDimensionsNoAnimations;
+  if (doa4::alpha_command_list::Step(guest, list)) {
+    REXLOG_INFO("[doa4][ALPHA152] command list: {}", on ? "her Dimensions moves" : "DOA4's rows");
+  }
+}
+
 }  // namespace
 
 REX_HOOK_RAW(sub_82510EF8) {
@@ -131,6 +151,7 @@ REX_HOOK_RAW(sub_82510EF8) {
     }
     StepAttacks(guest, side);
   }
+  StepCommandList(guest, on);
   doa4::phase4_test::BeforeFightStep(ctx, base);  // the game's function takes no arguments
   __imp__sub_82510EF8(ctx, base);
 }
