@@ -101,7 +101,10 @@ void TestTable() {
     CHECK(r.note <= 110);
     CHECK(!(first && r.name.empty()));  // a tab cannot start with a second line
     if (r.name.empty()) CHECK(r.needs_animations == last_named_needs);
-    else last_named_needs = r.needs_animations, CHECK(names.insert(std::string(r.name)).second);
+    else {
+      last_named_needs = r.needs_animations;
+      CHECK(names.insert(std::string(r.name)).second);
+    }
     CHECK(r.moves.empty() || !cl::ParseSequences(r.moves).empty());
     first = false;
   }
@@ -194,6 +197,6 @@ int main() {
   TestParse();
   TestList();
   TestRefuses();
-  std::printf("alpha_command_list: %d checks, %d failures\n", g_checks, g_failures);
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
