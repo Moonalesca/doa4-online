@@ -21,8 +21,11 @@
   for some throws, and Free (the guard button) out of her float to come down at once. Her holds, throws, startup, spinning
   kicks and the way opponents react are Dimensions' in many more moves. DOA4 commands that Dimensions dropped go. Two more attacks, P
   out of her float (a dive) and a new strike on back + P, need two animations of your own copy of Dimensions:
-  `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe. The in-game Command List still
-  shows her DOA4 moves.
+  `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe.
+- **Alpha-152: a full Command List:** DOA4 only had five placeholder rows for her. With the same box on, the in-game
+  Command List now shows her strikes, throws, holds and float moves. Throws and float moves have the names Dead or Alive 5
+  Last Round players use for the same inputs; the other strikes have plain labels, because Dimensions has no move names.
+  With the box off, online, or with "Vanilla DoA4 content only", the five rows are back.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 - **White Command List dots:** The DualSense, Switch and Steam button prompts draw the Command List's dots white, like
   their buttons. DualShock 4 keeps its own colours.
