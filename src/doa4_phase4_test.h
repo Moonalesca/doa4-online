@@ -234,6 +234,7 @@ class Test {
     if (!on) {
       if (pack == Pack::kGame || !(now || BothNeutral(g))) return Result::kNothing;
       Point(g, slot, g.ReadBe32(kPackBuffers + slot * kPackBuffersStride), file_.game_header);
+      if (!now) RestartIdle(g, calls, side);
       return Result::kToGame;
     }
     if (!PutAnimations(g, slot)) {
@@ -248,6 +249,7 @@ class Test {
       rebased_[slot] = true;
     }
     Point(g, slot, packs_[slot], file_.header);
+    RestartIdle(g, calls, side);
     return Result::kToTest;
   }
 
@@ -310,6 +312,15 @@ class Test {
   static void Drop(const GuestBytes& g, uint32_t fighter) {
     g.Write(fighter + kNextMoveOffset, 0xFF);
     g.Write(fighter + kNextMoveOffset + 1, 0xFF);
+  }
+
+  // The two packs may stand differently, and an idle that already plays goes on until she moves: starts it again.
+  static void RestartIdle(const GuestBytes& g, const Calls& calls, uint32_t side) {
+    const uint32_t fighter = kFighters + side * kFighterStride;
+    if (g.Read(fighter + kStateOffset) == 0 && g.Read(fighter + kBorrowedOffset) == 0 &&
+        ReadBe16(g, fighter + kMoveOffset) == 0) {
+      calls.start(side, 0, 0);
+    }
   }
 
   static bool BothNeutral(const GuestBytes& g) {
