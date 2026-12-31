@@ -107,6 +107,7 @@
 #include "doa4_move_guard.h"
 #include "doa4_easy_mode.h"
 #include "doa4_jannlee_taunt.h"
+#include "doa4_phase4_test.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
@@ -6409,6 +6410,30 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                       buf);
         } else {
           REXLOG_ERROR("[doa4][JANNLEE] Taunt 3 command list patch failed: {}", err);
+        }
+      }
+    }
+    {  // Phase 4's test moves on Kasumi (doa4_phase4_test.h): only with the player's own file, and only offline.
+      namespace p4 = doa4::phase4_test;
+      const std::filesystem::path path = UserData() / "phase4" / "kasumi_test.p4t";
+      std::error_code ec;
+      if (kind_ == doa4::colour_costumes::ProcessKind::kLobby && std::filesystem::is_regular_file(path, ec)) {
+        std::vector<uint8_t> bytes;
+        if (std::filesystem::file_size(path, ec) <= p4::kMaxFileSize && !ec) {
+          std::ifstream f(path, std::ios::binary);
+          bytes.assign(std::istreambuf_iterator<char>(f), {});
+        }
+        p4::File file;
+        const std::string err = p4::Parse(std::move(bytes), file);
+        const uint32_t size = err.empty() ? p4::Test::BlockSize(file) : 0;
+        const uint32_t block = size ? memory->SystemHeapAlloc(size, 16) : 0;
+        if (!err.empty()) {
+          REXLOG_ERROR("[doa4][PHASE4] kasumi_test.p4t is not used: {}", err);
+        } else if (!block) {
+          REXLOG_ERROR("[doa4][PHASE4] SystemHeapAlloc({}) failed; no test moves", size);
+        } else {
+          p4::Global().Install(guest_, block, std::move(file));
+          REXLOG_INFO("[doa4][PHASE4] test moves loaded at {:#010x} ({} bytes)", block, size);
         }
       }
     }

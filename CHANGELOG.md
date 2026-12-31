@@ -23,6 +23,10 @@
   out of her float (a dive) and a new strike on back + P, need two animations of your own copy of Dimensions:
   `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe. The in-game Command List still
   shows her DOA4 moves.
+- **Phase 4 test moves (Kasumi), a test:** A box in the Esc menu's Extras tab, off by default. Kasumi gets a few of
+  Phase 4's moves: when 8K hits, P+K teleports her into the air, where K kicks; when that hits, P+K teleports her to the
+  ground, where K kicks again. 4K and 6K also go to the ground teleport. It needs a file made from your own DOA4 and
+  DOA6 Last Round, which isn't part of the download. Offline only.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
 ### Fixed

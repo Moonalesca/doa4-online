@@ -108,6 +108,9 @@ src/doa4_idle_waits.cpp|const uint32_t idx = rex::memory::load_and_swap<uint32_t
 src/doa4_idle_waits.cpp|return idx < 16 && base[kLoaderRing + 12 * idx] == 1;|1|read|QueuedAtIndex
 src/doa4_language_hooks.cpp|return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }};|1|announced|the line holds GuestBytes's read lambda and its backing write lambda: 1 byte
 src/doa4_move_guard_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|1|read|GuestMem read functor
+src/doa4_phase4_test_hooks.cpp|return GuestBytes{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next rows
+src/doa4_phase4_test_hooks.cpp|DOA4_RB_ANNOUNCE(base + address, 1);|1|not-a-write|announce of the next line
+src/doa4_phase4_test_hooks.cpp|base[address] = value;|1|announced|GuestBytes backing write lambda (the phase4_test writes: a slot's pointers, animation entries, a dropped move): 1 byte
 src/doa4_photo.cpp|std::copy(src, src + size_t(rect.width) * 4, &out.rgbx[size_t(y) * rect.width * 4]);|1|host-buffer|frame pixels into the image's rgbx vector
 src/doa4_photo.cpp|std::fill(acc.begin(), acc.end(), 0.0);|1|host-buffer|the accumulator vector
 src/doa4_photo_hook.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);|1|read|snapshot state word

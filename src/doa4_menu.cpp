@@ -68,6 +68,7 @@
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_online_chat.h"
+#include "doa4_phase4_test.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
 #include "doa4_sdk.h"
@@ -262,6 +263,12 @@ constexpr const char* kAlphaBalanceLabel = "Alpha-152: Dimensions balance";
 constexpr const char* kAlphaBalanceNote =
     "Playing as Alpha-152 uses her attacks and move values of Dead or Alive Dimensions. The CPU's Alpha-152 in Story, "
     "Time Attack and Survival is unchanged. Offline only.";
+constexpr const char* kPhase4TestLabel = "Phase 4 test moves (Kasumi)";
+constexpr const char* kPhase4TestNote =
+    "A test: Kasumi gets a few of Phase 4's moves. When 8K hits, P+K teleports her into the air; K kicks from there, and "
+    "when that hits, P+K teleports her to the ground; K kicks again. 4K and 6K also go to the ground teleport. Offline "
+    "only.";
+constexpr const char* kPhase4TestMissingNote = "Needs the file phase4/kasumi_test.p4t in the user data folder.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {
@@ -1367,6 +1374,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
   w.push_back(toggle(kAlphaBalanceLabel));  // kAlphaBalanceNote below it is wrapped: not measured
+  w.push_back(toggle(kPhase4TestLabel));  // the notes below it are wrapped: not measured
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   w.push_back(toggle(kEarnedExtrasLabel));  // its note is wrapped: not measured
@@ -2679,6 +2687,20 @@ void MenuDialog::DrawExtrasTab() {
         ImGui::Indent();
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::TextWrapped("%s", kAlphaBalanceNote);
+        ImGui::PopStyleColor();
+        ImGui::Unindent();
+        const bool have_moves = phase4_test::Global().ready();
+        bool phase4 = rex::cvar::Query<bool>("doa4_phase4_test");
+        ImGui::BeginDisabled(extras_locked || rpo_room_locked || vanilla_running || (!have_moves && !phase4));
+        if (ImGui::Checkbox(kPhase4TestLabel, &phase4)) {
+          if (SetPresentationSetting("doa4_phase4_test", phase4 ? "true" : "false", false)) {
+            REXLOG_INFO("[doa4][PHASE4] doa4_phase4_test = {}", phase4);
+          }
+        }
+        ImGui::EndDisabled();
+        ImGui::Indent();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", have_moves ? kPhase4TestNote : kPhase4TestMissingNote);
         ImGui::PopStyleColor();
         ImGui::Unindent();
       }
