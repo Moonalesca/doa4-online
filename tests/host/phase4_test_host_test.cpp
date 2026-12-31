@@ -144,7 +144,7 @@ void TestParse() {
   CHECK(p4::Crc32(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("123456789"), 9)) == 0xCBF43926u);
   CHECK(p4::Parse(GoodFile(), f).empty());
   CHECK(f.anims.size() == 2 && f.links.size() == 4 && f.first_new_move == kNewMove);
-  CHECK(f.links[0].needs_hit && !f.links[1].needs_hit && f.links[0].latest == 40 && f.anims[0].dummy == 650);
+  CHECK(f.links[0].needs == p4::Needs::kHit && f.links[1].needs == p4::Needs::kNothing && f.links[0].latest == 40 && f.anims[0].dummy == 650);
   CHECK(!p4::Parse({}, f).empty());
   {  // every length short of the whole file is refused
     const Bytes good = GoodFile();
@@ -176,6 +176,7 @@ void TestParse() {
   refused(kAnimRows, 1024, true);        // a number outside the table
   refused(kAnimRows + 2, 701, true);     // a dummy that is replaced itself
   refused(kLinkRows + 10, 5000, true);
+  refused(kLinkRows + 8, 0x0300, true);  // a contact that is not known
   refused(kLinkRows + 2, 5000, true);    // a move that is not there
 }
 
@@ -263,6 +264,53 @@ void TestLinks() {
   CHECK(!g.Step(2));
 }
 
+void TestGuard() {
+  Bytes file = GoodFile();
+  file[kLinkRows + 8] = 2;  // 50 -> 100 on a hit or a guarded strike
+  Seal(file);
+  p4::File f;
+  CHECK(p4::Parse(file, f).empty() && f.links[0].needs == p4::Needs::kHitOrGuard);
+  for (uint32_t side = 0; side < 2; ++side) {
+    for (const bool allowed : {true, false}) {
+      Game g;
+      p4::File read;
+      CHECK(p4::Parse(allowed ? file : GoodFile(), read).empty());
+      g.test.Install(g.Bytes(), kBlock, std::move(read));
+      g.Load(0), g.Load(1);
+      g.Stand(0, 0), g.Stand(1, 1);
+      g.Side(side, true);
+      g.starts = 0;
+      const uint32_t block = p4::kSideBlocks + (side ^ 1) * p4::kSideBlockStride;
+      const auto contact = [&](uint32_t move, uint8_t reaction, uint8_t state) {
+        g.Set16(block + p4::kStruckByOffset, move);
+        g.mem[block + p4::kReactionOffset] = reaction;
+        g.mem[Game::Fighter(side ^ 1) + p4::kStateOffset] = state;
+      };
+      const auto starts = [&](uint32_t elapsed, uint8_t phase, bool hit) {
+        g.InMove(side, 50, 100, elapsed, phase, hit);
+        const int before = g.starts;
+        return g.Step(side) && g.starts == before + 1 && g.last_move == 100;
+      };
+      for (const uint8_t reaction : {2, 7}) {  // standing, crouching
+        contact(50, reaction, 7);
+        CHECK(starts(20, 0, false) == allowed);
+        CHECK(allowed || g.Next(side) == 100);
+        CHECK(starts(30, 2, false) == allowed && g.Next(side) == 0xFFFF);  // without it: dropped when the move ends
+        CHECK(!starts(11, 0, false) && g.Next(side) == 100);               // too early
+        CHECK(!starts(41, 0, false) && g.Next(side) == 0xFFFF);            // too late
+      }
+      contact(51, 2, 7);  // guarded another move of hers
+      CHECK(!starts(20, 0, false) && g.Next(side) == 100);
+      contact(50, 2, 0);  // the record of an earlier one, and no longer in guard
+      CHECK(!starts(20, 0, false) && g.Next(side) == 100);
+      contact(50, 0, 7);  // in guard, but not from a guarded strike
+      CHECK(!starts(20, 0, false));
+      CHECK(!starts(30, 2, false) && g.Next(side) == 0xFFFF);
+      CHECK(starts(20, 0, true));  // a hit always does
+    }
+  }
+}
+
 void TestCarry() {
   Game g = Fight();
   g.Side(0, true);
@@ -300,6 +348,7 @@ int main() {
   TestParse();
   TestPacks();
   TestLinks();
+  TestGuard();
   TestCarry();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

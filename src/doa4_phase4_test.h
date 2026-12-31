@@ -12,13 +12,14 @@
 // entries of it that no move uses (empty, or sharing one dummy animation with many others). No state is kept about what
 // a slot holds: its pointers say it, so a slot the game loads again is simply DOA4's again.
 //
-// The links. "In move A, the player has asked for move B" is the game's own string: a command of the pack puts B in the
-// fighter's next-move field. Step() decides when a link's B starts: from its frame on, and for needs_hit only after the
-// strike hit (the byte the game itself asks for moves that follow only on a hit, 0 when it was guarded). Until then the
-// game leaves a waiting move alone. When A ends without a hit, B is dropped. A kick of two hits is two moves,
-// and the game forgets a waiting move when the second starts: a link with `carry` never starts B from A but hands it on
-// to that second move (Hold() and Release() around the game's step). Her teleports are ordinary moves: the travel is in
-// the animation, as in DOA4's own, so the game keeps her inside the stage.
+// The links. "In move A, the player has asked for move B" is the game's own string: a command of the pack puts B in
+// the fighter's next-move field. Step() decides when a link's B starts: from its frame on, and mostly only after
+// the strike hit (the byte the game itself asks for moves that follow only on a hit, 0 when it was guarded). A link
+// may also accept a guarded strike: Guarded() reads that from the opponent. Until then the game leaves a waiting
+// move alone. When A ends without the contact its link needs, B is dropped. A kick of two hits is two moves, and
+// the game forgets a waiting move when the second starts: a link with `carry` never starts B from A but hands it on
+// to that second move (Hold() and Release() around the game's step). Her teleports are ordinary moves: the travel
+// is in the animation, as in DOA4's own, so the game keeps her inside the stage.
 //
 // Header-only and free of the SDK, for tests/host/phase4_test_host_test.cpp.
 #pragma once
@@ -61,6 +62,14 @@ inline constexpr uint32_t kSlotOffset = 0x98;       // u8
 inline constexpr uint32_t kSideBlocks = 0x83101918, kSideBlockStride = 592;
 inline constexpr uint32_t kElapsedOffset = 0x1E;    // be16: frames into the move
 inline constexpr uint32_t kStrikeHitOffset = 0x37;  // u8: 1 = her strike hit and was not guarded
+inline constexpr uint32_t kStruckByOffset = 0x46;   // be16: the opponent's move that last touched this side
+inline constexpr uint32_t kReactionOffset = 0x5D;   // u8: how it met it
+inline constexpr uint8_t kStateGuard = 7;           // in kStateOffset
+inline constexpr uint8_t kReactionGuard = 2, kReactionCrouchGuard = 7;  // in kReactionOffset
+
+// What a link waits for before its move may start. In the file one byte; a loader from before kHitOrGuard takes it for
+// kHit.
+enum class Needs : uint8_t { kNothing = 0, kHit = 1, kHitOrGuard = 2 };
 
 struct Anim {
   uint16_t id;
@@ -70,7 +79,7 @@ struct Anim {
 
 struct Link {
   uint16_t from, to, earliest, latest;
-  bool needs_hit;
+  Needs needs;
   uint16_t carry;  // the second move of A's kick, 0 = an ordinary link
 };
 
@@ -156,8 +165,9 @@ inline std::string Parse(std::vector<uint8_t> bytes, File& out) {
   if (link_count == 0 || link_count > 1024 || !inside(links, uint64_t(link_count) * kRowSize)) return "bad link list";
   for (uint32_t i = 0; i < link_count; ++i) {
     const uint32_t o = links + kRowSize * i;
+    if (b[o + 8] > uint8_t(Needs::kHitOrGuard)) return "bad link";
     const Link l{uint16_t(Be16At(b, o)),     uint16_t(Be16At(b, o + 2)), uint16_t(Be16At(b, o + 4)),
-                 uint16_t(Be16At(b, o + 6)), b[o + 8] != 0,            uint16_t(Be16At(b, o + 10))};
+                 uint16_t(Be16At(b, o + 6)), Needs(b[o + 8]),          uint16_t(Be16At(b, o + 10))};
     if (l.from == 0 || l.to == 0 || l.from >= moves || l.to >= moves || l.carry >= moves || l.earliest > l.latest) {
       return "bad link";
     }
@@ -264,12 +274,13 @@ class Test {
     const bool ending = phase == 1 || phase == 2;
     const uint32_t block = kSideBlocks + side * kSideBlockStride;
     const uint32_t elapsed = ReadBe16(g, block + kElapsedOffset);
-    const bool hit = !link->needs_hit || g.Read(block + kStrikeHitOffset) == 1;
-    if (elapsed > link->latest || (ending && !hit)) {
+    const bool met = link->needs == Needs::kNothing || g.Read(block + kStrikeHitOffset) == 1 ||
+                     (link->needs == Needs::kHitOrGuard && Guarded(g, side));
+    if (elapsed > link->latest || (ending && !met)) {
       Drop(g, fighter);
       return false;
     }
-    if (!hit || (elapsed < link->earliest && !ending)) return false;
+    if (!met || (elapsed < link->earliest && !ending)) return false;
 
     calls.start(side, link->to, phase == 2 ? 3 : 0);  // the flag the game's own steps give in each case
     return true;
@@ -307,6 +318,17 @@ class Test {
       return;
     }
     for (uint32_t i = 0; i < 4; ++i) g.Write(a + i, uint8_t(v >> (24 - 8 * i)));
+  }
+
+  // Whether the opponent is guarding the strike of the move fighter `side` is in. The game keeps the last contact in the
+  // block of the one who was touched and does not clear it, so the move and the opponent's state are asked too.
+  static bool Guarded(const GuestBytes& g, uint32_t side) {
+    const uint32_t opponent = side ^ 1u;
+    if (g.Read(kFighters + opponent * kFighterStride + kStateOffset) != kStateGuard) return false;
+    const uint32_t block = kSideBlocks + opponent * kSideBlockStride;
+    const uint8_t reaction = g.Read(block + kReactionOffset);
+    return (reaction == kReactionGuard || reaction == kReactionCrouchGuard) &&
+           ReadBe16(g, block + kStruckByOffset) == ReadBe16(g, kFighters + side * kFighterStride + kMoveOffset);
   }
 
   static void Drop(const GuestBytes& g, uint32_t fighter) {
