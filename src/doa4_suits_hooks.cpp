@@ -57,7 +57,8 @@
 //   character: rpo::gate::FixedRandomPick with the game's own draws instead of the save's locks;
 // - sub_82539538, the other picker's cursor step: the switch, as at sub_82521478; sub_8253A8D8, that picker's entry: one
 //   log line.
-// Outside a room one thing is left to do: with Alpha-152 applied at load the switch goes back to 1 (SyncSelectSwitch).
+// Outside a room one thing is left to do: with Alpha-152 applied at load, or Phase 4's own slot, the switch goes back to 1
+// (SyncSelectSwitch).
 // The lines "[doa4][RPO] select parity" (at most 32 a kind) carry digests that both copies of a room must share. At
 // sub_82521478, route=kept = the arrays as found at this start-up (before=); a local build in the same call logs its own
 // route=local line. Test switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag
@@ -134,6 +135,7 @@
 #include "doa4_acc_runtime.h"
 #include "doa4_costume_filter.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_phase4_slot_hooks.h"
 #include "doa4_quick_picker.h"
 #include "doa4_random_costume.h"
 #include "doa4_random_costume_slot.h"
@@ -681,11 +683,12 @@ std::function<bool(uint8_t)> g_switch_writer_storage;  // written before guest c
 std::atomic<bool> g_switch_writer_on{false};
 std::atomic<bool> g_offline_alpha152{true};
 
-// The 24th cell's switch: follows room Alpha-152 inside a room and offline Alpha-152 outside.
+// The 24th cell's switch: follows room Alpha-152 inside a room and offline Alpha-152 or Phase 4's slot outside.
 void SyncSelectSwitch(uint8_t* base, bool retail_only) {
   if (!g_switch_writer_on.load(std::memory_order_acquire)) return;
   const bool room_alpha = retail_only && gate::RoomAlpha152();
-  const uint8_t want = gate::SwitchByte(retail_only, room_alpha, g_offline_alpha152.load(std::memory_order_acquire));
+  const bool offline_cell = g_offline_alpha152.load(std::memory_order_acquire) || doa4::phase4_slot::Running();
+  const uint8_t want = gate::SwitchByte(retail_only, room_alpha, offline_cell);
   if (base[doa4::suits::kSelectSwitch] == want) return;
   g_switch_writer_storage(want);
 }
@@ -895,6 +898,7 @@ REX_HOOK_RAW(sub_82525E80) {
   const uint32_t slot = (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow;
   if (!fixed) {
     WriteCountRow(base, row, "sub_82525E80", slot);
+    doa4::phase4_slot::AfterGrid(base, grid, Be32(base, select + 4), row);
     return;
   }
   const uint32_t cells = Be32(base, select + 4);  // the original stored its cell count there

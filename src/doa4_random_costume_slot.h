@@ -62,6 +62,7 @@ PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, u
 // Threading contract: written once on the startup thread before any guest code runs (InstallLobbyCostumes) and
 // read-only afterwards from any guest thread.
 void SetLocalPolicies(int character, std::vector<std::pair<int, PartsPolicy>> by_first_model);
+void CopyLocalPolicies(int from, int to);  // character `to` gets what `from` has (doa4_phase4_slot.h); at start-up only
 void ClearLocalPolicies();
 std::optional<PartsPolicy> LocalPolicyOf(int character, int first_model);
 

@@ -52,6 +52,7 @@ inline constexpr uint16_t kNone = 0xFFFF;
 inline constexpr uint32_t kPackPointers = 0x830AD870, kPackPointersStride = 132;
 inline constexpr uint32_t kPackBuffers = 0x83035D5C, kPackBuffersStride = 56;  // be32: where a slot's pack is loaded
 inline constexpr uint32_t kFighters = 0x83033B40, kFighterStride = 156;
+inline constexpr uint32_t kCharacterOffset = 0x01;  // u8
 inline constexpr uint32_t kActiveOffset = 0x20;     // u8
 inline constexpr uint32_t kMoveOffset = 0x32;       // be16: the move she is in
 inline constexpr uint32_t kNextMoveOffset = 0x34;   // be16: the move asked for, 0xFFFF = none

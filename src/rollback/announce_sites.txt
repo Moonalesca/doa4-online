@@ -108,6 +108,24 @@ src/doa4_idle_waits.cpp|const uint32_t idx = rex::memory::load_and_swap<uint32_t
 src/doa4_idle_waits.cpp|return idx < 16 && base[kLoaderRing + 12 * idx] == 1;|1|read|QueuedAtIndex
 src/doa4_language_hooks.cpp|return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }};|1|announced|the line holds GuestBytes's read lambda and its backing write lambda: 1 byte
 src/doa4_move_guard_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|1|read|GuestMem read functor
+src/doa4_phase4_slot_hooks.cpp|uint32_t Get32(const uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|uint32_t Get16(const uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint16_t>(base + a); }|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|std::memcpy(&value, &word, 4);|1|host-buffer|a float and its bits, both host values
+src/doa4_phase4_slot_hooks.cpp|DOA4_RB_ANNOUNCE(base + a, 1);|1|not-a-write|announce of the next line
+src/doa4_phase4_slot_hooks.cpp|base[a] = v;|1|announced|Put8: 1 byte (a draw's fields in our own stack frame, the select name's visible flag, and through Guest() the select cell, a costume count and a fighter's character)
+src/doa4_phase4_slot_hooks.cpp|std::memcpy(&word, &v, 4);|1|host-buffer|a float and its bits, both host values
+src/doa4_phase4_slot_hooks.cpp|return GuestBytes{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda goes through Put8
+src/doa4_phase4_slot_hooks.cpp|if (!Running() || base[player + kSelectCharacter] != kCharacter) return __imp__sub_82529DB8(ctx, base);|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|const uint8_t flags = base[draw + kDrawFlags];|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|DrawName(ctx, base, {GetFloat(base, draw + kDrawX), GetFloat(base, draw + kDrawY), 0, base[draw + kDrawLayer]},|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|if (!Running() || base[bar + kBarCharacter] != kCharacter) return __imp__sub_823CE060(ctx, base);|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|const uint8_t mode = base[kGameMode];|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|if ((mode == 15 || mode == 16) && base[kFightPhase] == 2) return;|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|const uint8_t layer = uint8_t(base[bar + kBarLayer] + (base[kWideLayers] == 1 ? 4 : 2));|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|uint8_t(base[bar + kBarRight] ? 0x88 : 0), layer},|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|const uint8_t character[kSides] = {base[kFighterCharacter], base[kFighterCharacter + kFighterStride]};|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|const uint8_t layer = base[kWideLayers] == 1 ? 4 : 2;|1|read|reads guest memory
+src/doa4_phase4_slot_hooks.cpp|uint32_t(base[counts + kCharacter]));|1|read|reads guest memory
 src/doa4_phase4_test_hooks.cpp|return GuestBytes{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next rows
 src/doa4_phase4_test_hooks.cpp|DOA4_RB_ANNOUNCE(base + address, 1);|1|not-a-write|announce of the next line
 src/doa4_phase4_test_hooks.cpp|base[address] = value;|1|announced|GuestBytes backing write lambda (the phase4_test writes: a slot's pointers, animation entries, a dropped move): 1 byte

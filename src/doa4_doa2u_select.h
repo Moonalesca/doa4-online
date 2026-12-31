@@ -86,6 +86,7 @@ int DefaultRowForOutfit(const library::Outfit& outfit);
 // Character c's outfits as (first model, Dims) pairs; replaces what c had. Written once at start-up (the app's
 // InstallLobbyCostumes, before any hooked guest code runs) and only read afterwards.
 void SetOutfits(int character, std::vector<std::pair<int, Dims>> by_first_model);
+void CopyOutfits(int from, int to);  // character `to` gets what `from` has (doa4_phase4_slot.h); at start-up only
 void ClearOutfits();
 bool AnyOutfits();
 // The Dims of character c's outfit whose first model is `first_model`; null for every other model.

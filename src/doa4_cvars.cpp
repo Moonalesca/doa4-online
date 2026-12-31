@@ -229,6 +229,10 @@ REXCVAR_DEFINE_BOOL(doa4_alpha152_balance, true, "DOA4",
 // user data folder. Live, offline only (off in a session and in a DOA ONLINE room), never carried.
 REXCVAR_DEFINE_BOOL(doa4_phase4_test, false, "DOA4",
                     "Test: give Kasumi some of Phase 4's moves (offline; needs phase4/kasumi_test.p4t)");
+// Extras tab: Phase 4 as a character of her own (doa4_phase4_slot.h), with the moves of the same file. Read at start,
+// offline only (a lobby process; never in a DOA ONLINE room), never carried.
+REXCVAR_DEFINE_BOOL(doa4_phase4_slot, false, "DOA4",
+                    "Phase 4 as her own character on the select screen (offline; needs phase4/kasumi_test.p4t; restart)");
 // Extras tab: randomize CPU costumes in Story Mode (doa4_cpu_costumes.h). Opt-in (default off) because some costumes
 // may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",

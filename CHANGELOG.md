@@ -30,6 +30,10 @@
   Phase 4's moves: when 8K hits, P+K teleports her into the air, where K kicks; when that hits, P+K teleports her to the
   ground, where K kicks again. 4K and 6K also go to the ground teleport. It needs a file made from your own DOA4 and
   DOA6 Last Round, which isn't part of the download. Offline only.
+- **Phase 4 as her own character, a test:** A second box beside it, off by default, applied at a restart. Phase 4 gets a
+  square of her own on the character select screen, with those moves and Kasumi's costumes, voice and portrait; Kasumi
+  keeps her own moves. While Alpha-152 is playable too, Phase 4 takes the place of RANDOM. Her wins and records count as
+  Kasumi's, and the save file stays as it is. It needs the same file. Offline only, not in Story Mode.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 
 ### Fixed
