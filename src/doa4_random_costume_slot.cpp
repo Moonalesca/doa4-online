@@ -123,6 +123,10 @@ void SetLocalPolicies(int character, std::vector<std::pair<int, PartsPolicy>> by
   g_local_policies[size_t(character)] = std::move(by_first_model);
 }
 
+void CopyLocalPolicies(int from, int to) {
+  if (from >= 0 && from < kCharCount) SetLocalPolicies(to, g_local_policies[size_t(from)]);
+}
+
 void ClearLocalPolicies() {
   for (auto& entries : g_local_policies) entries.clear();
 }

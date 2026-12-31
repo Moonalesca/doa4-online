@@ -41,6 +41,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
     src/doa4_alpha_balance_hooks.cpp
+    src/doa4_phase4_slot_hooks.cpp
     src/doa4_phase4_test_hooks.cpp
     src/doa4_teleport_light_hooks.cpp
     src/doa4_kyoto_reflection_hooks.cpp

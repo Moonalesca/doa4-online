@@ -375,6 +375,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_alpha152_balance",
                                               // offline Extras toggle for the Phase 4 test on Kasumi; never carried
                                               "doa4_phase4_test",
+                                              // offline Extras toggle for Phase 4's own select square; never carried
+                                              "doa4_phase4_slot",
                                               // host-only Friends tab toast notification toggles; never carried
                                               "doa4_friends_notices", "doa4_friends_online_notices",
                                               // host-only Online Chat overlay & keybind settings; never carried

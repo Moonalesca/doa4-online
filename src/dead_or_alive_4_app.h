@@ -108,6 +108,8 @@
 #include "doa4_move_guard.h"
 #include "doa4_easy_mode.h"
 #include "doa4_jannlee_taunt.h"
+#include "doa4_phase4_slot.h"
+#include "doa4_phase4_slot_hooks.h"
 #include "doa4_phase4_test.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
@@ -1249,6 +1251,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();
     SetUpSuits(title);
+    SetUpPhase4Slot(title);  // after every change to Kasumi's costumes: it copies them
     doa4_file_readers_log("start-up");
     doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
                                           rex::cvar::Query<bool>("doa4_friends_online_notices"));
@@ -4792,6 +4795,44 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::string extras_error;
     std::string extra_block_error;
   };
+  // Phase 4 as a character of her own (doa4_phase4_slot.h): an offline game with her moves file, and the box on.
+  void SetUpPhase4Slot(rex::kernel::TitleRuntime& title) {
+    namespace slot = doa4::phase4_slot;
+    if (!rex::cvar::Query<bool>("doa4_phase4_slot")) return;
+    auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
+    if (kind_ != doa4::colour_costumes::ProcessKind::kLobby || doa4::np::Active() || doa4::vanilla::Running() || !memory ||
+        !guest_ready_ || !doa4::phase4_test::Global().ready()) {
+      REXLOG_INFO("[doa4][PHASE4] her own slot is left out of this run (a session, vanilla mode, or no moves file)");
+      return;
+    }
+    const uint32_t name = memory->SystemHeapAlloc(slot::kNameBytes);
+    const std::string error = name ? slot::Install(guest_, name, protect_) : "no guest memory";
+    if (!error.empty()) {
+      if (name) memory->SystemHeapFree(name);
+      REXLOG_ERROR("[doa4][PHASE4] no slot of her own: {}", error);
+      return;
+    }
+    // What the port itself keeps by character: Kasumi's costumes are hers too.
+    if (const doa4::costumes::GuardState* installed = doa4::suits::InstalledGuardState()) {
+      doa4::costumes::GuardState guard = *installed;
+      guard.records[slot::kCharacter] = guard.records[slot::kKasumi];
+      guard.empty_slot[slot::kCharacter] = guard.empty_slot[slot::kKasumi];
+      doa4::suits::InstallGuards(guard);
+    }
+    doa4::costumes::SuitCounts counts = doa4::suits::InstalledSuitCounts();
+    counts[slot::kCharacter] = counts[slot::kKasumi];
+    doa4::suits::InstallSuitCounts(counts);
+    doa4::doa2u_select::CopyOutfits(slot::kKasumi, slot::kCharacter);
+    doa4::random_costume_slot::CopyLocalPolicies(slot::kKasumi, slot::kCharacter);
+    doa4::costume_filter::Catalog catalog = doa4::costume_filter::LiveCatalog();
+    catalog.owners[slot::kCharacter] = catalog.owners[slot::kKasumi];
+    catalog.accessories[slot::kCharacter] = catalog.accessories[slot::kKasumi];
+    doa4::costume_filter::SetCatalog(std::move(catalog));
+    slot::SetRunning(true);
+    REXLOG_INFO("[doa4][PHASE4] Phase 4 is character {} in this run, with Kasumi's {} costumes", slot::kCharacter,
+                guest_.Read(doa4::costumes::kMaxTable + slot::kCharacter));
+  }
+
   void SetUpSuits(rex::kernel::TitleRuntime& title) {
     if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");
         force && force[0] == '1' && kind_ == doa4::colour_costumes::ProcessKind::kMatch) {

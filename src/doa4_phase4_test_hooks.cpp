@@ -16,6 +16,7 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_guest.h"
+#include "doa4_phase4_slot.h"
 #include "doa4_phase4_test.h"
 #include "doa4_sdk.h"
 #include "doa4_vanilla.h"
@@ -90,23 +91,27 @@ void MoveStep(PPCContext& ctx, uint8_t* base, void (*game_step)(PPCContext&, uin
 void BeforeFightStep(PPCContext& ctx, uint8_t* base) {
   if (!Global().ready()) return;
   const bool online = np::Active() || rpo::gate::InRoom();
-  const bool on = rex::cvar::Query<bool>("doa4_phase4_test") && !online && !vanilla::Running();
+  const bool offline = !online && !vanilla::Running();
+  const bool kasumi = rex::cvar::Query<bool>("doa4_phase4_test") && offline;
   static std::atomic<bool> warned{false};
   const GuestBytes guest = Guest(base);
   const Calls calls = GameCalls(ctx, base);
   for (uint32_t side = 0; side < kSides; ++side) {
-    switch (Global().StepSide(guest, calls, side, on, online)) {
+    // Phase 4 in her own slot always has them; the box is for Kasumi.
+    const bool hers = guest.Read(kFighters + side * kFighterStride + kCharacterOffset) == phase4_slot::kCharacter;
+    const char* who = hers ? "Phase 4" : "Kasumi";
+    switch (Global().StepSide(guest, calls, side, hers ? offline : kasumi, online)) {
       case Result::kNothing:
         break;
       case Result::kToTest:
-        REXLOG_INFO("[doa4][PHASE4] player {}: Kasumi has Phase 4's test moves", side + 1);
+        REXLOG_INFO("[doa4][PHASE4] player {}: {} has Phase 4's moves", side + 1, who);
         break;
       case Result::kToGame:
-        REXLOG_INFO("[doa4][PHASE4] player {}: Kasumi has her DOA4 moves", side + 1);
+        REXLOG_INFO("[doa4][PHASE4] player {}: {} has Kasumi's DOA4 moves", side + 1, who);
         break;
       case Result::kAnimationInUse:
         if (!warned.exchange(true)) {
-          REXLOG_WARN("[doa4][PHASE4] an animation number of the test moves is in use; Kasumi keeps her DOA4 moves");
+          REXLOG_WARN("[doa4][PHASE4] an animation number of the test moves is in use; {} keeps Kasumi's DOA4 moves", who);
         }
         break;
     }

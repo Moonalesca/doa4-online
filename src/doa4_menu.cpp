@@ -68,6 +68,7 @@
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_online_chat.h"
+#include "doa4_phase4_slot_hooks.h"
 #include "doa4_phase4_test.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
@@ -268,6 +269,12 @@ constexpr const char* kPhase4TestNote =
     "A test: Kasumi gets a few of Phase 4's moves. When 8K hits, P+K teleports her into the air; K kicks from there, and "
     "when that hits, P+K teleports her to the ground; K kicks again. 4K and 6K also go to the ground teleport. Offline "
     "only.";
+constexpr const char* kPhase4SlotLabel = "Phase 4 as her own character";
+constexpr const char* kPhase4SlotNote =
+    "Phase 4 gets a square of her own on the character select screen, with these moves and Kasumi's costumes, voice and "
+    "portrait; Kasumi keeps her own moves. While Alpha-152 is playable too, she takes the place of RANDOM. Her wins and "
+    "records count as Kasumi's. Offline only, not in Story Mode.";
+constexpr const char* kPhase4SlotRestartNote = "Phase 4's square: applies after a restart.";
 constexpr const char* kPhase4TestMissingNote = "Needs the file phase4/kasumi_test.p4t in the user data folder.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
@@ -1375,6 +1382,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
   w.push_back(toggle(kAlphaBalanceLabel));  // kAlphaBalanceNote below it is wrapped: not measured
   w.push_back(toggle(kPhase4TestLabel));  // the notes below it are wrapped: not measured
+  w.push_back(toggle(kPhase4SlotLabel));
+  w.push_back(text(kPhase4SlotRestartNote));  // the "Restart now" button under it: below
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   w.push_back(toggle(kEarnedExtrasLabel));  // its note is wrapped: not measured
@@ -2701,6 +2710,25 @@ void MenuDialog::DrawExtrasTab() {
         ImGui::Indent();
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::TextWrapped("%s", have_moves ? kPhase4TestNote : kPhase4TestMissingNote);
+        ImGui::PopStyleColor();
+        ImGui::Unindent();
+        bool slot = rex::cvar::Query<bool>("doa4_phase4_slot");
+        ImGui::BeginDisabled(extras_locked || rpo_room_locked || vanilla_running || (!have_moves && !slot));
+        if (ImGui::Checkbox(kPhase4SlotLabel, &slot)) {
+          if (SetPresentationSetting("doa4_phase4_slot", slot ? "true" : "false", false)) {
+            REXLOG_INFO("[doa4][PHASE4] doa4_phase4_slot = {}", slot);
+          }
+        }
+        ImGui::EndDisabled();
+        if (host_.guest && have_moves && !vanilla_running && slot != phase4_slot::Running()) {
+          ImGui::TextColored(kNoteColor, "%s", kPhase4SlotRestartNote);
+          ImGui::BeginDisabled(extras_locked);
+          if (ImGui::Button("Restart now##phase4")) Restart(online_view::Control::kExtras);
+          ImGui::EndDisabled();
+        }
+        ImGui::Indent();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", have_moves ? kPhase4SlotNote : kPhase4TestMissingNote);
         ImGui::PopStyleColor();
         ImGui::Unindent();
       }

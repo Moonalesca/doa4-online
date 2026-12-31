@@ -66,6 +66,10 @@ void SetOutfits(int character, std::vector<std::pair<int, Dims>> by_first_model)
   for (const auto& v : g_outfits) g_any = g_any || !v.empty();
 }
 
+void CopyOutfits(int from, int to) {
+  if (from >= 0 && from < int(costumes::kCharCount)) SetOutfits(to, g_outfits[size_t(from)]);
+}
+
 void ClearOutfits() {
   for (auto& v : g_outfits) v.clear();
   g_any = false;
