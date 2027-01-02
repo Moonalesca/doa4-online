@@ -11,6 +11,7 @@
 
 #include "doa4_doa2u_import_view.h"
 #include "doa4_doa3_import_view.h"
+#include "doa4_jukebox_import_gate.h"
 #include "doa4_photo_win.h"
 #include "doa4_setup_win.h"
 #include "doa4_suits_import_view.h"
@@ -152,8 +153,40 @@ void SetupDialog::LogStage() {
   }
 }
 
+void SetupDialog::PopulateSuitsMusicHooks(suits_import::DrawHooks& hooks) {
+  hooks.costumes_enabled = host_.suits_costumes_enabled;
+  hooks.costumes_disabled_text = host_.suits_costumes_disabled_text;
+  hooks.music_enabled = true;
+  if (!host_.suits_music) return;
+  hooks.want_costumes = host_.suits_want_costumes;
+  hooks.want_music = host_.suits_want_music;
+  hooks.music_busy = host_.suits_music->busy();
+  if (hooks.music_busy) hooks.music_progress = host_.suits_music->progress();
+  hooks.music_result = host_.suits_music->result();
+  auto* mr = host_.suits_music;
+  hooks.cancel_music = [mr] { mr->Cancel(); };
+}
+
 void SetupDialog::StartImport() {
   if (!host_.suits) return;
+  if (host_.suits_music && host_.suits_want_costumes && host_.suits_want_music && host_.suits_start) {
+    const std::string costume_why =
+        !host_.suits_costumes_enabled
+            ? (host_.suits_costumes_disabled_text.empty() ? std::string("unavailable")
+                                                          : host_.suits_costumes_disabled_text)
+            : (host_.suits->busy() ? std::string("an import is running") : std::string());
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoaX2, !host_.suits->source().empty(), *host_.suits_want_costumes,
+        *host_.suits_want_music, costume_why, /*session_locked=*/false, host_.suits_music->busy());
+    if (!gate.start_enabled) {
+      if (host_.log) host_.log("import: refused: " + gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.suits_want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.suits_want_music && gate.music_enabled;
+    host_.suits_start(do_costumes, do_music, host_.suits->source());
+    return;
+  }
   if (!host_.suits->Start(game_folder_, host_.user_data, 0) && host_.log) host_.log("import: not started");
 }
 
@@ -172,10 +205,15 @@ void SetupDialog::DrawSuitsScreen(bool offer_title) {
   hooks.defer = GuardedDefer();
   hooks.start_game = [this] { FinishSuits(false); };
   hooks.start_import = [this] { StartImport(); };
+  PopulateSuitsMusicHooks(hooks);
   suits_import::DrawSuitImport(*host_.suits, hooks);
   if (host_.suits->stage() == suits_import::Stage::kChoose) {
     ImGui::Spacing();
     if (ImGui::Button("Start without swimsuits")) FinishSuits(true);
+    if (host_.suits_music && !host_.suits_music->busy() && host_.suits_music->result().has_value()) {
+      ImGui::SameLine();
+      if (ImGui::Button("Start the game##suits_music_done")) FinishSuits(false);
+    }
   }
 }
 
@@ -185,6 +223,20 @@ void SetupDialog::DrawDoa2uSection() {
   ImGui::Separator();
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
+  hooks.textures = host_.stage_textures;
+  hooks.costumes_enabled = host_.doa2u_costumes_enabled;
+  hooks.costumes_disabled_text = host_.doa2u_costumes_disabled_text;
+  hooks.music_enabled = true;
+  if (host_.doa2u_music) {
+    hooks.want_costumes = host_.doa2u_want_costumes;
+    hooks.want_stages = host_.doa2u_want_stages;
+    hooks.want_music = host_.doa2u_want_music;
+    hooks.music_busy = host_.doa2u_music->busy();
+    if (hooks.music_busy) hooks.music_progress = host_.doa2u_music->progress();
+    hooks.music_result = host_.doa2u_music->result();
+    auto* mr = host_.doa2u_music;
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+  }
   doa2u_import::DrawDoa2uImport(*host_.doa2u, hooks);
 }
 
@@ -198,6 +250,8 @@ void SetupDialog::DrawDoa2uOffer() {
   const std::string note = host_.doa2u->DownloadNote();
   if (!note.empty()) Wrapped(nullptr, note);
   ImGui::Spacing();
+  doa2u_import::DrawStageTextures(host_.stage_textures, true, GuardedDefer());
+  ImGui::Spacing();
   ImGui::BeginDisabled(host_.doa2u->source().empty());  // no saved source: only the second button
   if (ImGui::Button(std::string(doa2u_import::kOfferAgainButton).c_str())) FinishDoa2uOffer(false);
   ImGui::EndDisabled();
@@ -208,7 +262,7 @@ void SetupDialog::DrawDoa2uOffer() {
 void SetupDialog::FinishDoa2uOffer(bool skip) {
   if (finish_requested_) return;
   finish_requested_ = true;
-  if (host_.log) host_.log(skip ? "DOA2U offer: start without DOA2U costumes" : "DOA2U offer: import again");
+  if (host_.log) host_.log(skip ? "DOA2U offer: start without importing" : "DOA2U offer: import again");
   host_.defer(skip ? host_.doa2u_skip : host_.doa2u_again);
 }
 
@@ -249,7 +303,8 @@ void SetupDialog::RunTestScript() {
       if (host_.log) host_.log("test: doa2u=again: no saved source (the button is disabled): the DOA2U offer waits");
     } else {
       if (host_.log) {
-        host_.log(*skip ? "test: doa2u=skip: Start without DOA2U costumes" : "test: doa2u=again: Import the DOA2U costumes again");
+        host_.log((*skip ? "test: doa2u=skip: " : "test: doa2u=again: ") +
+                  std::string(*skip ? doa2u_import::kOfferSkipButton : doa2u_import::kOfferAgainButton));
       }
       FinishDoa2uOffer(*skip);
     }
@@ -342,7 +397,9 @@ void SetupDialog::TestTick() {
     }
     suits_result_logged_ = has_result;
     if (host_.mode == SetupHost::Mode::kFirstRun && flow_.stage() == Stage::kFinished &&
-        host_.suits->stage() != suits_import::Stage::kChoose) {
+        (host_.suits->stage() != suits_import::Stage::kChoose ||
+         (host_.suits_music && host_.suits_costumes_enabled && host_.suits_want_costumes &&
+          *host_.suits_want_costumes && (host_.suits_music->busy() || host_.suits_music->result().has_value())))) {
       suits_seen_ = true;
     }
     // The automatic start after a clean import (the view does this when it paints).
@@ -363,7 +420,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_AlwaysAutoResize;
   if (host_.mode == SetupHost::Mode::kDoa2uOffer && host_.doa2u) {
-    if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
+    if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes and stages##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
     ImGui::End();
     return;
   }
@@ -406,6 +463,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
           ImGui::Separator();
           suits_import::DrawHooks hooks;
           hooks.defer = GuardedDefer();
+          PopulateSuitsMusicHooks(hooks);
           suits_import::DrawSuitImport(*host_.suits, hooks);
         }
         if (doa2u_section) DrawDoa2uSection();
@@ -437,6 +495,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
           ImGui::Separator();
           suits_import::DrawHooks hooks;
           hooks.defer = GuardedDefer();
+          PopulateSuitsMusicHooks(hooks);
           suits_import::DrawSuitImport(*host_.suits, hooks);
         }
         if (doa2u_section) DrawDoa2uSection();

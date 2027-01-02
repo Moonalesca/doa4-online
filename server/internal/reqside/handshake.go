@@ -62,9 +62,13 @@ var (
 
 // Build is one build id the server knows. An empty RefuseText means the build
 // is served; otherwise its HELLO gets REFUSE code 1 with that text.
+// Builds with a matching non-empty CrossplayGroup can meet in rpo_crossplay="1"
+// rooms; Console builds can only host or join crossplay rooms in their group.
 type Build struct {
-	Id         string
-	RefuseText string
+	Id             string
+	RefuseText     string
+	CrossplayGroup string
+	Console        bool
 }
 
 // Config is what the handshake needs from the server's settings.
@@ -130,6 +134,15 @@ func (c Config) Check() error {
 		if err := checkText(b.RefuseText); err != nil {
 			return fmt.Errorf("%w: build %q: refuse text: %v", ErrConfig, b.Id, err)
 		}
+		if len(b.CrossplayGroup) > wire.MaxBuildId {
+			return fmt.Errorf("%w: build %q: crossplay_group of %d bytes, at most %d", ErrConfig, b.Id, len(b.CrossplayGroup), wire.MaxBuildId)
+		}
+		if err := checkText(b.CrossplayGroup); err != nil {
+			return fmt.Errorf("%w: build %q: crossplay_group: %v", ErrConfig, b.Id, err)
+		}
+		if b.Console && b.RefuseText == "" && b.CrossplayGroup == "" {
+			return fmt.Errorf("%w: build %q: console build requires crossplay_group", ErrConfig, b.Id)
+		}
 	}
 	if err := checkText(c.UnknownBuildText); err != nil {
 		return fmt.Errorf("%w: unknown-build text: %v", ErrConfig, err)
@@ -142,10 +155,12 @@ func (c Config) Check() error {
 // Session is a signed-in connection. One goroutine reads (Read); any goroutine
 // may Send, Replace or Close.
 type Session struct {
-	Player     store.Player
-	Pubkey     [32]byte
-	BuildId    string
-	HasFp      bool
+	Player         store.Player
+	Pubkey         [32]byte
+	BuildId        string
+	CrossplayGroup string
+	Console        bool
+	HasFp          bool
 	Fp         [32]byte
 	UdpTicket  [16]byte
 	SignedInAt time.Time
@@ -158,6 +173,10 @@ type Session struct {
 	wmu     sync.Mutex
 	sendSeq uint32 // last server seq written, under wmu
 	closed  atomic.Bool
+
+	// superseded: a newer sign-in of the key is registered. Set before that
+	// session is in the registry (Sessions.put); REPLACED follows (Replace).
+	superseded atomic.Bool
 }
 
 // Read returns the client's next frame, checked for its mac and seq.
@@ -191,19 +210,30 @@ func (s *Session) Close() error {
 	return s.conn.Close()
 }
 
-// Replace sends REPLACED (type 52, empty body) as the next frame and then
-// closes the session (WIRE.md W1, Review Focus 2).
+// Replace sends REPLACED (type 52, empty body) as the next frame and then ends
+// the session (WIRE.md W1, Review Focus 2); a second call does nothing.
+//
+// Over TCP it ends only the server's sending side and makes Read fail; whoever
+// reads the connection then reads the rest away before he closes it
+// (Server.linger). Closing here would answer the client's unread or later data
+// with a reset, and a Windows client loses a REPLACED it has not read yet to a
+// reset: it signs in again and throws the newer session out. A connection
+// without two sides (net.Pipe) is closed.
 func (s *Session) Replace() {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if s.closed.Load() {
 		return
 	}
-	if err := wire.WriteFrame(s.conn, s.key[:], wire.DirServer, wire.Frame{Type: wire.TypeReplaced, Seq: s.sendSeq + 1}); err == nil {
+	err := wire.WriteFrame(s.conn, s.key[:], wire.DirServer, wire.Frame{Type: wire.TypeReplaced, Seq: s.sendSeq + 1})
+	if err == nil {
 		s.sendSeq++
 	}
 	s.closed.Store(true)
-	s.conn.Close()
+	cw, ok := s.conn.(interface{ CloseWrite() error })
+	if err != nil || !ok || cw.CloseWrite() != nil || s.conn.SetReadDeadline(time.Unix(1, 0)) != nil {
+		s.conn.Close()
+	}
 }
 
 // Sessions is the registry of signed-in sessions by public key.
@@ -214,11 +244,15 @@ type Sessions struct {
 
 func NewSessions() *Sessions { return &Sessions{byKey: map[[32]byte]*Session{}} }
 
-// put registers s and returns the session it replaces, if any.
+// put registers s and returns the session it replaces, if any, marked as
+// superseded.
 func (r *Sessions) put(s *Session) *Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	old := r.byKey[s.Pubkey]
+	if old != nil {
+		old.superseded.Store(true)
+	}
 	r.byKey[s.Pubkey] = s
 	return old
 }
@@ -244,7 +278,7 @@ func (r *Sessions) Drop(s *Session) {
 // Handshake runs HELLO to WELCOME on a freshly accepted connection. It must
 // finish within HandshakeLimit of its start on cfg's clock; past that the
 // connection is closed. On success the session is registered in cfg.Sessions
-// and an older session of the same key is sent REPLACED and closed. On any
+// and an older session of the same key is sent REPLACED and ended (Replace). On any
 // failure the connection is closed (after a REFUSE where WIRE.md gives one),
 // no session is registered and no older session is touched. A refused or
 // malformed sign-in stores nothing; a failure after the store accepted the
@@ -283,7 +317,7 @@ func Handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	}
 	if old := cfg.Sessions.put(s); old != nil {
 		// In its own goroutine: a stalled older connection never holds up
-		// the newer sign-in. Replace writes REPLACED before it closes.
+		// the newer sign-in. Replace writes REPLACED before it ends the session.
 		go old.Replace()
 	}
 	return s, nil
@@ -440,10 +474,12 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{
-		Player:     p,
-		Pubkey:     si.Pubkey,
-		BuildId:    hello.BuildId,
-		HasFp:      si.HasFp == 1,
+		Player:         p,
+		Pubkey:         si.Pubkey,
+		BuildId:        hello.BuildId,
+		CrossplayGroup: b.CrossplayGroup,
+		Console:        b.Console,
+		HasFp:          si.HasFp == 1,
 		Fp:         si.Fp,
 		UdpTicket:  ticket,
 		SignedInAt: cfg.Now(),

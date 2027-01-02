@@ -28,7 +28,8 @@ import sys
 # 'assets/costume_art/**' (the art pack is data in the exe: the profile goes by functions, and none depends on what the
 # pack holds). The test paths_list_agrees reads the workflow file and compares, so the two cannot drift.
 ID_PATHS = ("src", "generated", "third_party", "CMakeLists.txt", "CMakePresets.json", "hints.toml",
-            "dead_or_alive_4_manifest.toml", "doa2u_importer_pin.txt")
+            "dead_or_alive_4_manifest.toml", "doa2u_importer_pin.txt", "doa2u_upscaler_pin.txt",
+            "tools/doa2u_importer/data/expected_stages.json")
 GENERATED = "generated"
 GENERATED_PIN = "generated_pin.txt"
 OWN_PATHS = tuple(p for p in ID_PATHS if p != GENERATED)  # the ones this repository tracks

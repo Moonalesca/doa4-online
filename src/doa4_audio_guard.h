@@ -100,21 +100,20 @@ constexpr bool ShouldResetStaleAvatarTvReverb(uint32_t avatar_tv_flag, uint32_t 
   return avatar_tv_flag != 0u && stage_dsp_state != 0u;
 }
 
-// Checks all 5 big-endian float output buffers written by audiodsp_ProcessReverbBlock (0x8296C020).
-// If any sample is NaN/Inf, zeroes all 5 valid output buffers and returns true.
-inline bool SanitizeBigEndianReverbBuffers(uint8_t* base, const uint32_t out_ptrs[5],
-                                           uint32_t sample_count, uint64_t guest_limit) {
-  if (!base || sample_count == 0u) return false;
-  const uint64_t byte_len = uint64_t(sample_count) * 4u;
+// Operate on already translated host pointers. On hosts with larger pages the
+// guest's physical alias is not at base + guest_address.
+template <typename BeforeClear>
+inline bool SanitizeBigEndianReverbChannels(uint8_t* const channels[5],
+                                            uint32_t sample_count,
+                                            BeforeClear before_clear) {
+  if (sample_count == 0u) return false;
   bool bad = false;
   for (int ch = 0; ch < 5 && !bad; ++ch) {
-    const uint32_t ptr = out_ptrs[ch];
-    if (ptr == 0u || uint64_t(ptr) + byte_len > guest_limit) continue;
-    const uint8_t* p = base + ptr;
+    const uint8_t* p = channels[ch];
+    if (!p) continue;
     for (uint32_t i = 0; i < sample_count; ++i) {
       const uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
                             (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-      // IEEE-754 single-precision NaN or Inf: exponent bits [30:23] == 0xFF.
       if ((bits & 0x7F800000u) == 0x7F800000u) {
         bad = true;
         break;
@@ -123,12 +122,29 @@ inline bool SanitizeBigEndianReverbBuffers(uint8_t* base, const uint32_t out_ptr
     }
   }
   if (!bad) return false;
+  const size_t byte_len = size_t(sample_count) * 4u;
   for (int ch = 0; ch < 5; ++ch) {
-    const uint32_t ptr = out_ptrs[ch];
-    if (ptr == 0u || uint64_t(ptr) + byte_len > guest_limit) continue;
-    std::memset(base + ptr, 0, size_t(byte_len));
+    if (!channels[ch]) continue;
+    before_clear(channels[ch], byte_len);
+    std::memset(channels[ch], 0, byte_len);
   }
   return true;
+}
+
+// Flat-buffer adapter for callers with no physical alias and host tests.
+inline bool SanitizeBigEndianReverbBuffers(uint8_t* base, const uint32_t out_ptrs[5],
+                                           uint32_t sample_count, uint64_t guest_limit) {
+  if (!base || sample_count == 0u) return false;
+  const uint64_t byte_len = uint64_t(sample_count) * 4u;
+  uint8_t* channels[5]{};
+  for (int ch = 0; ch < 5; ++ch) {
+    const uint32_t ptr = out_ptrs[ch];
+    if (ptr != 0u && uint64_t(ptr) + byte_len <= guest_limit) {
+      channels[ch] = base + ptr;
+    }
+  }
+  return SanitizeBigEndianReverbChannels(channels, sample_count,
+                                         [](uint8_t*, size_t) {});
 }
 
 }  // namespace doa4::audio_guard

@@ -254,6 +254,9 @@ struct Q {
 static void InitialValues() {
   CHECK(live::CurrentSid() == 0 && !live::Hosting() && !live::CurrentMembers().has_value());
   CHECK(!live::CreateAlpha152() && !live::CurrentRoomAlpha152() && !live::RoomHasAlpha152(kRoomSid));
+  CHECK(!live::CreateDoa2uStages() && !live::CurrentRoomDoa2uStagesRequired() &&
+        !live::RoomHasDoa2uStagesRequired(kRoomSid) && !live::RoomIsDoa2uIncompat(kRoomSid));
+  CHECK(!live::HasLocalDoa2uStages() && !live::RoomHasSharedDoa2uStages() && live::RoomSharedDoa2uStages().empty());
   const live::RoomCounters c = live::Counters();
   CHECK(c.late_deleted == 0 && c.expired == 0 && c.heartbeats == 0 && c.set_tickets == 0 && c.rtt_reports == 0);
   CHECK(!live::Ready(1) && live::BeginSearch() == 0 && live::HeldUntil(1) == 0);
@@ -5219,6 +5222,485 @@ static void CreateAlpha152SearchJoinClaimAndClear() {
   CHECK(!live::CreateAlpha152() && !live::CurrentRoomAlpha152());
 }
 
+static void Doa2uStagesSyncIntersectionRefusalAndCompat() {
+  using doa4::doa2u_stages::StageDigest;
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+
+  auto mk_digest = [](std::string name, uint32_t ver, uint8_t fp_byte) {
+    StageDigest d;
+    d.name = std::move(name);
+    d.stages_version = ver;
+    d.fingerprint.fill(fp_byte);
+    return d;
+  };
+  auto mk_wire = [](std::string name, uint32_t ver, uint8_t fp_byte) {
+    wire::StageEntry e;
+    e.name = std::move(name);
+    e.stages_version = ver;
+    e.fingerprint.fill(fp_byte);
+    return e;
+  };
+
+  constexpr uint64_t kSidReq = 0x8000000000000501ull;
+  constexpr uint64_t kSidIncompat = 0x8000000000000502ull;
+  constexpr uint64_t kSidNormal = 0x8000000000000503ull;
+  constexpr uint32_t kPeerA = 0x0A0B0D;
+  constexpr uint32_t kPeerB = 0x0A0B0E;
+
+  auto make_stage_record = [](uint32_t host_num, bool req, bool incompat) {
+    doa4::rp::meet::Record rec = session::SessionRecord(host_num, HostCreate(), 0x55, SomeSettings());
+    doa4::rpo::WriteRecordDoa2uStages(&rec, req);
+    if (incompat) rec[doa4::rpo::kRecordKeyDoa2uCompat] = "0";
+    return wire::EncodeRecord(rec);
+  };
+
+  // 1. SetLocalDoa2uStages before AtPostSetup uploads at sign-in; CreateDoa2uStages writes rpo_doa2u_stages="1";
+  //    MEMBER_STAGES drained before MEMBERS populates MemberStagesCopy and RoomSharedDoa2uStages{,ForMembers};
+  //    departure / room leave prunes/clears member_stages.
+  {
+    live::ResetForTest();
+    const std::vector<StageDigest> local = {
+        mk_digest("frozen_peaks", 1, 0x11),
+        mk_digest("new_zack_island", 1, 0x22),
+        mk_digest("aquarium", 1, 0x33),
+    };
+    live::SetLocalDoa2uStages(local);
+    CHECK(live::HasLocalDoa2uStages());
+
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch) {
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{
+                     r.seq,
+                     {Entry(kSidReq, kHostNumber, make_stage_record(kHostNumber, true, false)),
+                      Entry(kSidIncompat, kHostNumber, make_stage_record(kHostNumber, true, true)),
+                      Entry(kSidNormal, kHostNumber, make_stage_record(kHostNumber, false, false))}})}};
+      }
+      if (r.type == wire::kTypeRoomClaim) {
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 3, {}})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    // Note: call AtPostSetup directly without ResetForTest so pre-start SetLocalDoa2uStages persists!
+    g_log.Take();
+    const live::StartReport sr = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), g_ud, g_log.Sink());
+    CHECK(sr.start == live::Start::kOnline && live::CarrierRunning());
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeStagesSet) == 1; }, 500));
+    {
+      const auto sets = fake.received_of(wire::kTypeStagesSet);
+      const auto decoded = sets.empty() ? std::nullopt : wire::DecodeStagesSet(sets[0].body);
+      CHECK(decoded.has_value() && decoded->stages.size() == 3);
+      if (decoded && decoded->stages.size() == 3) {
+        CHECK(decoded->stages[0].name == "aquarium");
+        CHECK(decoded->stages[1].name == "frozen_peaks");
+        CHECK(decoded->stages[2].name == "new_zack_island");
+      }
+    }
+
+    // Create with CreateDoa2uStages(true) writes rpo_doa2u_stages="1" and sets CurrentRoomDoa2uStagesRequired().
+    live::SetCreateDoa2uStages(true);
+    CHECK(live::CreateDoa2uStages());
+    At(1000);
+    const auto c = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD201, 0x21);
+    CHECK(c.ticket != 0 && WaitUntil([&] { return live::Ready(c.ticket); }, 500));
+    CHECK(!live::CurrentRoomDoa2uStagesRequired());
+    CHECK(live::FinishGameCreate(c.ticket) == 0);
+    CHECK(live::Hosting() && live::CurrentRoomDoa2uStagesRequired());
+    {
+      const auto creates = fake.received_of(wire::kTypeRoomCreate);
+      const auto m = creates.empty() ? std::nullopt : wire::DecodeRoomCreate(creates[0].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && doa4::rpo::ReadRecordDoa2uStages(*rec));
+    }
+
+    // Wrong-sid MEMBER_STAGES is dropped and counted in stages_dropped.
+    fake.PushMemberStages(wire::MemberStages{live::SidBytes(kSidNormal), kPeerA, {mk_wire("frozen_peaks", 1, 0x11)}});
+    // Valid MEMBER_STAGES for kPeerA & kPeerB arrive immediately ahead of MEMBERS.
+    fake.PushMemberStages(wire::MemberStages{
+        live::SidBytes(c.sid), kPeerA, {mk_wire("aquarium", 1, 0x33), mk_wire("frozen_peaks", 1, 0x11)}});
+    fake.PushMemberStages(wire::MemberStages{
+        live::SidBytes(c.sid), kPeerB, {mk_wire("frozen_peaks", 2, 0x11), mk_wire("new_zack_island", 1, 0x22)}});
+    wire::Members ms;
+    ms.sid = live::SidBytes(c.sid);
+    ms.token = Tok77();
+    ms.members = {M(0x010203, "ME", 1), M(kPeerA, "A", 0), M(kPeerB, "B", 0)};
+    fake.PushMembers(ms);
+    CHECK(WaitUntil([&] {
+      Frame(1010);
+      return live::CurrentMembers().has_value() && live::MemberStagesCopy(kPeerB).has_value();
+    }, 500));
+    CHECK(live::Counters().stages_dropped == 1);
+    CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
+    const uint32_t only_a[1] = {kPeerA};
+    CHECK(live::RoomSharedDoa2uStagesForMembers(only_a) == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
+    const uint32_t with_missing[2] = {kPeerA, 0x0A0B99};
+    CHECK(live::RoomSharedDoa2uStagesForMembers(with_missing).empty());
+
+    // Mid-room MEMBER_STAGES update with empty/mismatching stages clears RoomHasSharedDoa2uStages().
+    fake.PushMemberStages(wire::MemberStages{live::SidBytes(c.sid), kPeerB, {}});
+    CHECK(WaitUntil([&] {
+      Frame(1015);
+      const auto mb = live::MemberStagesCopy(kPeerB);
+      return mb.has_value() && mb->empty();
+    }, 500));
+    CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
+
+    // Departing kPeerB in MEMBERS prunes kPeerB's cached stages, widening intersection to frozen_peaks + aquarium.
+    ms.members = {M(0x010203, "ME", 1), M(kPeerA, "A", 0)};
+    fake.PushMembers(ms);
+    CHECK(WaitUntil([&] {
+      Frame(1020);
+      const auto cur = live::CurrentMembers();
+      return cur && cur->members.size() == 2;
+    }, 500));
+    CHECK(!live::MemberStagesCopy(kPeerB).has_value());
+    CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
+
+    // Mismatching SetLocalDoa2uStages clears RoomHasSharedDoa2uStages(), restoring it brings it back.
+    live::SetLocalDoa2uStages({mk_digest("frozen_peaks", 1, 0x99)});
+    CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    live::SetLocalDoa2uStages(local);
+    CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
+
+    // Leaving room clears member_stages, RoomHasSharedDoa2uStages(), and CurrentRoomDoa2uStagesRequired().
+    live::Report(wire::kTypeRoomDelete, c.sid);
+    CHECK(!live::CurrentRoomDoa2uStagesRequired());
+    CHECK(!live::MemberStagesCopy(kPeerA).has_value());
+    CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
+
+    // Search populates RoomHasDoa2uStagesRequired and RoomIsDoa2uIncompat.
+    const uint32_t st = live::BeginSearch();
+    CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+    uint32_t scode = 99;
+    CHECK(live::FinishSearch(st, &scode).size() == 3 && scode == 0);
+    CHECK(live::RoomHasDoa2uStagesRequired(kSidReq));
+    CHECK(!live::RoomHasDoa2uStagesRequired(kSidNormal));
+    CHECK(!live::RoomIsDoa2uIncompat(kSidReq));
+    CHECK(live::RoomIsDoa2uIncompat(kSidIncompat));
+    CHECK(!live::RoomIsDoa2uIncompat(kSidNormal));
+
+    // Host migration (ROOM_CLAIM + fallback ROOM_CREATE) preserves rpo_doa2u_stages="1" even when CreateDoa2uStages is false.
+    live::SetCreateDoa2uStages(false);
+    At(2000);
+    const uint32_t jt = live::BeginJoin(kSidReq);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && live::CurrentRoomDoa2uStagesRequired());
+    uint32_t now = 2100;
+    const auto claim = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD202, 0x22, kSidReq);
+    CHECK(claim.ticket != 0 && WaitUntil([&] {
+            Frame(now);
+            now += 10;
+            return live::Ready(claim.ticket);
+          }, 500));
+    {
+      const auto claims = fake.received_of(wire::kTypeRoomClaim);
+      const auto creates = fake.received_of(wire::kTypeRoomCreate);
+      CHECK(claims.size() == 1 && creates.size() == 2);
+      if (claims.size() == 1 && creates.size() == 2) {
+        const auto cl = wire::DecodeRoomClaim(claims[0].body);
+        const auto cr = wire::DecodeRoomCreate(creates[1].body);
+        const auto cl_rec = cl ? wire::DecodeRecord(cl->record) : std::nullopt;
+        const auto cr_rec = cr ? wire::DecodeRecord(cr->record) : std::nullopt;
+        CHECK(cl_rec && doa4::rpo::ReadRecordDoa2uStages(*cl_rec));
+        CHECK(cr_rec && doa4::rpo::ReadRecordDoa2uStages(*cr_rec));
+      }
+    }
+    CHECK(live::FinishGameCreate(claim.ticket) == 0 && live::CurrentRoomDoa2uStagesRequired());
+
+    // FinishJoin receiving kStatusDoa2uStagesRequired (13) latches JoinRefusal{.doa2u_stages_required = true}.
+    live::Report(wire::kTypeRoomDelete, live::CurrentSid());
+    fake.set_handler(nullptr);
+    fake.AnswerNext(wire::kTypeRoomJoin, wire::kStatusDoa2uStagesRequired);
+    At(3000);
+    const uint32_t jr = live::BeginJoin(kSidReq);
+    CHECK(jr != 0 && WaitUntil([&] { return live::Ready(jr); }, 500));
+    CHECK(live::FinishJoin(jr) == live::kRefusedResult);
+    const auto ref = live::TakeJoinRefusal();
+    CHECK(ref.has_value() && ref->doa2u_stages_required);
+
+    // ROOM_GONE (reason 2 = host deleted) clears CurrentRoomDoa2uStagesRequired() while keeping the D20 cache
+    // until RoomDelete; RoomHasSharedDoa2uStages() stays exact (== !RoomSharedDoa2uStages().empty()) across both.
+    live::SetCreateDoa2uStages(true);
+    At(3100);
+    const auto cg = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD203, 0x33);
+    CHECK(cg.ticket != 0 && WaitUntil([&] { return live::Ready(cg.ticket); }, 500));
+    CHECK(live::FinishGameCreate(cg.ticket) == 0 && live::CurrentRoomDoa2uStagesRequired());
+    wire::Members g_ms;
+    g_ms.sid = live::SidBytes(cg.sid);
+    g_ms.token = Tok77();
+    g_ms.members = {M(0x010203, "ME", 1)};
+    fake.PushMembers(g_ms);
+    CHECK(WaitUntil([&] {
+      Frame(3110);
+      return live::RoomHasSharedDoa2uStages();
+    }, 500));
+    fake.PushRoomGone(live::SidBytes(cg.sid), 2);
+    CHECK(WaitUntil([&] {
+      Frame(3120);
+      return !live::CurrentRoomDoa2uStagesRequired();
+    }, 500));
+    CHECK(live::RoomHasSharedDoa2uStages() == !live::RoomSharedDoa2uStages().empty());
+    live::Report(wire::kTypeRoomDelete, cg.sid);
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    CHECK(live::RoomSharedDoa2uStages().empty());
+
+    // ResetForTest clears RoomHasSharedDoa2uStages() even while a room held shared stages.
+    At(3200);
+    const auto cg2 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD204, 0x44);
+    CHECK(cg2.ticket != 0 && WaitUntil([&] { return live::Ready(cg2.ticket); }, 500));
+    CHECK(live::FinishGameCreate(cg2.ticket) == 0);
+    wire::Members g_ms2;
+    g_ms2.sid = live::SidBytes(cg2.sid);
+    g_ms2.token = Tok77();
+    g_ms2.members = {M(0x010203, "ME", 1)};
+    fake.PushMembers(g_ms2);
+    CHECK(WaitUntil([&] {
+      Frame(3210);
+      return live::RoomHasSharedDoa2uStages();
+    }, 500));
+    live::ResetForTest();
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    CHECK(live::RoomSharedDoa2uStages().empty());
+  }
+
+  // 2. PollFriends on ROOM_LOOKUP_RESULT status 5 and ROOM_PROBE_GRANT status 13 shows toast,
+  //    does NOT close menu, does NOT dismiss invite, and does NOT leave current room.
+  for (int mode = 0; mode < 2; ++mode) {
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        if (mode == 0) {
+          wire::RoomLookupResult res;
+          res.req = r.seq;
+          res.status = wire::kRoomLookupStatusDoa2uStagesRequired;
+          return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+        }
+        wire::RoomEntry room;
+        room.sid = live::SidBytes(kSidReq);
+        room.host_number = kHostNumber;
+        room.filled = 1;
+        room.total = 4;
+        doa4::rp::meet::Record rec = session::SessionRecord(kHostNumber, HostCreate(), 0x66, SomeSettings());
+        doa4::rpo::WriteRecordMaxPing(&rec, 100);
+        doa4::rpo::WriteRecordDoa2uStages(&rec, true);
+        room.record = wire::EncodeRecord(rec);
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        res.status = wire::kRoomLookupStatusOk;
+        res.flags = wire::kLookupFlagHasRoom;
+        res.pub_slots = 4;
+        res.effective_cap = 4;
+        res.room = room;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq && mode == 1) {
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, wire::kStatusDoa2uStagesRequired, 0, 0, {}, 0, {}})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    // Join kSidNormal first so we verify current room is NOT left.
+    At(1000);
+    const uint32_t jcur = live::BeginJoin(kSidNormal);
+    CHECK(jcur != 0 && WaitUntil([&] { return live::Ready(jcur); }, 500));
+    CHECK(live::FinishJoin(jcur) == 0 && live::CurrentSid() == kSidNormal);
+
+    // Push an invite to kSidReq so we verify it is NOT dismissed.
+    wire::FriendInvitePush inv;
+    inv.invite.sid = live::SidBytes(kSidReq);
+    inv.invite.inviter_number = kHostNumber;
+    inv.invite.inviter_name = "HOST";
+    inv.invite.pub_slots = 4;
+    inv.invite.effective_cap = 4;
+    inv.invite.expires_s = 120;
+    fake.PushFriendInvite(inv);
+    CHECK(WaitUntil([&] { return live::InvitedTo(kSidReq); }, 500));
+    // Advance past the 5 s invite-received toast (FIFO ToastQueue) while keeping the 120 s invite active.
+    At(1000 + doa4::rpo::friends::kToastDurationMs + 100);
+    (void)live::CurrentFriendToast();
+    uint32_t now = 1000 + doa4::rpo::friends::kToastDurationMs + 100;
+
+    bool closed = false;
+    live::FriendsBeginJoin(kSidReq, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 10;
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+    CHECK(!closed);
+    CHECK(live::InvitedTo(kSidReq));
+    CHECK(live::CurrentSid() == kSidNormal);
+    CHECK(live::CurrentFriendToast() == doa4::rpo::kDoa2uStagesRefusalText);
+    live::ResetForTest();
+  }
+}
+
+static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  constexpr uint64_t kSidCp = 0x8000000000000901ull;
+  constexpr uint64_t kSidNormal = 0x8000000000000902ull;
+  constexpr uint32_t kXboxNum = 77;
+  constexpr uint64_t kXboxXuid = 0x000900000000004Dull;
+
+  auto make_record = [](uint32_t host_num, bool crossplay) {
+    doa4::rp::meet::Record rec = session::SessionRecord(host_num, HostCreate(), 0x42, SomeSettings());
+    doa4::rpo::WriteRecordCrossplay(&rec, crossplay);
+    return wire::EncodeRecord(rec);
+  };
+
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeRoomSearch) {
+      return {{wire::kTypeRoomList,
+               wire::Encode(wire::RoomList{r.seq,
+                                           {Entry(kSidCp, kXboxNum, make_record(kXboxNum, true)),
+                                            Entry(kSidNormal, kHostNumber, make_record(kHostNumber, false))}})}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      const auto m = wire::DecodeRoomJoin(r.body);
+      if (m && live::SidValue(m->sid) == kSidCp) {
+        const wire::Token tok{9, 9, 9, 9};
+        const wire::Members mem{
+            m->sid,
+            tok,
+            2,
+            {{kXboxNum, kXboxXuid, "XBOX360", uint8_t(wire::kMemberFlagHost | wire::kMemberFlagConsole), {127, 0, 0, 1}, 7240},
+             {live::Number(), live::Xuid(), "PCPLAYER", 0, {127, 0, 0, 1}, 7241}},
+        };
+        return {{wire::kTypeMembers, wire::Encode(mem)},
+                {wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
+      }
+    }
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  // Populate a non-empty local catalog & local rollback window = 8 to verify crossplay suppresses both.
+  doa4::rpo::catalog::LocalIndex local_idx{};
+  live::SetLocalCatalogIndex(local_idx, {});
+  live::SetLocalRollbackWindow(8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+  CHECK(live::LocalRollbackWindow() == 8);
+
+  std::vector<bool> fpu_events;
+  live::SetCrossplayModeCallback([&](bool active) { fpu_events.push_back(active); });
+
+  // 1. Hosting a normal PC room leaves crossplay OFF, FPU callback untouched, rollback window 8, catalog visible.
+  live::SetCreateCrossplay(false);
+  At(1000);
+  const auto c_norm = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC101, 0x21);
+  CHECK(c_norm.ticket != 0 && WaitUntil([&] { return live::Ready(c_norm.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c_norm.ticket) == 0);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(fpu_events.empty());
+  CHECK(live::LocalRollbackWindow() == 8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+  live::Report(wire::kTypeRoomDelete, c_norm.sid);
+  CHECK(fpu_events.empty());
+
+  // 2. Hosting a crossplay room writes rpo_crossplay="1", clears alpha152/doa2u/max_ping (while leaving
+  //    CreateMaxPing() untouched for PC<->PC rooms), switches FPU -> exact, forces LocalRollbackWindow() == 0,
+  //    hides LocalCatalogIndex(), and reverts FPU -> fast on delete.
+  live::SetCreateMaxPing(100);
+  live::SetCreateAlpha152(true);
+  live::SetCreateDoa2uStages(true);
+  live::SetCreateCrossplay(true);
+  At(2000);
+  const auto c_cp = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC102, 0x22);
+  CHECK(c_cp.ticket != 0 && WaitUntil([&] { return live::Ready(c_cp.ticket); }, 500));
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(live::FinishGameCreate(c_cp.ticket) == 0);
+  CHECK(live::CurrentRoomCrossplay());
+  CHECK(!live::CurrentRoomAlpha152() && !live::CurrentRoomDoa2uStagesRequired());
+  CHECK(live::CreateMaxPing() == 100);
+  CHECK(fpu_events.size() == 1 && fpu_events.back() == true);
+  CHECK(live::LocalRollbackWindow() == 0);
+  CHECK(live::LocalCatalogIndex() == nullptr);
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 2);
+    if (creates.size() == 2) {
+      const auto m = wire::DecodeRoomCreate(creates[1].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && doa4::rpo::ReadRecordCrossplay(*rec) && doa4::rpo::ReadRecordMaxPing(*rec) == 0 &&
+            !doa4::rpo::ReadRecordAlpha152(*rec) && !doa4::rpo::ReadRecordDoa2uStages(*rec));
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_cp.sid);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(fpu_events.size() == 2 && fpu_events.back() == false);
+  CHECK(live::LocalRollbackWindow() == 8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+
+  // Saved Max Ping preference (100 ms) is still applied to normal PC<->PC rooms.
+  live::SetCreateCrossplay(false);
+  live::SetCreateAlpha152(false);
+  live::SetCreateDoa2uStages(false);
+  At(2500);
+  const auto c_norm_ping = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC103, 0x23);
+  CHECK(c_norm_ping.ticket != 0 && WaitUntil([&] { return live::Ready(c_norm_ping.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c_norm_ping.ticket) == 0);
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 3);
+    if (creates.size() == 3) {
+      const auto m = wire::DecodeRoomCreate(creates[2].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && !doa4::rpo::ReadRecordCrossplay(*rec) && doa4::rpo::ReadRecordMaxPing(*rec) == 100);
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_norm_ping.sid);
+  live::SetCreateMaxPing(0);
+
+  // 3. Searching & joining an Xbox 360 crossplay room sets CurrentRoomCrossplay(), PeerIsConsole(kXboxNum),
+  //    fires FPU exact callback, and reverts cleanly on leave.
+  live::SetCreateCrossplay(false);
+  const uint32_t st = live::BeginSearch();
+  CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+  uint32_t scode = 99;
+  CHECK(live::FinishSearch(st, &scode).size() == 2 && scode == 0);
+  CHECK(live::RoomHasCrossplay(kSidCp));
+  CHECK(!live::RoomHasCrossplay(kSidNormal));
+
+  At(3000);
+  const uint32_t jt = live::BeginJoin(kSidCp);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(live::CurrentRoomCrossplay());
+  CHECK(live::PeerIsConsole(kXboxNum));
+  CHECK(!live::PeerIsConsole(live::Number()));
+  CHECK(fpu_events.size() == 3 && fpu_events.back() == true);
+  CHECK(live::LocalRollbackWindow() == 0);
+  CHECK(!live::SendReadyPacket(kXboxXuid, std::array<uint8_t, 4>{0xFF, 0xB2, 0, 1}));
+
+  live::Report(wire::kTypeRoomLeave, kSidCp);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(!live::PeerIsConsole(kXboxNum));
+  CHECK(fpu_events.size() == 4 && fpu_events.back() == false);
+  CHECK(live::LocalRollbackWindow() == 8);
+
+  live::SetCrossplayModeCallback({});
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -5302,6 +5784,8 @@ int main() {
   FriendsPreflightProbeAndInviteBypass();
   ReviewFixJoinAndPreflightCases();
   CreateAlpha152SearchJoinClaimAndClear();
+  Doa2uStagesSyncIntersectionRefusalAndCompat();
+  CrossplayRoomSwitchesFpuModeAndEnforcesVanilla();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

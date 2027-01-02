@@ -58,8 +58,9 @@ const (
 	StatusInviteOnly    uint8 = 8
 	StatusAlreadyInRoom uint8 = 9
 	StatusCooldown      uint8 = 10
-	StatusPingTooHigh   uint8 = 11
-	StatusProbeRequired uint8 = 12
+	StatusPingTooHigh         uint8 = 11
+	StatusProbeRequired       uint8 = 12
+	StatusDoa2uStagesRequired uint8 = wire.StatusDoa2uStagesRequired
 )
 
 // Invite timings.
@@ -110,13 +111,16 @@ type Config struct {
 
 // Member is a player as the table keeps it.
 type Member struct {
-	Number   uint32
-	Xuid     uint64
-	Name     string
-	Build    string
-	Fp       [32]byte
-	HasFp    bool
-	ConnType uint8
+	Number         uint32
+	Xuid           uint64
+	Name           string
+	Build          string
+	CrossplayGroup string
+	Console        bool
+	Fp             [32]byte
+	HasFp          bool
+	ConnType       uint8
+	Stages         []wire.StageEntry
 }
 
 // RoomMember is a member in a snapshot, with the host flag (MEMBER flags bit 0).
@@ -155,16 +159,18 @@ type Listing struct {
 
 // RoomSlotInfo summarizes a live room's public/private slot occupancy and state.
 type RoomSlotInfo struct {
-	Sid          [8]byte
-	HostNumber   uint32
-	Build        string
-	PubSlots     uint8
-	PrivSlots    uint8
-	FilledPub    uint8
-	FilledPriv   uint8
-	EffectiveCap uint8
-	Started      bool
-	HostAbsent   bool
+	Sid            [8]byte
+	HostNumber     uint32
+	Build          string
+	Crossplay      bool
+	CrossplayGroup string
+	PubSlots       uint8
+	PrivSlots      uint8
+	FilledPub      uint8
+	FilledPriv     uint8
+	EffectiveCap   uint8
+	Started        bool
+	HostAbsent     bool
 }
 
 // ActiveInvite describes an unexpired invite grant for a player in a live room.
@@ -233,9 +239,14 @@ type room struct {
 	effectiveCap uint8
 	record       []byte
 	qos          []byte
-	maxPingMs    uint16
-	alpha152     bool
-	members      []roomEntryMember // when !hostAbsent, members[0] is the host
+	maxPingMs           uint16
+	alpha152            bool
+	doa2uStagesRequired bool
+	crossplay           bool
+	crossplayGroup      string
+	requiredStages      []wire.StageEntry
+	activeSharedStages  []wire.StageEntry
+	members             []roomEntryMember // when !hostAbsent, members[0] is the host
 	invites      map[uint32]inviteGrant
 	hostAbsent   bool // true after host departs/expires with remaining members
 	last         time.Time
@@ -307,8 +318,10 @@ const (
 	CauseDraw    = "draw"     // status 2: no free token could be drawn
 	CauseNoRoom  = "no_room"  // status 3: unknown sid or claimant not a member
 	CauseHasHost  = "has_host" // status 2: room currently has a live host
-	CauseMaxPing  = "max_ping" // status 2: invalid rpo_max_ping value in record
-	CauseAlpha152 = "alpha152" // status 2: invalid rpo_alpha152 value in record
+	CauseMaxPing     = "max_ping"     // status 2: invalid rpo_max_ping value in record
+	CauseAlpha152    = "alpha152"     // status 2: invalid rpo_alpha152 value in record
+	CauseDoa2uStages = "doa2u_stages" // status 2: invalid rpo_doa2u_stages value or host has no stages
+	CauseCrossplay   = "crossplay"    // status 2: invalid rpo_crossplay value, missing group, or non-vanilla option
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -316,14 +329,14 @@ const (
 // refused. Statuses: 0, 2 (a limit, a sid or token a live room holds, or no
 // token could be drawn), 5 (host is in a room).
 func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8) {
-	token, status, _ = t.CreateWhy(host, addrKey, sid, pub, priv, given, record, qos)
+	token, status, _ = t.CreateWhy(host, addrKey, sid, pub, priv, given, record, qos, host.Stages)
 	return token, status
 }
 
 // CreateWhy is Create that also names the cause of a refusal (a Cause*
 // constant; "" on success). The checks run in this order: in_room, total,
-// per_addr, sid, max_ping, alpha152, then token or draw.
-func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8, cause string) {
+// per_addr, sid, max_ping, alpha152, doa2u_stages, then token or draw.
+func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte, hostStages []wire.StageEntry) (token [16]byte, status uint8, cause string) {
 	t.mu.Lock()
 	if t.byPlayer[host.Number] != nil {
 		t.mu.Unlock()
@@ -351,6 +364,32 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	if !ok {
 		t.mu.Unlock()
 		return token, StatusRefused, CauseAlpha152
+	}
+	doa2uStages, ok := parseDoa2uStages(record)
+	if !ok || (doa2uStages && len(hostStages) == 0) {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseDoa2uStages
+	}
+	crossplay, ok := parseCrossplay(record)
+	if !ok {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseCrossplay
+	}
+	if host.Console {
+		crossplay = true
+	}
+	var cpGroup string
+	if crossplay {
+		if host.CrossplayGroup == "" || alpha152 || doa2uStages {
+			t.mu.Unlock()
+			return token, StatusRefused, CauseCrossplay
+		}
+		cpGroup = host.CrossplayGroup
+		maxPing = 0
+	}
+	var reqStages []wire.StageEntry
+	if doa2uStages {
+		reqStages = cloneStages(hostStages)
 	}
 	if given != nil {
 		if t.byToken[*given] != nil {
@@ -392,10 +431,14 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 		pubSlots:     pubSlots,
 		privSlots:    privSlots,
 		effectiveCap: effectiveCap,
-		record:       withRoomAttrsRecord(record, maxPing, alpha152),
-		qos:          clone(qos),
-		maxPingMs:    maxPing,
-		alpha152:     alpha152,
+		record:              withRoomAttrsRecord(record, maxPing, alpha152, doa2uStages, crossplay),
+		qos:                 clone(qos),
+		maxPingMs:           maxPing,
+		alpha152:            alpha152,
+		doa2uStagesRequired: doa2uStages,
+		crossplay:           crossplay,
+		crossplayGroup:      cpGroup,
+		requiredStages:      reqStages,
 		members:      []roomEntryMember{{Member: host, slot: hostSlot}},
 		last:         t.now(),
 		seq:          t.seq,
@@ -410,14 +453,34 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	return token, StatusDone, ""
 }
 
+// CanJoinRoom reports whether a player with (askerBuild, askerCrossplayGroup,
+// askerConsole) is allowed to see and join a room with (roomBuild,
+// roomCrossplayGroup, roomCrossplay).
+//   - Crossplay rooms match exclusively by non-empty CrossplayGroup (both PC
+//     and Xbox 360 clients in that group).
+//   - Normal PC rooms match by exact Build and never admit console builds.
+func CanJoinRoom(roomBuild, roomCrossplayGroup string, roomCrossplay bool,
+	askerBuild, askerCrossplayGroup string, askerConsole bool) bool {
+	if roomCrossplay {
+		return roomCrossplayGroup != "" && askerCrossplayGroup == roomCrossplayGroup
+	}
+	return !askerConsole && roomBuild == askerBuild
+}
+
 // Search lists up to max rooms of the asker's build that the asker is not in
 // and that have a public slot, taken or not (the user's rule, 2026-12-23): those
-// the asker can enter now first, then the others, each group oldest first, so a
-// full room never takes a free one's place in the list. A client whose Quick
-// Match would offer a full one (freeOnly) gets those with a free public slot
-// only. Returned Listing.Record carries rewritten live slot counts when the
-// stored record decodes cleanly.
-func (t *Table) Search(asker uint32, build string, max int) []Listing {
+// the asker can enter now first, then the others, each group normal rooms ahead
+// of special-rule rooms (alpha152 || doa2uStagesRequired || crossplay), oldest
+// first within each group. A client whose Quick Match would offer a full one
+// (freeOnly) gets those with a free public slot only. Returned Listing.Record
+// carries rewritten live slot counts and appends rpo_doa2u_compat="0" when
+// askerStages fails the room's active stage requirement.
+func (t *Table) Search(asker uint32, build string, max int, askerStages []wire.StageEntry) []Listing {
+	return t.SearchFor(asker, build, "", false, max, askerStages)
+}
+
+// SearchFor is Search that also honors crossplay groups and console isolation.
+func (t *Table) SearchFor(asker uint32, build, crossplayGroup string, isConsole bool, max int, askerStages []wire.StageEntry) []Listing {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if max <= 0 {
@@ -427,7 +490,8 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	rs := make([]*room, 0, len(t.bySid))
 	var full []*room
 	for _, r := range t.bySid {
-		if r.hostAbsent || r.build != build || r.pubSlots == 0 || r.has(asker) {
+		if r.hostAbsent || !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, build, crossplayGroup, isConsole) ||
+			r.pubSlots == 0 || r.has(asker) {
 			continue
 		}
 		switch room := len(r.members) < int(r.effectiveCap); {
@@ -439,8 +503,10 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	}
 	sortRooms := func(list []*room) {
 		sort.Slice(list, func(i, j int) bool {
-			if list[i].alpha152 != list[j].alpha152 {
-				return !list[i].alpha152
+			specialI := list[i].alpha152 || list[i].doa2uStagesRequired || list[i].crossplay
+			specialJ := list[j].alpha152 || list[j].doa2uStagesRequired || list[j].crossplay
+			if specialI != specialJ {
+				return !specialI
 			}
 			return list[i].seq < list[j].seq
 		})
@@ -453,7 +519,11 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	}
 	out := make([]Listing, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, r.listing())
+		l := r.listing()
+		if req := r.joinStageRequirements(); len(req) > 0 && !HasMatchingStages(askerStages, req) {
+			l.Record = withViewerCompatRecord(l.Record, false)
+		}
+		out = append(out, l)
 	}
 	return out
 }
@@ -510,13 +580,17 @@ func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing 
 		t.mu.Unlock()
 		return token, StatusNoRoom, 0
 	}
-	if m.Build != r.build {
+	if !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, m.Build, m.CrossplayGroup, m.Console) {
 		t.mu.Unlock()
 		return token, StatusRefused, 0
 	}
 	if withToken != nil && subtle.ConstantTimeCompare(r.token[:], withToken[:]) != 1 {
 		t.mu.Unlock()
 		return token, StatusRefused, 0
+	}
+	if req := r.joinStageRequirements(); len(req) > 0 && !HasMatchingStages(m.Stages, req) {
+		t.mu.Unlock()
+		return token, StatusDoa2uStagesRequired, 0
 	}
 	if len(r.members) >= int(r.effectiveCap) {
 		t.mu.Unlock()
@@ -571,7 +645,7 @@ func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing 
 			t.mu.Unlock()
 			return token, StatusFull, 0
 		}
-		if enforceMaxPing && r.maxPingMs > 0 {
+		if enforceMaxPing && r.maxPingMs > 0 && !m.Console {
 			t.mu.Unlock()
 			return token, StatusProbeRequired, 0
 		}
@@ -682,7 +756,10 @@ func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv 
 		total = 255
 	}
 	r.total = uint8(total)
-	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152)
+	if r.crossplay {
+		r.maxPingMs = 0
+	}
+	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152, r.doa2uStagesRequired, r.crossplay)
 	r.qos = clone(qos)
 	r.last = t.now()
 	snap := t.changed(r)
@@ -733,9 +810,20 @@ func (t *Table) Invite(inviterNum uint32, inviterName string, inviteeNum uint32,
 }
 
 // Lookup resolves sid for a direct Friends-tab join (ROOM_LOOKUP).
-// Statuses: StatusNoRoom, StatusRefused (build mismatch), StatusInviteOnly,
-// StatusFull, StatusDone.
+// Statuses: StatusNoRoom, StatusRefused (build mismatch),
+// StatusDoa2uStagesRequired, StatusInviteOnly, StatusFull, StatusDone.
 func (t *Table) Lookup(asker uint32, build string, sid [8]byte, hostInviteOnly bool) LookupResult {
+	return t.LookupWithStages(asker, build, sid, hostInviteOnly, nil)
+}
+
+// LookupWithStages is Lookup that also enforces the room's active DOA2U stage
+// requirement against askerStages (even when asker holds a valid invite).
+func (t *Table) LookupWithStages(asker uint32, build string, sid [8]byte, hostInviteOnly bool, askerStages []wire.StageEntry) LookupResult {
+	return t.LookupFor(asker, build, "", false, sid, hostInviteOnly, askerStages)
+}
+
+// LookupFor is LookupWithStages that also honors crossplay groups and console isolation.
+func (t *Table) LookupFor(asker uint32, build, crossplayGroup string, isConsole bool, sid [8]byte, hostInviteOnly bool, askerStages []wire.StageEntry) LookupResult {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	r := t.bySid[sid]
@@ -743,13 +831,19 @@ func (t *Table) Lookup(asker uint32, build string, sid [8]byte, hostInviteOnly b
 		return LookupResult{Status: StatusNoRoom}
 	}
 	res := LookupResult{Slots: r.slotInfo()}
-	if r.build != build {
+	if !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, build, crossplayGroup, isConsole) {
 		res.Status = StatusRefused
 		return res
 	}
 	invited := r.hasValidInvite(asker, t.now())
 	if invited {
 		res.HasInvite = true
+	}
+	if req := r.joinStageRequirements(); len(req) > 0 && !HasMatchingStages(askerStages, req) {
+		res.Status = StatusDoa2uStagesRequired
+		return res
+	}
+	if invited {
 		if len(r.members) >= int(r.effectiveCap) {
 			res.Status = StatusFull
 			return res
@@ -976,13 +1070,56 @@ func (t *Table) IsAlpha152(sid [8]byte) bool {
 	return r != nil && r.alpha152
 }
 
+// IsDoa2uStagesRequired reports whether the live room sid requires DOA2U stages.
+func (t *Table) IsDoa2uStagesRequired(sid [8]byte) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	return r != nil && r.doa2uStagesRequired
+}
+
+// IsCrossplay reports whether the live room sid is a crossplay room.
+func (t *Table) IsCrossplay(sid [8]byte) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	return r != nil && r.crossplay
+}
+
+// ActiveSharedStages returns a copy of the optional-room active-bout stage lock
+// for sid (nil if not locked or not live).
+func (t *Table) ActiveSharedStages(sid [8]byte) []wire.StageEntry {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil || !r.started {
+		return nil
+	}
+	return cloneStages(r.activeSharedStages)
+}
+
+// JoinStageRequirements returns a copy of the stage list a joiner must satisfy
+// to enter sid (requiredStages when required, activeSharedStages during an
+// active bout in an optional room, else nil).
+func (t *Table) JoinStageRequirements(sid [8]byte) []wire.StageEntry {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return nil
+	}
+	return cloneStages(r.joinStageRequirements())
+}
+
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.
-func (t *Table) Start(number uint32, sid [8]byte) uint8 { return t.setStarted(number, sid, true) }
+func (t *Table) Start(number uint32, sid [8]byte) uint8 {
+	return t.StartWithStages(number, sid, nil)
+}
 
-// End marks the room's match as ended. Statuses as Start.
-func (t *Table) End(number uint32, sid [8]byte) uint8 { return t.setStarted(number, sid, false) }
-
-func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
+// StartWithStages marks the room's match as started and, for optional rooms
+// (!doa2uStagesRequired), atomically snapshots activeSharedStages as the
+// intersection of memberStageLists until End or room removal.
+func (t *Table) StartWithStages(number uint32, sid [8]byte, memberStageLists [][]wire.StageEntry) uint8 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r := t.bySid[sid]
@@ -992,7 +1129,29 @@ func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
 	if r.hostAbsent || r.members[0].Number != number {
 		return StatusNotHost
 	}
-	r.started = v
+	r.started = true
+	if !r.doa2uStagesRequired {
+		r.activeSharedStages = IntersectStages(memberStageLists)
+	} else {
+		r.activeSharedStages = nil
+	}
+	return StatusDone
+}
+
+// End marks the room's match as ended and clears any optional-room active-bout
+// stage lock. Statuses as Start.
+func (t *Table) End(number uint32, sid [8]byte) uint8 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return StatusNoRoom
+	}
+	if r.hostAbsent || r.members[0].Number != number {
+		return StatusNotHost
+	}
+	r.started = false
+	r.activeSharedStages = nil
 	return StatusDone
 }
 
@@ -1146,17 +1305,29 @@ func (r *room) slotInfo() RoomSlotInfo {
 		hostNum = r.members[0].Number
 	}
 	return RoomSlotInfo{
-		Sid:          r.sid,
-		HostNumber:   hostNum,
-		Build:        r.build,
-		PubSlots:     r.pubSlots,
-		PrivSlots:    r.privSlots,
-		FilledPub:    uint8(r.filledPub()),
-		FilledPriv:   uint8(r.filledPriv()),
-		EffectiveCap: r.effectiveCap,
-		Started:      r.started,
-		HostAbsent:   r.hostAbsent,
+		Sid:            r.sid,
+		HostNumber:     hostNum,
+		Build:          r.build,
+		Crossplay:      r.crossplay,
+		CrossplayGroup: r.crossplayGroup,
+		PubSlots:       r.pubSlots,
+		PrivSlots:      r.privSlots,
+		FilledPub:      uint8(r.filledPub()),
+		FilledPriv:     uint8(r.filledPriv()),
+		EffectiveCap:   r.effectiveCap,
+		Started:        r.started,
+		HostAbsent:     r.hostAbsent,
 	}
+}
+
+func (r *room) joinStageRequirements() []wire.StageEntry {
+	if r.doa2uStagesRequired {
+		return r.requiredStages
+	}
+	if r.started && len(r.activeSharedStages) > 0 {
+		return r.activeSharedStages
+	}
+	return nil
 }
 
 func (r *room) liveRecord() []byte {
@@ -1191,6 +1362,12 @@ func (r *room) liveRecord() []byte {
 	} else {
 		delete(rec, alpha152RecordKey)
 	}
+	if r.doa2uStagesRequired {
+		rec[doa2uStagesRecordKey] = "1"
+	} else {
+		delete(rec, doa2uStagesRecordKey)
+	}
+	delete(rec, doa2uCompatRecordKey)
 	enc, err := wire.EncodeRecord(rec)
 	if err != nil {
 		return clone(r.record)
@@ -1241,8 +1418,9 @@ func (t *Table) removeMember(r *room, number uint32) Snapshot {
 }
 
 // evictHost removes r.members[0] from a multi-player hosted room, releases its
-// perAddr slot, marks the room hostAbsent, resets r.last to now, and returns
-// the snapshot for remaining members.
+// perAddr slot, marks the room hostAbsent, clears any optional-room
+// activeSharedStages lock, resets r.last to now, and returns the snapshot for
+// remaining members.
 func (t *Table) evictHost(r *room, now time.Time) Snapshot {
 	hostNum := r.members[0].Number
 	r.members = append(r.members[:0:0], r.members[1:]...)
@@ -1254,6 +1432,7 @@ func (t *Table) evictHost(r *room, now time.Time) Snapshot {
 	}
 	r.addrKey = ""
 	r.hostAbsent = true
+	r.activeSharedStages = nil
 	r.last = now
 	return t.changed(r)
 }
@@ -1265,6 +1444,7 @@ func (t *Table) removeRoom(r *room) uint64 {
 	for _, m := range r.members {
 		delete(t.byPlayer, m.Number)
 	}
+	r.activeSharedStages = nil
 	delete(t.bySid, r.sid)
 	delete(t.byToken, r.token)
 	if !r.hostAbsent {
@@ -1304,9 +1484,79 @@ func verdict(ms []roomEntryMember) uint8 {
 }
 
 const (
-	maxPingRecordKey  = "rpo_max_ping"
-	alpha152RecordKey = "rpo_alpha152"
+	maxPingRecordKey     = "rpo_max_ping"
+	alpha152RecordKey    = "rpo_alpha152"
+	doa2uStagesRecordKey = "rpo_doa2u_stages"
+	doa2uCompatRecordKey = "rpo_doa2u_compat"
+	crossplayRecordKey   = "rpo_crossplay"
 )
+
+// HasMatchingStages reports whether playerStages contains every (Name, Fingerprint)
+// entry in required. Empty required matches any playerStages.
+func HasMatchingStages(playerStages, required []wire.StageEntry) bool {
+	if len(required) == 0 {
+		return true
+	}
+	for _, req := range required {
+		found := false
+		for _, ps := range playerStages {
+			if ps.Name == req.Name && ps.Fingerprint == req.Fingerprint {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// IntersectStages returns the sorted unique stage entries present with identical
+// (Name, Fingerprint) in every list of memberStageLists. Returns nil if
+// memberStageLists is empty or any list is empty.
+func IntersectStages(memberStageLists [][]wire.StageEntry) []wire.StageEntry {
+	if len(memberStageLists) == 0 {
+		return nil
+	}
+	for _, list := range memberStageLists {
+		if len(list) == 0 {
+			return nil
+		}
+	}
+	var out []wire.StageEntry
+	for _, cand := range memberStageLists[0] {
+		inAll := true
+		for _, other := range memberStageLists[1:] {
+			matched := false
+			for _, oe := range other {
+				if oe.Name == cand.Name && oe.Fingerprint == cand.Fingerprint {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				inAll = false
+				break
+			}
+		}
+		if inAll {
+			out = append(out, cand)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	dedup := out[:0]
+	for _, e := range out {
+		if len(dedup) > 0 && dedup[len(dedup)-1].Name == e.Name {
+			continue
+		}
+		dedup = append(dedup, e)
+	}
+	return dedup
+}
 
 // parseMaxPing reads and validates the canonical rpo_max_ping value from an
 // encoded room record. Non-record raw blobs and records omitting the key map to
@@ -1365,19 +1615,76 @@ func parseAlpha152(record []byte) (bool, bool) {
 	}
 }
 
-// withRoomAttrsRecord returns a copy of record with canonical rpo_max_ping and
-// rpo_alpha152 entries (set when enabled, omitted when disabled).
-func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152 bool) []byte {
+// parseDoa2uStages reads and validates the canonical rpo_doa2u_stages value
+// from an encoded room record. Non-record raw blobs and records omitting the
+// key map to (false, true). When present, the value must be exactly "0" or "1".
+func parseDoa2uStages(record []byte) (bool, bool) {
 	if len(record) == 0 {
-		if maxPingMs == 0 && !alpha152 {
+		return false, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return false, true
+	}
+	raw, ok := rec[doa2uStagesRecordKey]
+	if !ok {
+		return false, true
+	}
+	switch raw {
+	case "0":
+		return false, true
+	case "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// parseCrossplay reads and validates the canonical rpo_crossplay value from an
+// encoded room record. Non-record raw blobs and records omitting the key map to
+// (false, true). When present, the value must be exactly "0" or "1".
+func parseCrossplay(record []byte) (bool, bool) {
+	if len(record) == 0 {
+		return false, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return false, true
+	}
+	raw, ok := rec[crossplayRecordKey]
+	if !ok {
+		return false, true
+	}
+	switch raw {
+	case "0":
+		return false, true
+	case "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// withRoomAttrsRecord returns a copy of record with canonical rpo_max_ping,
+// rpo_alpha152, rpo_doa2u_stages, and rpo_crossplay entries (set when enabled,
+// omitted when disabled) and always strips client-supplied rpo_doa2u_compat.
+func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages, crossplay bool) []byte {
+	if len(record) == 0 {
+		if maxPingMs == 0 && !alpha152 && !doa2uStages && !crossplay {
 			return clone(record)
 		}
-		rec := make(map[string]string, 2)
+		rec := make(map[string]string, 4)
 		if maxPingMs > 0 {
 			rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
 		}
 		if alpha152 {
 			rec[alpha152RecordKey] = "1"
+		}
+		if doa2uStages {
+			rec[doa2uStagesRecordKey] = "1"
+		}
+		if crossplay {
+			rec[crossplayRecordKey] = "1"
 		}
 		enc, err := wire.EncodeRecord(rec)
 		if err != nil {
@@ -1389,10 +1696,13 @@ func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152 bool) []byte 
 	if err != nil {
 		return clone(record)
 	}
-	if maxPingMs == 0 && !alpha152 {
+	if maxPingMs == 0 && !alpha152 && !doa2uStages && !crossplay {
 		_, hasPing := rec[maxPingRecordKey]
 		_, hasAlpha := rec[alpha152RecordKey]
-		if !hasPing && !hasAlpha {
+		_, hasStages := rec[doa2uStagesRecordKey]
+		_, hasCompat := rec[doa2uCompatRecordKey]
+		_, hasCrossplay := rec[crossplayRecordKey]
+		if !hasPing && !hasAlpha && !hasStages && !hasCompat && !hasCrossplay {
 			return clone(record)
 		}
 	}
@@ -1406,11 +1716,54 @@ func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152 bool) []byte 
 	} else {
 		rec[alpha152RecordKey] = "1"
 	}
+	if !doa2uStages {
+		delete(rec, doa2uStagesRecordKey)
+	} else {
+		rec[doa2uStagesRecordKey] = "1"
+	}
+	if !crossplay {
+		delete(rec, crossplayRecordKey)
+	} else {
+		rec[crossplayRecordKey] = "1"
+	}
+	delete(rec, doa2uCompatRecordKey)
 	enc, err := wire.EncodeRecord(rec)
 	if err != nil {
 		return clone(record)
 	}
 	return enc
+}
+
+// withViewerCompatRecord annotates a ROOM_LIST entry's Record copy with
+// rpo_doa2u_compat="0" when compat is false; returns record unchanged otherwise.
+func withViewerCompatRecord(record []byte, compat bool) []byte {
+	if compat {
+		return record
+	}
+	if len(record) == 0 {
+		enc, err := wire.EncodeRecord(map[string]string{doa2uCompatRecordKey: "0"})
+		if err != nil {
+			return record
+		}
+		return enc
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return record
+	}
+	rec[doa2uCompatRecordKey] = "0"
+	enc, err := wire.EncodeRecord(rec)
+	if err != nil {
+		return record
+	}
+	return enc
+}
+
+func cloneStages(s []wire.StageEntry) []wire.StageEntry {
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
 }
 
 func clone(b []byte) []byte {

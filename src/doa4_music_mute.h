@@ -11,7 +11,10 @@
 // so a concurrent game-thread write of a new BGM volume is never clobbered.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -22,6 +25,7 @@ inline constexpr uint32_t kGuestAddrMin = 0x00010000u;
 inline constexpr uint32_t kGuestAddrMax = 0xC0000000u;
 inline constexpr uint32_t kVolumeTableBytes = 12u;  // three 32-bit floats: SE, BGM, Voice
 inline constexpr uint32_t kBgmCategoryOffset = 4u;  // slot [1] = BGM (from profile + 0x20)
+inline constexpr uint32_t kVolumeStepAddr = 0x8217E8F4u;  // float: what a slot gains with each of a setting's 100 steps
 
 inline std::optional<uint32_t> BgmVolumeAddr(const uint8_t* base, uint32_t ptr_addr = kVolumeTablePtrAddr) {
   if (!base) return std::nullopt;
@@ -30,6 +34,21 @@ inline std::optional<uint32_t> BgmVolumeAddr(const uint8_t* base, uint32_t ptr_a
   if ((table & 3u) != 0u) return std::nullopt;
   if (table < kGuestAddrMin || table > kGuestAddrMax - kVolumeTableBytes) return std::nullopt;
   return table + kBgmCategoryOffset;
+}
+
+// The player's effects volume, 0 to 1, for sounds we play ourselves; nothing while the game has no volume table.
+inline std::optional<float> EffectsVolume(const uint8_t* base, uint32_t ptr_addr = kVolumeTablePtrAddr,
+                                          uint32_t step_addr = kVolumeStepAddr) {
+  const std::optional<uint32_t> bgm = BgmVolumeAddr(base, ptr_addr);
+  if (!bgm) return std::nullopt;
+  const auto load = [base](uint32_t addr) {
+    const uint8_t* p = base + addr;
+    return std::bit_cast<float>((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
+  };
+  // sub_8251D328 and sub_82730EF8 store setting (0 to 100) * step, halved while the game is paused.
+  const float raw = load(*bgm - kBgmCategoryOffset), step = load(step_addr);
+  if (!std::isfinite(raw)) return 1.0f;
+  return std::clamp(raw / (std::isfinite(step) && step > 1e-5f ? 100.0f * step : 1.0f), 0.0f, 1.0f);
 }
 
 class ScopedBgmMute {

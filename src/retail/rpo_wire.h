@@ -67,6 +67,8 @@ inline constexpr size_t kMaxFriends = 100;
 inline constexpr size_t kMaxFriendReqs = 50;
 inline constexpr size_t kMaxFriendInvites = 32;
 inline constexpr size_t kMaxFriendSearch = 20;
+inline constexpr size_t kMaxStages = 32;
+inline constexpr size_t kMaxStageName = 32;
 inline constexpr size_t kMaxU8Count = 255;
 inline constexpr size_t kMaxGamePayload = 1210;
 inline constexpr size_t kUdpHeader = 6;
@@ -94,12 +96,14 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeRoomLookup = 89, kTypeRoomLookupResult = 90, kTypeFriendPresencePush = 91,
                          kTypeFriendEventPush = 92, kTypeFriendInvitePush = 93,
                          kTypeConnTypeSet = 94, kTypeRoomProbeReq = 96, kTypeRoomProbeGrant = 97,
-                         kTypeRoomJoinPing = 98, kTypeRoomRejoin = 99, kTypeMatchStartEx = 100;
+                         kTypeRoomJoinPing = 98, kTypeRoomRejoin = 99, kTypeMatchStartEx = 100,
+                         kTypeStagesSet = 101, kTypeMemberStages = 102;
 // Member.Flags bits, connection types, and room reply statuses (proto 3 additive).
 inline constexpr uint8_t kMemberFlagHost = 1u << 0, kMemberFlagConnMask = 0x06u,
-                         kMemberFlagConnShift = 1u;
+                         kMemberFlagConnShift = 1u, kMemberFlagConsole = 1u << 3;
 inline constexpr uint8_t kConnUnknown = 0, kConnWired = 1, kConnWifi = 2;
-inline constexpr uint8_t kStatusFull = 4, kStatusPingTooHigh = 11, kStatusProbeRequired = 12;
+inline constexpr uint8_t kStatusFull = 4, kStatusPingTooHigh = 11, kStatusProbeRequired = 12,
+                         kStatusDoa2uStagesRequired = 13;
 // Promo flags and claim stages.
 inline constexpr uint8_t kPromoFlagPopupPending = 1u << 0, kPromoFlagLobbyPending = 1u << 1,
                          kPromoFlagLobbyFallbackPick = 1u << 2, kPromoFlagPresentPending = 1u << 3;
@@ -111,7 +115,8 @@ inline constexpr uint8_t kMatchStatusSettled = 0, kMatchStatusConflict = 1, kMat
                          kMatchStatusForfeit = 3;
 inline constexpr uint8_t kEconomyFlagMigrated = 1u << 0, kEconomyFlagMigrationEligible = 1u << 1,
                          kEconomyFlagForceClearNewBadges = 1u << 2;
-inline constexpr uint8_t kMatchStartFlagUnrankedAlpha = 1u << 0, kMatchStartFlagsMask = 0x01u;
+inline constexpr uint8_t kMatchStartFlagUnrankedAlpha = 1u << 0, kMatchStartFlagUnrankedStage = 1u << 1,
+                         kMatchStartFlagsMask = 0x03u;
 // Friends, presence, invites, and room-lookup flags and enums (types 80..93).
 inline constexpr uint8_t kFriendFlagOnline = 1u << 0, kFriendFlagInRoom = 1u << 1, kFriendFlagInMatch = 1u << 2,
                          kFriendFlagSameBuild = 1u << 3, kFriendFlagInviteOnly = 1u << 4,
@@ -133,7 +138,8 @@ inline constexpr uint8_t kFriendInviteStatusOk = 0, kFriendInviteStatusNotInRoom
                          kFriendInviteStatusNotFriend = 3, kFriendInviteStatusOffline = 4,
                          kFriendInviteStatusAlreadyInRoom = 5, kFriendInviteStatusCooldown = 6;
 inline constexpr uint8_t kRoomLookupStatusOk = 0, kRoomLookupStatusNoRoom = 1, kRoomLookupStatusFull = 2,
-                         kRoomLookupStatusInviteOnly = 3, kRoomLookupStatusWrongBuild = 4;
+                         kRoomLookupStatusInviteOnly = 3, kRoomLookupStatusWrongBuild = 4,
+                         kRoomLookupStatusDoa2uStagesRequired = 5;
 inline constexpr uint8_t kLookupFlagHasRoom = 1u << 0, kLookupFlagHasInvite = 1u << 1,
                          kLookupFlagInviteOnly = 1u << 2;
 inline constexpr uint8_t kFriendEventReqReceived = 1, kFriendEventReqAccepted = 2, kFriendEventReqDeclined = 3,
@@ -173,7 +179,7 @@ struct Member {  // MEMBER
   uint32_t number = 0;
   uint64_t xuid = 0;
   std::string name;  // str15
-  uint8_t flags = 0;  // bit 0 = host, bits 1..2 = conn type (0..2)
+  uint8_t flags = 0;  // bit 0 = host, bits 1..2 = conn type (0..2), bit 3 = console (Xbox 360)
   std::array<uint8_t, 4> ip{};
   uint16_t port = 0;
 };
@@ -602,6 +608,24 @@ struct MatchStartEx {  // 100
   bool operator==(const MatchStartEx&) const = default;
 };
 
+// ---- DOA2U stages (types 101..102) ----
+struct StageEntry {
+  std::string name;  // 1..32 ASCII [a-z0-9_]
+  uint32_t stages_version = 0;
+  std::array<uint8_t, 32> fingerprint{};
+  bool operator==(const StageEntry&) const = default;
+};
+struct StagesSet {  // 101
+  std::vector<StageEntry> stages;  // 0 to 32, strictly sorted ascending & unique
+  bool operator==(const StagesSet&) const = default;
+};
+struct MemberStages {  // 102
+  Sid sid{};
+  uint32_t number = 0;
+  std::vector<StageEntry> stages;  // 0 to 32, strictly sorted ascending & unique
+  bool operator==(const MemberStages&) const = default;
+};
+
 // ---- W2 room side (each encodes and decodes with its 6-byte header) ----
 struct Hello0 {  // 1, exactly 64 bytes, zero padding
   uint32_t number = 0;
@@ -730,6 +754,8 @@ Bytes Encode(const RoomProbeGrant&);
 Bytes Encode(const RoomJoinPing&);
 Bytes Encode(const RoomRejoin&);
 Bytes Encode(const MatchStartEx&);
+Bytes Encode(const StagesSet&);
+Bytes Encode(const MemberStages&);
 Bytes Encode(const Hello0&);
 Bytes Encode(const Cookie&);
 Bytes Encode(const Hello1&);
@@ -807,6 +833,8 @@ std::optional<RoomProbeGrant> DecodeRoomProbeGrant(std::span<const uint8_t>);
 std::optional<RoomJoinPing> DecodeRoomJoinPing(std::span<const uint8_t>);
 std::optional<RoomRejoin> DecodeRoomRejoin(std::span<const uint8_t>);
 std::optional<MatchStartEx> DecodeMatchStartEx(std::span<const uint8_t>);
+std::optional<StagesSet> DecodeStagesSet(std::span<const uint8_t>);
+std::optional<MemberStages> DecodeMemberStages(std::span<const uint8_t>);
 std::optional<Hello0> DecodeHello0(std::span<const uint8_t>);
 std::optional<Cookie> DecodeCookie(std::span<const uint8_t>);
 std::optional<Hello1> DecodeHello1(std::span<const uint8_t>);

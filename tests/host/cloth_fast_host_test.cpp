@@ -402,6 +402,10 @@ int main() {
 
   TestParticles(a, b);
 
+  CHECK(cn::ShouldUseNative(0x1Fu, 0u, false), "native cloth enabled in fast mode");
+  CHECK(!cn::ShouldUseNative(0x1Fu, 0u, true), "native cloth bypassed in exact crossplay mode");
+  CHECK(!cn::ShouldUseNative(0x00u, 0u, false), "native cloth respects disabled mask bit");
+
   if (g_failures)
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
   else

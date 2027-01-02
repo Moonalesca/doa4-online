@@ -157,6 +157,7 @@ class LowLatencySyncGuard {
       reason_ = StanddownReason::kFrameOverrun;
       ++overrun_trips_;
       cooldown_swaps_ = 0;
+      hot_windows_ = cool_windows_ = 0;
       ResetOverrunWindow();
       return Transition::kStoodDownOverrun;
     }
@@ -194,13 +195,19 @@ class LowLatencySyncGuard {
     const bool is_hot = (gpu_frame_ms >= gpu_standdown_ms) || (gpu_thread_cpu_ms >= kLlsGpuStanddown60Ms);
     const bool is_cool = (gpu_frame_ms <= gpu_rearm_ms) && (gpu_thread_cpu_ms <= kLlsGpuRearm60Ms);
 
-    if (!stood_down_) {
+    // A real timing-capable backend may identify why the overrun fallback
+    // stood down. Promote only after two distinct hot windows; don't blindly
+    // re-arm at 60s while the GPU is still hot. Two cool windows can then
+    // restore low latency. Invalid/no timing (e.g. Vulkan) keeps its original
+    // overrun cooldown and session-latch behavior.
+    if (!stood_down_ || reason_ == StanddownReason::kFrameOverrun) {
       if (is_hot) {
         if (++hot_windows_ >= kLlsGpuHotWindows) {
           stood_down_ = true;
           reason_ = StanddownReason::kGpuLoad;
           hot_windows_ = 0;
           cool_windows_ = 0;
+          cooldown_swaps_ = 0;
           ResetOverrunWindow();
           return Transition::kStoodDownGpu;
         }

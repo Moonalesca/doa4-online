@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -16,8 +17,11 @@
 
 #include "doa4_freecam.h"
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
+#include "retail/rpo_rollback_runtime.h"
+#include "rollback/rb_announce.h"
 #include "rollback/rb_render_skip_hooks.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/savestate.h>
@@ -33,8 +37,12 @@ REX_EXTERN(__imp__sub_82778868);
 REX_EXTERN(__imp__sub_823C5BC8);
 REX_EXTERN(__imp__sub_8237C4D0);
 REX_EXTERN(__imp__sub_8237CAE8);
+REX_EXTERN(__imp__sub_823709D8);
+REX_EXTERN(__imp__sub_82357438);
+REX_EXTERN(sub_82370408);
 REX_EXTERN(sub_82986C98);
 REX_EXTERN(sub_82986C70);
+REX_EXTERN(sub_8243C3B0);
 }
 
 namespace doa4::freecam::runtime {
@@ -55,13 +63,19 @@ constexpr uint32_t kCameraRollOffset = 0xDCu;
 constexpr uint32_t kActiveViewIndexAddr = 0x8321AF6Du;
 
 constexpr uint32_t kSceneStateAddr = 0x830AD1B2u;
+constexpr uint32_t kFightStateAddr = 0x830ACF85u;
 constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
 constexpr uint32_t kReplayFlagAddr = 0x83036A30u;
 constexpr uint32_t kRetailOnlineAddr = 0x8310B784u;
+constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;
+constexpr uint32_t kSpectatorStreamStateAddr = 0x833F9F00u;
 constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
 constexpr uint32_t kHudEnableAddr = 0x8303B574u;
 constexpr uint32_t kPauseMenuActiveAddr = 0x83033A7Bu;
 constexpr uint32_t kStagePauseByteAddr = 0x83101F3Bu;  // stage_BeginFrame copy of 0x82FCCC3F
+// g_fight_FighterRecords[0..1].movedFlag (0x83033B40 + side * 0x9C + 0x23).
+constexpr uint32_t kFighter0MovedFlagAddr = 0x83033B63u;
+constexpr uint32_t kFighter1MovedFlagAddr = 0x83033BFFu;
 
 // Fiber task scheduler table (frame_RunFiberTaskTable 0x824F31E8) and hold-priority table.
 constexpr uint32_t kFiberTaskTableAddr = 0x83100F28u;
@@ -91,6 +105,25 @@ constexpr size_t kSubtitleTweenCount = 7u;
 constexpr uint32_t kSubtitleRemainingAddr = 0x830AB55Cu;
 constexpr uint32_t kSubtitleActiveAddr = 0x830AB560u;
 
+// Cloth slots (g_cloth_Slots at 0x83301940, 12 slots, stride 0xC0) & worker job queue (0x83302240).
+constexpr uint32_t kClothSlotsBaseAddr = 0x83301940u;
+constexpr uint32_t kClothSlotStride = 0xC0u;
+constexpr uint32_t kClothSlotFighterMatrixOff = 0x40u;
+constexpr uint32_t kClothSlotMultiClothOff = 0x80u;
+constexpr uint32_t kClothSlotBonePaletteOff = 0x8Cu;
+constexpr uint32_t kClothSlotModelObjectOff = 0x90u;
+constexpr uint32_t kClothSlotVbIndexPtrOff = 0x94u;
+constexpr uint32_t kClothSlotDoResetOff = 0xA8u;
+constexpr uint32_t kClothSlotDoStepOff = 0xACu;
+constexpr uint32_t kClothSlotDoWriteVbOff = 0xB0u;
+constexpr uint32_t kClothJobQueueCountAddr = 0x8330225Cu;
+constexpr uint32_t kClothJobQueueEntriesAddr = 0x83302260u;
+constexpr uint32_t kClothJobQueueStride = 0x80u;
+constexpr uint32_t kClothJobClothPtrOff = 0x00u;
+constexpr uint32_t kClothJobDoStepOff = 0x58u;
+constexpr uint32_t kClothJobDoWriteVbOff = 0x5Cu;
+constexpr uint32_t kClothJobModelObjectOff = 0x60u;
+
 constexpr double kStreamFrameSeconds = 0.016683351;  // snd_GetStreamPositionInFrames 0x82384CF0
 
 constexpr float kRadToDeg = 57.29577951308232f;
@@ -119,12 +152,15 @@ struct RuntimeState {
   bool feature_enabled = true;
   bool pause_on_enter = false;
   bool session_locked = false;
+  bool has_focus = true;
   float look_sensitivity = 1.0f;
 
   std::function<void()> photo_cb;
 
   // Input state (UI thread writes, guest thread reads under mu).
   std::array<PadLive, 4> pads{};
+  PadToggleChordFilter chord_filter{};
+  PadExitReleaseGuard exit_guard{};
   std::array<bool, size_t(KeyAction::kCount)> key_down{};
   float pending_mouse_yaw = 0.0f;
   float pending_mouse_pitch = 0.0f;
@@ -152,7 +188,11 @@ struct RuntimeState {
 };
 
 RuntimeState g_rt;
+ClothWriteCoordinator g_cloth_coord;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_pinned{false};
+std::atomic<bool> g_camera_override{false};
+std::atomic<bool> g_cam_discontinuity{false};
 std::atomic<bool> g_double_step{false};
 std::atomic<bool> g_freeze_timers{false};
 std::atomic<bool> g_hide_game_hud{false};
@@ -172,7 +212,26 @@ uint32_t LoadBeU32(const uint8_t* base, uint32_t addr) {
 }
 
 void StoreBeU32(uint8_t* base, uint32_t addr, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4u);
   rex::memory::store_and_swap<uint32_t>(base + addr, v);
+}
+
+uint64_t HashBytesFnv1a(uint64_t h, const uint8_t* p, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void CallWriteSlotVerticesSync(PPCContext& ctx, uint8_t* base, int slot) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  ctx.r3.s64 = slot;
+  ctx.r4.u64 = 0u;  // param_2 == 0: write sheets 0..clothCount-1 synchronously on this thread
+  sub_82370408(ctx, base);
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
 }
 
 uint64_t LoadBeU64(const uint8_t* base, uint32_t addr) {
@@ -250,13 +309,29 @@ void SetXactCategoryPaused(PPCContext& ctx, uint8_t* base, uint32_t cat_name_add
   ctx.lr = saved_lr;
 }
 
-SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked) {
+int32_t CallLocalLeaderState(PPCContext& ctx, uint8_t* base) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  sub_8243C3B0(ctx, base);
+  const int32_t role = ctx.r3.s32;
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
+  return role;
+}
+
+SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked,
+                                      int32_t leader_state, bool np_active,
+                                      bool rpo_rollback_active) {
   SceneSnapshot s{};
   s.scene_state = base[kSceneStateAddr];
   s.replay_flag = base[kReplayFlagAddr];
-  s.retail_online = rex::memory::load_and_swap<uint32_t>(base + kRetailOnlineAddr);
-  s.np_active = doa4::np::Active();
+  s.retail_online = LoadBeU32(base, kRetailOnlineAddr);
+  s.fight_state = base[kFightStateAddr];
+  s.spectator_stream_state = LoadBeU32(base, kSpectatorStreamStateAddr);
+  s.leader_state = leader_state;
+  s.np_active = np_active;
   s.session_locked = session_locked;
+  s.rpo_rollback_active = rpo_rollback_active;
   for (uint32_t i = 0; i < kCameraCount; ++i) {
     if (base[kCameraBase + i * kCameraStride + kCameraActiveOffset] != 0u) {
       s.any_view_active = true;
@@ -268,7 +343,7 @@ SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked) 
 
 CameraInput BuildCombinedInputLocked() {
   CameraInput in{};
-  if (g_rt.session.menu_suspended()) {
+  if (g_rt.session.input_suspended()) {
     g_rt.pending_mouse_yaw = 0.0f;
     g_rt.pending_mouse_pitch = 0.0f;
     return in;
@@ -333,21 +408,31 @@ bool TryToggleLocked(int slot, InputDevice dev) {
     return false;
   }
   if (!g_rt.feature_enabled) return false;
+  const bool was_pinned = g_rt.session.pinned();
   if (!g_rt.session.TryEnter(g_rt.last_scene, g_rt.feature_enabled, slot, dev, g_rt.pause_on_enter)) {
-    REXLOG_INFO("[doa4][FREECAM] toggle ignored (scene={} replay={} online={} np={} locked={} views={})",
-                g_rt.last_scene.scene_state, g_rt.last_scene.replay_flag, g_rt.last_scene.retail_online,
-                g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.any_view_active);
+    REXLOG_INFO(
+        "[doa4][FREECAM] toggle ignored (scene={} fight={} replay={} online={} stream={} role={} np={} locked={} rb={} views={})",
+        g_rt.last_scene.scene_state, g_rt.last_scene.fight_state, g_rt.last_scene.replay_flag,
+        g_rt.last_scene.retail_online, g_rt.last_scene.spectator_stream_state, g_rt.last_scene.leader_state,
+        g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.rpo_rollback_active,
+        g_rt.last_scene.any_view_active);
     return false;
   }
-  g_rt.cam_initialized = false;
+  if (!was_pinned) {
+    g_rt.cam_initialized = false;
+  }
   g_rt.reset_pending = false;
   g_rt.has_step_time = false;
+  g_rt.chord_filter.ClearAll();
+  g_rt.exit_guard.ClearAll();
   ClearHeldInputsLocked();
   g_driving_slot.store(g_rt.session.pad_slot(), std::memory_order_release);
-  g_freeze_timers.store(g_rt.session.paused(), std::memory_order_release);
+  g_pinned.store(false, std::memory_order_release);
+  g_camera_override.store(true, std::memory_order_release);
   g_active.store(true, std::memory_order_release);
-  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={})", g_rt.session.pad_slot(),
-              dev == InputDevice::kController ? "pad" : "kbd", g_rt.session.paused());
+  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={}, spectator={}, from_pinned={})",
+              g_rt.session.pad_slot(), dev == InputDevice::kController ? "pad" : "kbd",
+              g_rt.session.paused(), !g_rt.session.time_controls_allowed(), was_pinned);
   return true;
 }
 
@@ -377,10 +462,31 @@ void SetSessionLocked(bool locked) {
   g_rt.session_locked = locked;
 }
 
+void SetWindowFocused(bool focused) {
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  g_rt.has_focus = focused;
+  if (!focused) {
+    g_rt.chord_filter.ClearAll();
+    g_rt.exit_guard.ClearAll();
+  }
+}
+
 void SetMenuSuspended(bool suspended) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.session.SetMenuSuspended(suspended);
-  if (suspended) ClearHeldInputsLocked();
+  if (suspended) {
+    g_rt.chord_filter.ClearAll();
+    ClearHeldInputsLocked();
+  }
+}
+
+void SetChatSuspended(bool suspended) {
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  g_rt.session.SetChatSuspended(suspended);
+  if (suspended) {
+    g_rt.chord_filter.ClearAll();
+    ClearHeldInputsLocked();
+  }
 }
 
 void ReloadSettingsFromCvars() {
@@ -395,7 +501,8 @@ void ReloadSettingsFromCvars() {
   g_rt.look_sensitivity = std::clamp(float(sens_pct) / 100.0f, kLookSensMin, kLookSensMax);
   g_rt.pad_binds = ParsePadBinds(pad_str);
   g_rt.key_binds = ParseKeyBinds(key_str);
-  if (!enabled && g_rt.session.active()) {
+  g_rt.chord_filter.ClearAll();
+  if (!enabled && g_rt.session.camera_override()) {
     g_rt.session.RequestExit();
   }
 }
@@ -425,8 +532,72 @@ void ClearPadSample(int slot, bool disconnected) {
     p.buttons = 0;
     p.toggle_armed = true;
     p.prev_down.fill(false);
+    g_rt.chord_filter.ClearSlot(uint32_t(slot));
+    g_rt.exit_guard.ClearSlot(uint32_t(slot));
     if (g_rt.session.active() && g_rt.session.pad_slot() == slot) {
       g_rt.step_held = false;
+    }
+  }
+}
+
+void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame) {
+  if (!gamepad_be12 || user >= 4u) return;
+
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  auto ZeroPad = [&]() { std::memset(gamepad_be12, 0, 12u); };
+
+  if (g_rt.session.active()) {
+    g_rt.chord_filter.ClearSlot(user);
+    ZeroPad();
+    return;
+  }
+
+  const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(gamepad_be12);
+  const uint8_t lt = gamepad_be12[2];
+  const uint8_t rt = gamepad_be12[3];
+  // Two-layer pad-release handoff: PublishCloseHold/freecam_exit_hold_ continuously holds
+  // SetUserNeutralHold for hardware controllers until physical buttons release, while
+  // exit_guard synchronously zeroes any guest pad read if SetUserNeutralHold is not engaged.
+  if (g_rt.exit_guard.ShouldZeroPad(user, buttons, lt, rt, frame)) {
+    g_rt.chord_filter.ClearSlot(user);
+    ZeroPad();
+    return;
+  }
+
+  const PadToken toggle_tok = g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)];
+  const bool eligible = g_rt.feature_enabled && SceneAllowsFreeCam(g_rt.last_scene) &&
+                        !g_rt.session.input_suspended() && g_rt.has_focus &&
+                        toggle_tok != PadToken::kNone;
+
+  PadLive& p = g_rt.pads[user];
+
+  if (toggle_tok == PadToken::kL3R3Chord) {
+    const PadChordFilterResult res =
+        g_rt.chord_filter.Filter(user, buttons, frame, eligible, p.toggle_armed);
+    if (res.trigger_toggle) {
+      p.toggle_armed = false;
+      TryToggleLocked(int(user), InputDevice::kController);
+      for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
+        p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
+      }
+    }
+    if (res.zero_pad || g_rt.session.active()) {
+      ZeroPad();
+    } else if (res.buttons != buttons) {
+      rex::memory::store_and_swap<uint16_t>(gamepad_be12, res.buttons);
+    }
+    return;
+  }
+
+  g_rt.chord_filter.ClearSlot(user);
+  if (eligible && p.toggle_armed && EvalPadTokenDigital(toggle_tok, buttons, lt, rt)) {
+    p.toggle_armed = false;
+    TryToggleLocked(int(user), InputDevice::kController);
+    for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
+      p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
+    }
+    if (g_rt.session.active()) {
+      ZeroPad();
     }
   }
 }
@@ -437,6 +608,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
   std::function<void()> fire_photo;
   {
     std::lock_guard<std::mutex> lk(g_rt.mu);
+    g_rt.has_focus = has_focus;
     PadLive& p = g_rt.pads[slot];
     p.valid = true;
     p.buttons = buttons;
@@ -447,12 +619,12 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     p.rx = rx;
     p.ry = ry;
 
-    const bool menu_open = g_rt.session.menu_suspended();
+    const bool input_suspended = g_rt.session.input_suspended();
     const bool toggle_down = EvalPadTokenDigital(
         g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)], buttons, lt, rt);
     if (!toggle_down) {
       p.toggle_armed = true;
-    } else if (p.toggle_armed && has_focus && !menu_open) {
+    } else if (p.toggle_armed && has_focus && !input_suspended) {
       p.toggle_armed = false;
       TryToggleLocked(slot, InputDevice::kController);
       // Seed prev_down so the toggle press doesn't immediately trigger another action.
@@ -462,7 +634,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
       return;
     }
 
-    if (!g_rt.session.active() || menu_open || !has_focus || slot != g_rt.session.pad_slot()) {
+    if (!g_rt.session.active() || input_suspended || !has_focus || slot != g_rt.session.pad_slot()) {
       for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
         p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
       }
@@ -491,6 +663,12 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     if (Edge(PadAction::kToggleHud)) g_rt.session.ToggleHud();
     if (Edge(PadAction::kToggleGameHud)) g_rt.session.ToggleGameHud();
     if (Edge(PadAction::kResetCam)) g_rt.reset_pending = true;
+    if (Edge(PadAction::kPinCam)) {
+      g_rt.session.RequestPinAndPlay();
+      ClearHeldInputsLocked();
+      REXLOG_INFO("[doa4][FREECAM] set camera requested (slot={}, spectator={})", slot,
+                  !g_rt.session.time_controls_allowed());
+    }
 
     // Step +1 frame with hold-to-repeat.
     const size_t step_idx = size_t(PadAction::kStepFrame);
@@ -514,7 +692,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
 
 bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
-  if (!g_rt.session.active() || g_rt.session.menu_suspended()) return false;
+  if (!g_rt.session.active() || g_rt.session.input_suspended()) return false;
   if (down) g_rt.session.NoteDevice(InputDevice::kKeyboard);
 
   for (size_t i = 0; i < size_t(KeyAction::kCount); ++i) {
@@ -529,6 +707,12 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
       if (act == KeyAction::kToggleHud) g_rt.session.ToggleHud();
       if (act == KeyAction::kToggleGameHud) g_rt.session.ToggleGameHud();
       if (act == KeyAction::kResetCam) g_rt.reset_pending = true;
+      if (act == KeyAction::kPinCam) {
+        g_rt.session.RequestPinAndPlay();
+        ClearHeldInputsLocked();
+        REXLOG_INFO("[doa4][FREECAM] set camera requested (kbd, spectator={})",
+                    !g_rt.session.time_controls_allowed());
+      }
     } else if (down && repeat && act == KeyAction::kStepFrame) {
       g_rt.session.RequestStepFrame();
     }
@@ -538,7 +722,7 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
 
 bool HandleMouseDrag(float dx, float dy, bool rmb_down) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
-  if (!g_rt.session.active() || g_rt.session.menu_suspended() || !rmb_down) return false;
+  if (!g_rt.session.active() || g_rt.session.input_suspended() || !rmb_down) return false;
   g_rt.session.NoteDevice(InputDevice::kKeyboard);
   g_rt.pending_mouse_yaw += dx * kMouseRadiansPerPixel;
   g_rt.pending_mouse_pitch -= dy * kMouseRadiansPerPixel;
@@ -547,6 +731,18 @@ bool HandleMouseDrag(float dx, float dy, bool rmb_down) {
 
 bool Active() {
   return g_active.load(std::memory_order_acquire);
+}
+
+bool Pinned() {
+  return g_pinned.load(std::memory_order_acquire);
+}
+
+bool CameraOverride() {
+  return g_camera_override.load(std::memory_order_acquire);
+}
+
+bool TakeCameraDiscontinuity() {
+  return g_cam_discontinuity.exchange(false, std::memory_order_acq_rel);
 }
 
 int DrivingPadSlot() {
@@ -558,6 +754,7 @@ LiveHudSnapshot GetHudSnapshot() {
   LiveHudSnapshot s{};
   s.active = g_rt.session.active();
   s.hud_visible = g_rt.session.hud_visible();
+  s.time_controls_allowed = g_rt.session.time_controls_allowed();
   s.paused = g_rt.session.paused();
   s.game_hud_hidden = g_rt.session.game_hud_hidden();
   s.speed = g_rt.session.speed();
@@ -581,6 +778,19 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
   if (!base) return;
   g_render_frame.fetch_add(1, std::memory_order_relaxed);
 
+  // Query DOA ONLINE room leader state outside g_rt.mu, and only when the fast
+  // memory checks indicate fullscreen online spectating and g_net_OnlineManager is valid.
+  const bool np_active = doa4::np::Active();
+  const bool rpo_rb_active = doa4::rpo::rollback::Active();
+  int32_t leader_state = 0;
+  if (ShouldQueryOnlineLeaderState(base[kSceneStateAddr], base[kFightStateAddr],
+                                   LoadBeU32(base, kRetailOnlineAddr),
+                                   LoadBeU32(base, kSpectatorStreamStateAddr),
+                                   np_active, rpo_rb_active,
+                                   LoadBeU32(base, kOnlineMgrPtrAddr))) {
+    leader_state = CallLocalLeaderState(ctx, base);
+  }
+
   bool do_pause_sfx = false;
   bool do_resume_sfx = false;
   bool do_pause_music = false;
@@ -589,11 +799,14 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
 
   {
     std::lock_guard<std::mutex> lk(g_rt.mu);
-    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked);
+    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked, leader_state, np_active, rpo_rb_active);
 
     const uint8_t pause_now = base[kPauseFlagAddr];
     const float scale_now = LoadBeF32(base, kTimeScaleAddr);
-    const FrameActions act = g_rt.session.StepFrame(g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now);
+    const bool fighter_moved_now =
+        base[kFighter0MovedFlagAddr] != 0u || base[kFighter1MovedFlagAddr] != 0u;
+    const FrameActions act = g_rt.session.StepFrame(
+        g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now, fighter_moved_now);
 
     if (act.write_pause) base[kPauseFlagAddr] = act.pause_value;
     if (act.write_time_scale) StoreBeF32(base, kTimeScaleAddr, act.time_scale);
@@ -651,6 +864,14 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
       }
     }
 
+    if (act.pinned_now) {
+      g_rt.exit_guard.ArmAll();
+      ClearHeldInputsLocked();
+      REXLOG_INFO("[doa4][FREECAM] camera set & resumed (spectator={} pause={} scale={:.2f} hud_hidden={})",
+                  !g_rt.session.time_controls_allowed(), base[kPauseFlagAddr],
+                  LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
+    }
+
     if (act.exited_now) {
       if (g_rt.cam_initialized && g_rt.flown_view != 0u) {
         StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
@@ -658,14 +879,21 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
       g_rt.cam_initialized = false;
       g_rt.flown_view = 0u;
       g_rt.reset_pending = false;
+      if (!act.exited_from_pinned) {
+        g_rt.exit_guard.ArmAll();
+      } else {
+        g_cam_discontinuity.store(true, std::memory_order_release);
+      }
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f})",
-                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr));
+      REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f} from_pinned={})",
+                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr), act.exited_from_pinned);
     }
 
     g_double_step.store(act.double_step, std::memory_order_release);
     g_freeze_timers.store(act.freeze_timers, std::memory_order_release);
     g_hide_game_hud.store(act.hide_game_hud, std::memory_order_release);
+    g_pinned.store(act.pinned, std::memory_order_release);
+    g_camera_override.store(act.camera_override, std::memory_order_release);
     g_active.store(act.active, std::memory_order_release);
   }
 
@@ -796,15 +1024,22 @@ void Shutdown() {
   g_rt.audio_paused_by_freecam = false;
   g_rt.music_paused_by_freecam = false;
   g_rt.stream_clock.Reset();
+  g_cloth_coord.Reset();
+  g_rt.chord_filter.ClearAll();
+  g_rt.exit_guard.ClearAll();
   g_active.store(false, std::memory_order_release);
+  g_pinned.store(false, std::memory_order_release);
+  g_camera_override.store(false, std::memory_order_release);
+  g_cam_discontinuity.store(false, std::memory_order_release);
   g_double_step.store(false, std::memory_order_release);
   g_freeze_timers.store(false, std::memory_order_release);
   g_hide_game_hud.store(false, std::memory_order_release);
 }
 
 void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
-  if (!g_active.load(std::memory_order_acquire)) {
+  if (!g_camera_override.load(std::memory_order_acquire)) {
     doa4::stage_tiers::hooks::ApplyStageSelectPreviewCamera(base, ctx.r3.u32);
+    doa4::doa2u_stages::ApplyCustomFightCamera(base, ctx.r3.u32);
     __imp__sub_8231A4D8(ctx, base);
     return;
   }
@@ -839,7 +1074,7 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
       is_target_slot = (slot_idx == first_active);
     }
 
-    if (g_rt.session.active() && is_target_slot) {
+    if (g_rt.session.camera_override() && is_target_slot) {
       // Handle view-slot changes (e.g. stage-tier transitions) without resetting camera pose.
       if (g_rt.cam_initialized && g_rt.flown_view != 0u && g_rt.flown_view != view_ptr) {
         StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
@@ -869,18 +1104,20 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
       }
 
       if (g_rt.cam_initialized) {
-        const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
-        if (frame != g_rt.last_stepped_frame) {
-          g_rt.last_stepped_frame = frame;
-          const auto now = Clock::now();
-          float dt = 1.0f / 60.0f;
-          if (g_rt.has_step_time) {
-            dt = std::chrono::duration<float>(now - g_rt.last_step_time).count();
+        if (g_rt.session.active()) {
+          const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
+          if (frame != g_rt.last_stepped_frame) {
+            g_rt.last_stepped_frame = frame;
+            const auto now = Clock::now();
+            float dt = 1.0f / 60.0f;
+            if (g_rt.has_step_time) {
+              dt = std::chrono::duration<float>(now - g_rt.last_step_time).count();
+            }
+            g_rt.last_step_time = now;
+            g_rt.has_step_time = true;
+            const CameraInput in = BuildCombinedInputLocked();
+            StepCamera(&g_rt.cam, in, dt);
           }
-          g_rt.last_step_time = now;
-          g_rt.has_step_time = true;
-          const CameraInput in = BuildCombinedInputLocked();
-          StepCamera(&g_rt.cam, in, dt);
         }
 
         float tgt[3] = {};
@@ -907,8 +1144,10 @@ void OnRenderHudFrame(PPCContext& ctx, uint8_t* base) {
   const bool discard = false;
 #endif
   doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kHudDraw, discard);
-  const bool skip_hud = g_hide_game_hud.load(std::memory_order_acquire) ||
-                        doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kHudDraw);
+  const uint8_t pause_menu_active = base ? base[kPauseMenuActiveAddr] : 0u;
+  const bool skip_hud =
+      ShouldHideGameHudNow(g_hide_game_hud.load(std::memory_order_acquire), pause_menu_active) ||
+      doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kHudDraw);
   if (!skip_hud) {
     __imp__sub_823886D8(ctx, base);
     return;
@@ -930,6 +1169,110 @@ bool TrySuppressPausedFxSpawn(PPCContext& ctx, uint8_t* base) {
     StoreBeU32(base, out_ref + 4u, 0u);
   }
   return true;
+}
+
+void OnClothJobQueueFill(PPCContext& ctx, uint8_t* base) {
+  if (!base) {
+    __imp__sub_823709D8(ctx, base);
+    return;
+  }
+
+  const bool paused = base[kPauseFlagAddr] != 0u;
+  std::array<int32_t, kClothSlotCount> expected_jobs{};
+  std::array<uint32_t, kClothSlotCount> expected_model{};
+
+  for (size_t s = 0; s < kClothSlotCount; ++s) {
+    const uint32_t slot_addr = kClothSlotsBaseAddr + uint32_t(s) * kClothSlotStride;
+    ClothSlotSnapshot snap{};
+    snap.multi_cloth = LoadBeU32(base, slot_addr + kClothSlotMultiClothOff);
+    snap.model_object = LoadBeU32(base, slot_addr + kClothSlotModelObjectOff);
+    snap.do_reset = LoadBeU32(base, slot_addr + kClothSlotDoResetOff);
+    snap.do_step = LoadBeU32(base, slot_addr + kClothSlotDoStepOff);
+    snap.do_write_vb = LoadBeU32(base, slot_addr + kClothSlotDoWriteVbOff);
+    if (ValidGuestPtr(snap.multi_cloth)) {
+      snap.cloth_count = static_cast<int32_t>(LoadBeU32(base, snap.multi_cloth + 0x18u));
+    }
+    const uint32_t vb_idx_ptr = LoadBeU32(base, slot_addr + kClothSlotVbIndexPtrOff);
+    snap.parity = ValidGuestPtr(vb_idx_ptr) ? static_cast<uint8_t>(LoadBeU32(base, vb_idx_ptr) & 1u) : 0u;
+
+    if (paused && ValidGuestPtr(snap.multi_cloth) && snap.cloth_count > 0 &&
+        snap.do_reset == 0u && snap.do_step == 0u && snap.do_write_vb != 0u) {
+      uint64_t h = 14695981039346656037ull;
+      h = HashBytesFnv1a(h, base + slot_addr + kClothSlotFighterMatrixOff, 64u);
+      const uint32_t bone_pal = LoadBeU32(base, slot_addr + kClothSlotBonePaletteOff);
+      if (ValidGuestPtr(bone_pal) && bone_pal + 2048u < kGuestFlatEnd) {
+        h = HashBytesFnv1a(h, base + bone_pal, 2048u);
+      }
+      if (LoadBeU32(base, snap.multi_cloth + 0x14u) != 0u) {
+        const uint32_t ctab = LoadBeU32(base, snap.multi_cloth + 0x1Cu);
+        if (ValidGuestPtr(ctab)) {
+          const uint32_t c0 = LoadBeU32(base, ctab);
+          if (ValidGuestPtr(c0)) {
+            const uint32_t gd = LoadBeU32(base, c0 + 0x28u);
+            if (ValidGuestPtr(gd) && gd + 64u < kGuestFlatEnd) {
+              h = HashBytesFnv1a(h, base + gd, 64u);
+            }
+          }
+        }
+      }
+      snap.input_hash = h;
+    }
+
+    const PausedClothWriteAction act = g_cloth_coord.PlanPausedSlot(s, paused, snap);
+    if (act == PausedClothWriteAction::kSkipClean) {
+      StoreBeU32(base, slot_addr + kClothSlotDoWriteVbOff, 0u);
+    } else if (act == PausedClothWriteAction::kWriteSyncNow) {
+      StoreBeU32(base, slot_addr + kClothSlotDoWriteVbOff, 0u);
+      CallWriteSlotVerticesSync(ctx, base, static_cast<int>(s));
+    } else if (ValidGuestPtr(snap.multi_cloth) && snap.cloth_count > 0 &&
+               (snap.do_step != 0u || snap.do_write_vb != 0u)) {
+      expected_jobs[s] = snap.cloth_count;
+      expected_model[s] = snap.model_object;
+    }
+  }
+
+  __imp__sub_823709D8(ctx, base);
+
+  const uint32_t raw_count = LoadBeU32(base, kClothJobQueueCountAddr);
+  const size_t q_count = std::min<size_t>(raw_count, kClothJobQueueCapacity);
+  if (q_count == 0u) {
+    g_cloth_coord.BeginLiveFrame(nullptr, 0u);
+    return;
+  }
+
+  std::array<QueuedClothJobRef, kClothJobQueueCapacity> refs{};
+  size_t q = 0u;
+  for (size_t s = 0; s < kClothSlotCount && q < q_count; ++s) {
+    for (int32_t i = 0; i < expected_jobs[s] && q < q_count; ++i, ++q) {
+      const uint32_t entry = kClothJobQueueEntriesAddr + uint32_t(q) * kClothJobQueueStride;
+      const uint32_t model_obj = LoadBeU32(base, entry + kClothJobModelObjectOff);
+      refs[q].cloth_ptr = LoadBeU32(base, entry + kClothJobClothPtrOff);
+      refs[q].model_object = model_obj;
+      refs[q].slot = (model_obj == expected_model[s]) ? static_cast<int32_t>(s) : -1;
+      refs[q].has_step = LoadBeU32(base, entry + kClothJobDoStepOff) != 0u;
+      refs[q].has_write_vb = LoadBeU32(base, entry + kClothJobDoWriteVbOff) != 0u;
+    }
+  }
+
+  const uint32_t defer_mask = g_cloth_coord.BeginLiveFrame(refs.data(), q_count);
+  if (defer_mask != 0u) {
+    for (size_t i = 0; i < q_count; ++i) {
+      if (refs[i].slot >= 0 && (defer_mask & (1u << refs[i].slot)) != 0u) {
+        const uint32_t entry = kClothJobQueueEntriesAddr + uint32_t(i) * kClothJobQueueStride;
+        StoreBeU32(base, entry + kClothJobDoWriteVbOff, 0u);
+      }
+    }
+  }
+}
+
+void OnClothStepCloth(PPCContext& ctx, uint8_t* base) {
+  const uint32_t cloth_ptr = ctx.r3.u32;
+  __imp__sub_82357438(ctx, base);
+  if (!base) return;
+  const int sync_slot = g_cloth_coord.OnWorkerClothStepped(cloth_ptr);
+  if (sync_slot >= 0) {
+    CallWriteSlotVerticesSync(ctx, base, sync_slot);
+  }
 }
 
 }  // namespace doa4::freecam::runtime
@@ -1031,4 +1374,20 @@ REX_HOOK_RAW(sub_8237C4D0) {
 REX_HOOK_RAW(sub_8237CAE8) {
   if (doa4::freecam::runtime::TrySuppressPausedFxSpawn(ctx, base)) return;
   __imp__sub_8237CAE8(ctx, base);
+}
+
+// Hooks 10 & 11: cloth_JobQueueFill (0x823709D8) and cloth_StepCloth (0x82357438).
+// Eliminates the multi-worker overlapping-vertex write race in multi-sheet MULTI_CLOTH
+// models (Ayane's ayaAA.cat: sheets 0&1 share 32 verts, sheets 4&5 share 20 verts; Helena's
+// chrthree.afs[165..177]: sheets 0&1 and 2&3 each share 7 verts):
+// - While paused, syncs each double-buffer parity once in deterministic ascending sheet order
+//   0..clothCount-1 and skips redundant frozen VB writes until unpaused, stepped, or inputs change.
+// - While live, keeps cloth_StepCloth parallel across all 5 cloth workers and runs
+//   cloth_WriteSlotVerticesSync(slot, 0) once on the final worker completion for each multi-sheet slot.
+REX_HOOK_RAW(sub_823709D8) {
+  doa4::freecam::runtime::OnClothJobQueueFill(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82357438) {
+  doa4::freecam::runtime::OnClothStepCloth(ctx, base);
 }

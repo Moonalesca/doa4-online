@@ -1,14 +1,14 @@
 // The DOA2U one-pick import: the child-process runner (one-pick plan Task 3, spec 4.2). The game runs the Python
-// importer in the background through ChildJob (hidden, below-normal priority, inside a Job Object that ends the whole
+// importer in the background through ChildJob (hidden, at normal priority unless asked, inside a Job Object that ends the whole
 // tree), and reads its "@" progress lines from the log file with LogTail and ParseAtLine. The code is generic: an exe,
-// its arguments, a working folder and a log. ParseAtLine, QuoteArg, BuildCommandLine and LogTail build everywhere;
-// ChildJob runs on Windows only (elsewhere Start returns null with the error "unsupported").
+// its arguments, a working folder and a log. On Linux ChildJob is a process group instead of a Job Object.
 
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -65,18 +65,25 @@ inline constexpr unsigned kKilledExitCode = 0xC000013A;
 
 // A child process tree inside a Job Object (Windows). Start creates the log with CREATE_NEW (on a clash it takes
 // <stem>-2<ext> ... <stem>-99<ext>; log_path() is the name actually created, so a reader never sees an earlier run's
-// lines), starts `exe` with `args` in `cwd` with CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+// lines), starts `exe` with `args` in `cwd` with CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
 // stdout and stderr on the log, stdin on the NUL device, and only those two handles inherited
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST); it assigns the process to a job with KILL_ON_JOB_CLOSE, then resumes it.
 // Kill ends the whole tree (TerminateJobObject with kKilledExitCode); so does the destructor, by closing the job.
+// Linux: the child is the leader of a process group of its own, and Kill sends SIGKILL to the group. When the child has ended
+// by itself, the first call that sees it ends what it left in the group. The exit code of a killed one is 128 + SIGKILL.
+// When the game itself ends in any way, the group is ended as well, as Windows does with the job. Start has SIGCHLD taken back from
+// "ignored", which the game can inherit: the exit code would be lost, and the child's number be free before anybody has asked.
+// All calls but the destructor may come from several threads at once, and none of them waits for a process.
 class ChildJob {
  public:
   // Null on failure, with the reason in *error (when error is not null). When reject_cfg is true on Windows, a child
   // created with Control Flow Guard (CFG) enabled is terminated while still suspended and refused (Unicorn's longjmp
-  // fast-fails with 0xC0000409 under CFG).
+  // fast-fails with 0xC0000409 under CFG). low_priority: BELOW_NORMAL_PRIORITY_CLASS instead (Linux: 10 nicer than the
+  // game), for the child and for what it starts.
   static std::unique_ptr<ChildJob> Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                          const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                         std::string* error, bool reject_cfg = false);
+                                         std::string* error, bool reject_cfg = false,
+                                         bool low_priority = false);
   ~ChildJob();
   ChildJob(const ChildJob&) = delete;
   ChildJob& operator=(const ChildJob&) = delete;
@@ -88,7 +95,8 @@ class ChildJob {
   // Ends every process in the job. Does nothing when the job has no process left (finished or already killed).
   void Kill();
   // The number of processes still in the job (the whole tree), or -1 when it cannot be read. Termination is
-  // asynchronous: after Kill, wait for 0 before judging the tree gone.
+  // asynchronous: after Kill, wait for 0 before judging the tree gone. Linux: 1 for any number. A process counts until it has
+  // given back its files and locks and the graphics chip.
   int active_processes() const;
   const std::filesystem::path& log_path() const;
 
@@ -96,9 +104,15 @@ class ChildJob {
   ChildJob() = default;
   void* job_ = nullptr;      // HANDLE (Windows)
   void* process_ = nullptr;  // HANDLE (Windows)
-  int pid_ = -1;             // pid_t (POSIX)
-  mutable bool reaped_ = false;
+#if !defined(_WIN32)
+  bool Look() const;         // running(), with m_ held
+  int pid_ = -1;             // the child and its group
+  mutable std::mutex m_;     // guards the next four. Never held over a call that waits
+  mutable int lifeline_ = -1;    // a process of the group waits for its end, which comes with the game's at the latest (StartWatcher)
+  mutable bool reaped_ = false;  // from here on the number pid_ can be another program's
+  mutable bool empty_ = false;   // nothing of the group is left
   mutable int exit_code_ = -1;
+#endif
   std::filesystem::path log_path_;
 };
 

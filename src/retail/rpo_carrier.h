@@ -181,6 +181,9 @@ struct CarrierConfig {
   // The in-match desync check's digest (0xFFB4, rpo_desync.h): called on the carrier I/O thread when a chan 0 datagram
   // starts with 0xFFB4 (never enters DOA4's inbound ring), under the carrier's lock: must not call back into Carrier.
   std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_desync;
+  // Mid-frame input suggestion peer signal (0xFFB5, rpo_rollback.h): called on the carrier I/O thread when a chan 0
+  // datagram starts with 0xFFB5 (never enters DOA4's inbound ring), under the carrier's lock: must not call back into Carrier.
+  std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_rb_sug;
   // Whether member `from` may send type-9 datagrams (a fighter's inputs, resend requests, control codes) that name
   // `sender`: false drops the datagram whole and counts input_forged. The server and the direct path vouch for `from`; the
   // id inside is only the sender's word, and without this any member of the room, a spectator included, could play a
@@ -292,6 +295,7 @@ class Carrier {
 
   std::optional<uint32_t> PingMs(uint32_t number) const;          // the median of the path in use
   std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's median (logs and tests)
+  std::optional<Path> PeerPath(uint32_t number) const;             // active path in room, or nullopt
   std::optional<uint32_t> DelayRttMs(uint32_t number) const;      // the p90 RTT of the path in use (room Auto delay)
   std::optional<uint32_t> ServerRttMs() const;
   // Elapsed ms on the carrier clock since the last authenticated datagram received from member `number` (DIRECT or

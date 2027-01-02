@@ -447,6 +447,29 @@ uint32_t PanelAura(const Mem& mem, bool enabled, uint32_t view, const Ok& ok) {
   return object;
 }
 
+// ======== Alpha-152 scene depth resolve order (wall occlusion fade fix) ========
+//
+// In retail DOA4, sub_8245D460 queues Alpha-152's hardware depth resolve callback (sub_8245C860) into
+// g_gfx_DeferredDrawQueue.group2ByKey at sortKey = 99999. Stages with camera-occlusion-fading walls
+// (such as Ninja Hideout) queue faded walls into group2ByKey at sortKey = 0 with ZWRITEENABLE = 1.
+// Because group2ByKey sorts ascending by signed int32 sortKey (sub_824F1730 / sub_824F26B0), a faded
+// wall between the camera and Alpha-152 overwrites the hardware depth buffer before sub_8245C860 runs,
+// causing Alpha-152's depth-tested body and glow passes to fail behind the wall and disappear.
+// Rewriting the queued callback node's sortKey from 99999 to -1 resolves scene depth after opaque stage
+// geometry and non-Alpha fighters, right before faded walls at sortKey = 0, in both offline and online play.
+inline constexpr uint32_t kDeferredDrawQueue = 0x8357D1F8u;
+inline constexpr uint32_t kDeferredDrawQueueCursor = kDeferredDrawQueue + 8u;
+inline constexpr uint32_t kDeferredDepthNodeBytes = 16u;
+inline constexpr uint32_t kDepthResolveCallback = 0x8245C860u;
+inline constexpr uint32_t kDepthResolveRetailSortKey = 99999u;
+inline constexpr uint32_t kDepthResolveBeforeFadedWallsSortKey = 0xFFFFFFFFu;  // signed -1
+
+inline bool ShouldRewindDepthResolveSortKey(uint32_t cursor_before, uint32_t cursor_after,
+                                            uint32_t node_sort_key, uint32_t node_callback) {
+  return cursor_before != 0u && cursor_after == cursor_before + kDeferredDepthNodeBytes &&
+         node_sort_key == kDepthResolveRetailSortKey && node_callback == kDepthResolveCallback;
+}
+
 // Set once at load by the app: whether the option's bytes are in guest memory (the running state, not the saved one).
 void Enable(bool on);
 

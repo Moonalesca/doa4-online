@@ -28,6 +28,7 @@ package reqside
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -63,6 +64,7 @@ const (
 	DefaultReqBurst     = 100.0
 	DefaultIdle         = 60 * time.Second
 	DefaultPingAfter    = 20 * time.Second
+	replacedWait        = 5 * time.Second  // a replaced session's client has this long to read REPLACED and close
 	pingLate            = 2 * time.Second  // a released client sends a frame at least every 20 s (in a room 10 s)
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
 	DefaultJoinerGrace  = 5 * time.Second  // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
@@ -268,14 +270,17 @@ type Server struct {
 	hookAfterProbeTarget func(sid [8]byte, joiner uint32)  // called in ROOM_JOIN_PING after ProbeTarget
 }
 
-// player is a number's current connection and cached opaque costume catalog;
-// gen rises at every sign-in and loss, so a grace timer sees whether the player
-// came back, and catalogRev rises at every accepted CATALOG_SET.
+// player is a number's current connection and cached opaque costume catalog
+// and DOA2U stage list; gen rises at every sign-in and loss, so a grace timer
+// sees whether the player came back, catalogRev rises at every accepted
+// CATALOG_SET, and stagesRev rises at every accepted STAGES_SET.
 type player struct {
 	cur        *conn
 	gen        uint64
 	catalog    []byte
 	catalogRev uint64
+	stages     []wire.StageEntry
+	stagesRev  uint64
 }
 
 // sidState is what was last sent for a sid: its Version (removals included),
@@ -403,6 +408,7 @@ func (s *Server) dropPlayer(n uint32) {
 		}
 	}
 	s.pruneCatalogIfDisconnected(n)
+	s.pruneStagesIfDisconnected(n)
 }
 
 // pruneCatalogIfDisconnected clears a player's cached catalog once they are
@@ -428,10 +434,80 @@ func (s *Server) pruneCatalogIfDisconnected(n uint32) {
 	s.mu.Unlock()
 }
 
+// pruneStagesIfDisconnected clears a player's cached DOA2U stage list once
+// they are both disconnected (p.cur == nil) and not in any live room.
+func (s *Server) pruneStagesIfDisconnected(n uint32) {
+	s.mu.Lock()
+	p := s.players[n]
+	if p == nil || p.cur != nil || len(p.stages) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	gen, rev := p.gen, p.stagesRev
+	s.mu.Unlock()
+	if s.rooms.InAnyRoom(n) {
+		return
+	}
+	s.mu.Lock()
+	if p := s.players[n]; p != nil && p.cur == nil && p.gen == gen && p.stagesRev == rev {
+		p.stages = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) clearSentCatalogs(c *conn) {
 	s.mu.Lock()
 	clear(c.sentCatalogs)
 	s.mu.Unlock()
+}
+
+func (s *Server) clearSentStages(c *conn) {
+	s.mu.Lock()
+	clear(c.sentStages)
+	s.mu.Unlock()
+}
+
+func (s *Server) playerStages(n uint32) []wire.StageEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.players[n]
+	if p == nil || len(p.stages) == 0 {
+		return nil
+	}
+	return slices.Clone(p.stages)
+}
+
+func (s *Server) memberStageLists(members []uint32) [][]wire.StageEntry {
+	if len(members) == 0 {
+		return nil
+	}
+	lists := make([][]wire.StageEntry, len(members))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, num := range members {
+		if p := s.players[num]; p != nil && len(p.stages) > 0 {
+			lists[i] = slices.Clone(p.stages)
+		}
+	}
+	return lists
+}
+
+func (s *Server) roomEligibleForDoa2uStages(sid [8]byte) bool {
+	if s.rooms.IsDoa2uStagesRequired(sid) || len(s.rooms.ActiveSharedStages(sid)) > 0 {
+		return true
+	}
+	xuids, ok := s.rooms.MemberXuids(sid)
+	if !ok || len(xuids) == 0 {
+		return false
+	}
+	nums := make([]uint32, 0, len(xuids))
+	for _, x := range xuids {
+		if x <= store.XuidBase {
+			return false
+		}
+		nums = append(nums, uint32(x-store.XuidBase))
+	}
+	return len(rooms.IntersectStages(s.memberStageLists(nums))) > 0
 }
 
 // signupLimits gives each zero field of l its default and refuses a field
@@ -608,6 +684,8 @@ func joinRefusal(st uint8) string {
 		return "ping_too_high"
 	case rooms.StatusProbeRequired:
 		return "probe_required"
+	case rooms.StatusDoa2uStagesRequired:
+		return "doa2u_stages_required"
 	}
 	return "status_" + strconv.Itoa(int(st))
 }
@@ -666,7 +744,7 @@ func (s *Server) accept(raw net.Conn) {
 		go s.refuseReply(raw, text)
 		return
 	}
-	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{}), hsOpen: true, sentCatalogs: map[sentCatalogKey]uint64{}}
+	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{}), hsOpen: true, sentCatalogs: map[sentCatalogKey]uint64{}, sentStages: map[sentCatalogKey]uint64{}}
 	c.nc = &guardConn{Conn: raw, after: s.cfg.Handshake.AfterFunc, limit: s.lim.WriteStall, active: &s.writing,
 		onStall: func() { s.log.Count("tcp_write_stalls", 1) }}
 	s.nConns++
@@ -787,6 +865,7 @@ func (s *Server) run(c *conn) {
 		c.kill()
 		return
 	}
+	defer s.linger(c) // after ended: the player's side of the session does not wait for the old client
 	defer s.ended(c)
 	s.log.Count("signins", 1)
 	s.wg.Add(1)
@@ -804,7 +883,9 @@ func (s *Server) readLoop(c *conn) {
 			s.log.Count("panics", 1)
 			s.log.Error("request", fmt.Errorf("panic: %v", r))
 		}
-		c.kill()
+		if !c.sess.superseded.Load() { // else linger closes it
+			c.kill()
+		}
 	}()
 	for {
 		f, err := c.sess.Read()
@@ -815,6 +896,25 @@ func (s *Server) readLoop(c *conn) {
 		if !s.dispatch(c, f) {
 			return
 		}
+	}
+}
+
+// linger ends the connection of a session a newer sign-in has replaced: it
+// makes sure REPLACED is written, then reads and drops what the client still
+// sends until the client closes, for replacedWait at most, and closes. Closed
+// any sooner, the connection could be reset and REPLACED lost (Session.Replace).
+// Nothing read here is dispatched. A connection of any other end is closed
+// already.
+func (s *Server) linger(c *conn) {
+	if !c.sess.superseded.Load() {
+		return
+	}
+	defer c.kill()
+	c.sess.Replace() // normally done: then this only waits until its read deadline is set
+	stop := s.after(replacedWait, c.kill)
+	defer stop()
+	if c.nc.SetReadDeadline(time.Time{}) == nil {
+		io.Copy(io.Discard, c.nc)
 	}
 }
 
@@ -938,6 +1038,7 @@ func (s *Server) ended(c *conn) {
 		s.dropPlayer(n)
 	} else if cur && !closed {
 		s.pruneCatalogIfDisconnected(n)
+		s.pruneStagesIfDisconnected(n)
 		s.afterSafe(s.lim.JoinerGrace, "grace", func() {
 			s.mu.Lock()
 			gone := p.cur == nil && p.gen == gen && !s.closed
@@ -948,6 +1049,7 @@ func (s *Server) ended(c *conn) {
 		}, nil)
 	} else if cur {
 		s.pruneCatalogIfDisconnected(n)
+		s.pruneStagesIfDisconnected(n)
 	}
 	if s.hookEnded != nil {
 		s.hookEnded(n)
@@ -980,6 +1082,8 @@ type conn struct {
 	lastRecv       atomic.Int64              // UnixNano on the server's clock of the last client frame
 	pingFor        atomic.Int64              // the lastRecv the server's PING was sent for
 	sentCatalogs   map[sentCatalogKey]uint64 // guarded by srv.mu
+	sentStages     map[sentCatalogKey]uint64 // guarded by srv.mu
+	stagesSynced   bool                      // guarded by srv.mu; true after valid STAGES_SET (101)
 	friendsSynced  bool                      // guarded by srv.mu; true after FRIENDS_SYNC (80)
 	activity       uint8                     // guarded by srv.mu
 	appearOffline  bool                      // guarded by srv.mu; initialized from store.Privacy on register
@@ -1016,7 +1120,9 @@ func (c *conn) writer() {
 			if it.done != nil {
 				close(it.done)
 			}
-			if err != nil {
+			// A replaced session's frames are dropped, and it is linger that
+			// closes the connection: closing it here could lose REPLACED.
+			if err != nil && !c.sess.superseded.Load() {
 				c.kill()
 				return
 			}
@@ -1044,9 +1150,14 @@ func (c *conn) enqueue(it outItem) bool {
 func (c *conn) member() rooms.Member {
 	c.srv.mu.Lock()
 	ct := c.connType
+	var stages []wire.StageEntry
+	if p := c.srv.players[c.sess.Player.Number]; p != nil && len(p.stages) > 0 {
+		stages = slices.Clone(p.stages)
+	}
 	c.srv.mu.Unlock()
 	return rooms.Member{Number: c.sess.Player.Number, Xuid: c.sess.Player.Xuid, Name: c.sess.Player.Name,
-		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct}
+		Build: c.sess.BuildId, CrossplayGroup: c.sess.CrossplayGroup, Console: c.sess.Console,
+		Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct, Stages: stages}
 }
 
 // guardConn closes the connection when one Write takes longer than limit on
@@ -1070,6 +1181,15 @@ func (g *guardConn) Write(b []byte) (int, error) {
 	n, err := g.Conn.Write(b)
 	stop()
 	return n, err
+}
+
+// CloseWrite ends the sending side only (Session.Replace); an error on a
+// connection that cannot.
+func (g *guardConn) CloseWrite() error {
+	if cw, ok := g.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // ---- idle and the server's PING --------------------------------------------------
@@ -1176,7 +1296,7 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalRoomEnd(f.Body)
 	case wire.TypeRoomHeartbeat:
 		_, err = wire.UnmarshalRoomHeartbeat(f.Body)
-	case wire.TypeCatalogSet:
+	case wire.TypeCatalogSet, wire.TypeStagesSet:
 		// Decoded in dispatch so malformed/oversize bodies answer ACK status 2
 		// instead of closing the connection (WIRE.md W1, design 5.1).
 		return nil
@@ -1277,7 +1397,8 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			t := m.Token
 			given = &t
 		}
-		tok, st, why := s.rooms.CreateWhy(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, given, m.Record, m.Qos)
+		host := c.member()
+		tok, st, why := s.rooms.CreateWhy(host, c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, given, m.Record, m.Qos, host.Stages)
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
 			s.log.Count("room_create_refused_"+why, 1) // R205 (2), review S4: a count, no address
@@ -1292,7 +1413,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		return s.replyHeld(c, wire.TypeRoomList, s.roomList(f.Seq, s.rooms.Search(n, c.sess.BuildId, int(m.Max))))
+		return s.replyHeld(c, wire.TypeRoomList, s.roomList(f.Seq, s.rooms.SearchFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, int(m.Max), s.playerStages(n))))
 
 	case wire.TypeRoomJoin:
 		m, err := wire.UnmarshalRoomJoin(f.Body)
@@ -1334,7 +1455,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if sid, _, _, in := s.rooms.MemberRoom(n); in && sid == m.Sid {
 			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusInRoom})
 		}
-		lr := s.rooms.Lookup(n, c.sess.BuildId, m.Sid, false)
+		lr := s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, false, s.playerStages(n))
 		if lr.Status != rooms.StatusDone {
 			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: lr.Status})
 		}
@@ -1381,6 +1502,12 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
+		joiner := c.member()
+		if !s.rooms.InAnyRoom(n) {
+			if lr := s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, false, joiner.Stages); lr.Status == rooms.StatusDoa2uStagesRequired {
+				return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusDoa2uStagesRequired, 0)
+			}
+		}
 		maxPingMs, hostNum, bypass, st := s.rooms.ProbeTarget(m.Sid, n)
 		if st != rooms.StatusDone {
 			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, st, 0)
@@ -1389,7 +1516,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.hookAfterProbeTarget(m.Sid, n)
 		}
 		if bypass {
-			tok, jst, v := s.rooms.JoinBypass(c.member(), m.Sid)
+			tok, jst, v := s.rooms.JoinBypass(joiner, m.Sid)
 			return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
 		}
 		ps := s.preProbeStore()
@@ -1420,7 +1547,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !admitted {
 			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusPingTooHigh, 0)
 		}
-		tok, jst, v := s.rooms.Join(c.member(), m.Sid)
+		tok, jst, v := s.rooms.Join(joiner, m.Sid)
 		return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
 
 	case wire.TypeRoomRejoin:
@@ -1447,6 +1574,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		}
 		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
 			s.clearSentCatalogs(c)
+			s.clearSentStages(c)
 		}
 		if left {
 			s.pushPresenceForRoomMembersExcept(prevMembers, n)
@@ -1469,6 +1597,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if st == rooms.StatusDone {
 			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
 			s.clearSentCatalogs(c)
+			s.clearSentStages(c)
 		}
 		if removed != 0 { // recorded even when nobody else is told (a solo room; R55)
 			memberXuids := make([]uint64, 0, 1+len(gone))
@@ -1496,10 +1625,29 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		st := s.rooms.Start(n, m.Sid)
+		var st uint8
 		var members []uint32
+		for attempt := 0; attempt < 4; attempt++ {
+			sid, _, curMembers, ok := s.rooms.MemberRoom(n)
+			if !ok || sid != m.Sid {
+				st = s.rooms.Start(n, m.Sid)
+				break
+			}
+			lists := s.memberStageLists(curMembers)
+			st = s.rooms.StartWithStages(n, m.Sid, lists)
+			if st != rooms.StatusDone {
+				break
+			}
+			_, _, after, ok := s.rooms.MemberRoom(n)
+			members = after
+			if !ok || slices.Equal(curMembers, after) {
+				break
+			}
+		}
 		if st == rooms.StatusDone {
-			_, _, members, _ = s.rooms.MemberRoom(n)
+			if len(members) == 0 {
+				_, _, members, _ = s.rooms.MemberRoom(n)
+			}
 			s.pushPresenceForRoomMembersExcept(members, n)
 		}
 		if !s.ack(c, f.Seq, st) {
@@ -1558,6 +1706,34 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		s.mu.Unlock()
 		if len(cat) > 0 || prevNonEmpty {
 			s.pushLiveCatalog(n, cat, rev)
+		}
+		return s.ack(c, f.Seq, rooms.StatusDone)
+
+	case wire.TypeStagesSet:
+		m, err := wire.UnmarshalStagesSet(f.Body)
+		if err != nil {
+			return s.ack(c, f.Seq, rooms.StatusRefused)
+		}
+		var stages []wire.StageEntry
+		if len(m.Stages) > 0 {
+			stages = slices.Clone(m.Stages)
+		}
+		s.mu.Lock()
+		p := s.players[n]
+		if p == nil || p.cur != c {
+			s.mu.Unlock()
+			return false
+		}
+		justSynced := !c.stagesSynced
+		c.stagesSynced = true
+		prevNonEmpty := len(p.stages) > 0
+		p.stages = stages
+		p.stagesRev++
+		rev := p.stagesRev
+		s.mu.Unlock()
+		broadcast := len(stages) > 0 || prevNonEmpty
+		if broadcast || justSynced {
+			s.pushLiveStages(c, n, stages, rev, broadcast, justSynced)
 		}
 		return s.ack(c, f.Seq, rooms.StatusDone)
 
@@ -1742,12 +1918,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.Start(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, false, false, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1759,16 +1936,18 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		unrankedAlpha := (m.Flags & wire.MatchStartFlagUnrankedAlpha) != 0
-		if unrankedAlpha && !s.rooms.IsAlpha152(m.Sid) {
+		unrankedStage := (m.Flags & wire.MatchStartFlagUnrankedStage) != 0
+		if (unrankedAlpha && !s.rooms.IsAlpha152(m.Sid)) || (unrankedStage && !s.roomEligibleForDoa2uStages(m.Sid)) {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.StartWithFlags(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, unrankedStage, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1796,6 +1975,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		m, err := wire.UnmarshalRoomBonusClaim(f.Body)
 		if !s.okBody(err) {
 			return false
+		}
+		if s.rooms.IsCrossplay(m.Sid) {
+			s.log.Count("room_bonus_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
 		}
 		set, err := s.matches.ClaimRoomBonus(m.Sid, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, s.st.MatchSnapshot)
 		if err != nil {
@@ -2165,10 +2348,96 @@ func (s *Server) pushLiveCatalog(sender uint32, cat []byte, rev uint64) {
 	}
 }
 
+// pushLiveStages pushes MEMBER_STAGES to every other stagesSynced connected
+// member of sender's live room after a mid-room STAGES_SET, and when
+// justSynced is true catches c up with every other member's current stage list
+// (including count=0 for peers who have not sent STAGES_SET).
+func (s *Server) pushLiveStages(c *conn, sender uint32, stages []wire.StageEntry, rev uint64, broadcast, justSynced bool) {
+	sid, token, _, ok := s.rooms.MemberRoom(sender)
+	if !ok {
+		return
+	}
+	var sb []byte
+	var err error
+	if broadcast {
+		sb, err = marshal(wire.MemberStages{Sid: sid, Number: sender, Stages: stages})
+		if err != nil {
+			s.log.Error("member stages", err)
+			return
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.players[sender]
+	if sp == nil || sp.stagesRev != rev {
+		return
+	}
+	ss := s.sent[sid]
+	if ss == nil || ss.removed || ss.snap == nil || ss.snap.Token != token {
+		return
+	}
+	senderPresent := false
+	for _, rm := range ss.snap.Members {
+		if rm.Number == sender {
+			senderPresent = true
+			break
+		}
+	}
+	if !senderPresent {
+		return
+	}
+	if broadcast {
+		key := sentCatalogKey{sender: sender, token: token}
+		for _, rm := range ss.snap.Members {
+			if rm.Number == sender {
+				continue
+			}
+			op := s.players[rm.Number]
+			if op == nil || op.cur == nil || !op.cur.stagesSynced {
+				continue
+			}
+			if sentRev, seen := op.cur.sentStages[key]; seen && sentRev == rev {
+				continue
+			}
+			if op.cur.enqueue(outItem{typ: wire.TypeMemberStages, body: sb}) {
+				op.cur.sentStages[key] = rev
+			}
+		}
+	}
+	if justSynced && sp.cur == c && c.stagesSynced {
+		for _, other := range ss.snap.Members {
+			if other.Number == sender {
+				continue
+			}
+			op := s.players[other.Number]
+			var otherStages []wire.StageEntry
+			var otherRev uint64
+			if op != nil {
+				otherStages = op.stages
+				otherRev = op.stagesRev
+			}
+			key := sentCatalogKey{sender: other.Number, token: token}
+			if sentRev, seen := c.sentStages[key]; seen && sentRev == otherRev {
+				continue
+			}
+			ob, mErr := marshal(wire.MemberStages{Sid: sid, Number: other.Number, Stages: otherStages})
+			if mErr != nil {
+				s.log.Error("member stages", mErr)
+				continue
+			}
+			if !c.enqueue(outItem{typ: wire.TypeMemberStages, body: ob}) {
+				break
+			}
+			c.sentStages[key] = otherRev
+		}
+	}
+}
+
 // queueMembersLocked builds MEMBERS from snap and queues it for every member
-// with a connection, enqueuing any unsent non-empty MEMBER_CATALOG frames
-// strictly before MEMBERS on each recipient's FIFO outQueue. s.mu is held;
-// the endpoint lookup takes the UDP side's lock and s.tmu (Ticket), never s.mu.
+// with a connection, enqueuing any unsent non-empty MEMBER_CATALOG frames and
+// (for stagesSynced recipients) any missing/stale MEMBER_STAGES frames strictly
+// before MEMBERS on each recipient's FIFO outQueue. s.mu is held; the endpoint
+// lookup takes the UDP side's lock and s.tmu (Ticket), never s.mu.
 func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 	if len(snap.Members) < 1 || len(snap.Members) > wire.MaxMembers {
 		s.log.Count("members_bad_count", 1)
@@ -2187,6 +2456,9 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 			flags |= wire.MemberFlagHost
 		}
 		flags |= (rm.ConnType << wire.MemberFlagConnShift) & wire.MemberFlagConnMask
+		if rm.Console {
+			flags |= wire.MemberFlagConsole
+		}
 		e := wire.Member{Number: rm.Number, Xuid: rm.Xuid, Name: rm.Name, Flags: flags}
 		if ep != nil {
 			if ap, ok := ep(rm.Number); ok && ap.Addr().Unmap().Is4() {
@@ -2201,6 +2473,7 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 		return nil
 	}
 	var catBodies map[uint32][]byte
+	var stageBodies map[uint32][]byte
 	var ws []waiter
 	for _, rm := range snap.Members {
 		p := s.players[rm.Number]
@@ -2215,6 +2488,17 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 			}
 			if _, ok := present[k.sender]; !ok {
 				delete(cur.sentCatalogs, k)
+			}
+		}
+		if cur.stagesSynced {
+			for k := range cur.sentStages {
+				if k.token != snap.Token {
+					delete(cur.sentStages, k)
+					continue
+				}
+				if _, ok := present[k.sender]; !ok {
+					delete(cur.sentStages, k)
+				}
 			}
 		}
 		ok := true
@@ -2250,6 +2534,44 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 		}
 		if !ok {
 			continue
+		}
+		if cur.stagesSynced {
+			for _, other := range snap.Members {
+				if other.Number == rm.Number {
+					continue
+				}
+				op := s.players[other.Number]
+				var otherStages []wire.StageEntry
+				var otherRev uint64
+				if op != nil {
+					otherStages = op.stages
+					otherRev = op.stagesRev
+				}
+				key := sentCatalogKey{sender: other.Number, token: snap.Token}
+				if sentRev, seen := cur.sentStages[key]; seen && sentRev == otherRev {
+					continue
+				}
+				sb, cached := stageBodies[other.Number]
+				if !cached {
+					sb, err = marshal(wire.MemberStages{Sid: snap.Sid, Number: other.Number, Stages: otherStages})
+					if err != nil {
+						s.log.Error("member stages", err)
+						continue
+					}
+					if stageBodies == nil {
+						stageBodies = make(map[uint32][]byte, len(snap.Members))
+					}
+					stageBodies[other.Number] = sb
+				}
+				if !cur.enqueue(outItem{typ: wire.TypeMemberStages, body: sb}) {
+					ok = false
+					break
+				}
+				cur.sentStages[key] = otherRev
+			}
+			if !ok {
+				continue
+			}
 		}
 		done := make(chan struct{})
 		if cur.enqueue(outItem{typ: wire.TypeMembers, body: b, done: done}) {
@@ -2317,6 +2639,11 @@ func (s *Server) onEvictedHosts(evicted []rooms.EvictedHost) {
 					delete(p.cur.sentCatalogs, k)
 				}
 			}
+			for k := range p.cur.sentStages {
+				if k.token == eh.Token {
+					delete(p.cur.sentStages, k)
+				}
+			}
 			b, err := marshal(wire.RoomGone{Sid: eh.Sid, Reason: rooms.ReasonExpired})
 			if err != nil {
 				s.log.Error("room gone", err)
@@ -2325,6 +2652,7 @@ func (s *Server) onEvictedHosts(evicted []rooms.EvictedHost) {
 			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
 		}()
 		s.pruneCatalogIfDisconnected(eh.Number)
+		s.pruneStagesIfDisconnected(eh.Number)
 	}
 }
 
@@ -2346,7 +2674,7 @@ func (s *Server) onGone(gs []rooms.Gone, notifyMatches bool) {
 		now := s.now()
 		for _, g := range gs {
 			p := s.players[g.Number]
-			if p != nil && p.cur == nil && len(p.catalog) > 0 {
+			if p != nil && p.cur == nil && (len(p.catalog) > 0 || len(p.stages) > 0) {
 				maybePrune = append(maybePrune, g.Number)
 			}
 			if !s.removedLocked(g.Sid, g.Version, now) {
@@ -2363,6 +2691,7 @@ func (s *Server) onGone(gs []rooms.Gone, notifyMatches bool) {
 				continue
 			}
 			clear(p.cur.sentCatalogs)
+			clear(p.cur.sentStages)
 			b, err := marshal(wire.RoomGone{Sid: g.Sid, Reason: g.Reason})
 			if err != nil {
 				s.log.Error("room gone", err)
@@ -2376,6 +2705,7 @@ func (s *Server) onGone(gs []rooms.Gone, notifyMatches bool) {
 	}
 	for _, num := range maybePrune {
 		s.pruneCatalogIfDisconnected(num)
+		s.pruneStagesIfDisconnected(num)
 	}
 }
 

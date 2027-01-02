@@ -1,0 +1,137 @@
+{
+ "stages_version": 6,
+ "doa4": {
+  "stage_AQU.tp": [
+   18253824,
+   "6ccf1c293b0b882915e80fd56888e5899952b254563dfe0f705b425523487ceb"
+  ]
+ },
+ "stages": {
+  "frozen_peaks": {
+   "motion.bin": [
+    40654,
+    "8416e133acae1dae25e739ae12230c8ea34e7f0b441a49f4dd3f0a034f136a1c"
+   ],
+   "sfx_crystal_shatter.wav": [
+    131344,
+    "a0f1530dcbd5ef2a9a8a3524c3f4c5f09736a0fa8a3d65b5c60f4a5b06570514"
+   ],
+   "sfx_gl_ice_scrape.wav": [
+    25134,
+    "d3190fc9348b68b3a223d6bdddea87d88ecb94684a389ab94b04126cc9cb208e"
+   ],
+   "sfx_gl_snow_impact.wav": [
+    51134,
+    "c7ff832f8edef91b30515b59df2defb573dfaa1ca246f2289a8c1df2d2fc36a4"
+   ],
+   "sfx_gl_snow_step1.wav": [
+    25134,
+    "66aefd9be2b568f8a741393b2fd8fd7b8d8023457d9e6802b6217aca3f495154"
+   ],
+   "sfx_gl_snow_step2.wav": [
+    19154,
+    "8d8d9dc1c7dc6c4bf75e698dc8b99bf0d35f8d7df7b594334d1cfe33545341e6"
+   ],
+   "sfx_gl_wind_blizzard.wav": [
+    401004,
+    "a07ae44022cd26f691eccdd097f3dbd508f72f599a3e33a6c92bf82f4b6345e3"
+   ],
+   "sfx_gl_wind_cave.wav": [
+    187484,
+    "8acfb19ec85963066e1ee11492f88c5e5a3a236b587138336cd3c97f48294cf0"
+   ],
+   "sfx_shard_bounce1.wav": [
+    72064,
+    "88ffb20b6e8075f70f077cebc02556bd3cb251de653f9aaca1d6bc62fd9f2490"
+   ],
+   "sfx_shard_bounce2.wav": [
+    25134,
+    "99575254f775093af887fd7a6a9e0b00a5623be1ac1c29637965bd1fff3d5752"
+   ],
+   "sfx_snowman_break.wav": [
+    113404,
+    "d30413f04ff1cd9eebadc675fa679da116fded63d58c793daad081c18be40159"
+   ],
+   "stage.tp": [
+    13598720,
+    "79bc178f55ce3ab53a7038431c8439726f48633880339a1b039f26f6d719faea"
+   ],
+   "stage_dat.bin": [
+    261816,
+    "b4191cfebcba08635d103e7a34611869c077f048f40c93f9382e390aa9c9ccae"
+   ]
+  },
+  "new_zack_island": {
+   "motion.bin": [
+    332,
+    "4d18a14270d9ace2c622d68969530a4c74a269da7b83c0b5a4e1c7c3bdb0203e"
+   ],
+   "sfx_bc_coco_bounce.wav": [
+    9404,
+    "35159ec12a4ad8499ab73549e4e0020e8b1335f4a61ba0c62b42c1d2418f2699"
+   ],
+   "sfx_bc_coco_kick.wav": [
+    13044,
+    "3b43bba9e5fc8c94bf31270020c123140f737ad64ae8bbe87809353f18e9e44c"
+   ],
+   "sfx_bc_gull1.wav": [
+    36054,
+    "9581e6d8d8ce179e37c737a5e05756b7b7097495cf0db6151be2ea7126659e1b"
+   ],
+   "sfx_bc_gull2.wav": [
+    39564,
+    "611c5b85dfaa4dcb7a30f230739b8ec920cbcc5b4a070a04d3709c513fd13f8b"
+   ],
+   "sfx_bc_palm_shake.wav": [
+    30724,
+    "d10bf1319bdda2f579656f64a1e7e2e6062261a9fdeb06795460666b629f8778"
+   ],
+   "sfx_bc_splash.wav": [
+    63614,
+    "2af879e388a41588fd8100cb8dcdafef782595fc5a080b9efc3f46af7da4ac64"
+   ],
+   "sfx_bc_surf_loop.wav": [
+    605324,
+    "984e6bc08e58b2635880d7dd37805b6922164e6b25d1e61130079766ecd57718"
+   ],
+   "sfx_bc_wave_swell.wav": [
+    117434,
+    "fd2706f1750bc5a661d9aa036a8ca5bb117b071e9719ee1e1d76d146d489d149"
+   ],
+   "stage.tp": [
+    10559488,
+    "a9457e0978f08faa04cc4408fce56c24ea9a207087ab58cba3dad77e97b8dc90"
+   ],
+   "stage_dat.bin": [
+    574008,
+    "0283e1e52a7a1ec3ee22d34fb205c49fc7c1004baa9921432b064b713ad6c06d"
+   ]
+  },
+  "aquarium": {
+   "motion.bin": [
+    68532,
+    "40886a8bef69f23b1bc9cd07ac7cbfd559a7a73b7604917abe0c8aa5ee8b7d0c"
+   ],
+   "sfx_sea_arch_hit.wav": [
+    47884,
+    "89aa2a865eee5431eb1b6a3bfc60c80704d3357561b9c16e52ba9a6acc95aaa0"
+   ],
+   "sfx_sea_chain_hit.wav": [
+    141484,
+    "e8aec7e6c4c63b18a00a12fe324826a96eaca92e249e5f9a539c61c302511a92"
+   ],
+   "sfx_sea_glass_hit.wav": [
+    31504,
+    "deda3500120d871ed9a0b73b172f3ececcfb38616c1092f978d37a8bf052d7e6"
+   ],
+   "stage.tp": [
+    13434880,
+    "9f0343d7004dc3870cf21f3496c9ba5abc7ef770d5c30d02fa3b3c3a8bba18f7"
+   ],
+   "stage_dat.bin": [
+    98816,
+    "4e00189a30d83a57feb5f7c71d4eb81f8388bb2a8f911986d02ba248eec2efa9"
+   ]
+  }
+ }
+}

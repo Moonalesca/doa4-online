@@ -238,6 +238,18 @@ func samples() []sample {
 			TeamA: []uint64{0x0009000000010203}, TeamB: []uint64{0x0009000000040506},
 			Flags: MatchStartFlagUnrankedAlpha,
 		}, decode: dec(UnmarshalMatchStartEx)},
+		{name: "stages_set", side: "tcp", typ: 101, msg: StagesSet{Stages: []StageEntry{
+			{Name: "aquarium", StagesVersion: 2, Fingerprint: a32(0x11)},
+			{Name: "frozen_peaks", StagesVersion: 3, Fingerprint: a32(0x41)},
+		}}, decode: dec(UnmarshalStagesSet)},
+		{name: "stages_set_empty", side: "tcp", typ: 101, msg: StagesSet{}, decode: dec(UnmarshalStagesSet)},
+		{name: "member_stages", side: "tcp", typ: 102, msg: MemberStages{
+			Sid: a8(0xE8), Number: 0x000102CC,
+			Stages: []StageEntry{
+				{Name: "aquarium", StagesVersion: 2, Fingerprint: a32(0x21)},
+				{Name: "frozen_peaks", StagesVersion: 3, Fingerprint: a32(0x51)},
+			},
+		}, decode: dec(UnmarshalMemberStages)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -338,6 +350,8 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"room_join_ping":       {TypeRoomJoinPing, 98},
 		"room_rejoin":          {TypeRoomRejoin, 99},
 		"match_start_ex":       {TypeMatchStartEx, 100},
+		"stages_set":           {TypeStagesSet, 101},
+		"member_stages":        {TypeMemberStages, 102},
 		"udp_hello0":        {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
 		"udp_pre_probe": {KindPreProbe, 9}, "udp_pre_pong": {KindPrePong, 10},
@@ -358,7 +372,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 63, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99, 100} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 63, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99, 100, 101, 102} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
@@ -694,7 +708,7 @@ func boundCases() []boundCase {
 		{"match_start_ex team_a 2/3", "team_a", ErrBound, MatchStartEx{TeamA: []uint64{1, 2}, TeamB: []uint64{3}}, MatchStartEx{TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}}, dec(UnmarshalMatchStartEx)},
 		{"match_start_ex team_b 1/0", "team_b", ErrBound, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2}}, MatchStartEx{TeamA: []uint64{1}, TeamB: nil}, dec(UnmarshalMatchStartEx)},
 		{"match_start_ex team_b 2/3", "team_b", ErrBound, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2, 3}}, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2, 3, 4}}, dec(UnmarshalMatchStartEx)},
-		{"match_start_ex flags 0x01/0x02", "flags", ErrValue, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: MatchStartFlagUnrankedAlpha}, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0x02}, dec(UnmarshalMatchStartEx)},
+		{"match_start_ex flags 0x03/0x04", "flags", ErrValue, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: MatchStartFlagsMask}, MatchStartEx{TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0x04}, dec(UnmarshalMatchStartEx)},
 	}
 }
 
@@ -1537,8 +1551,8 @@ func TestLobbyUxConstantsAndLayouts(t *testing.T) {
 	if ConnUnknown != 0 || ConnWired != 1 || ConnWifi != 2 {
 		t.Fatalf("Conn constants: unknown=%d wired=%d wifi=%d", ConnUnknown, ConnWired, ConnWifi)
 	}
-	if StatusPingTooHigh != 11 || StatusProbeRequired != 12 {
-		t.Fatalf("Status constants: ping_too_high=%d probe_required=%d", StatusPingTooHigh, StatusProbeRequired)
+	if StatusPingTooHigh != 11 || StatusProbeRequired != 12 || StatusDoa2uStagesRequired != 13 {
+		t.Fatalf("Status constants: ping_too_high=%d probe_required=%d doa2u_stages_required=%d", StatusPingTooHigh, StatusProbeRequired, StatusDoa2uStagesRequired)
 	}
 
 	// Member.Flags conn bits: 0x01 | (2 << 1) = 0x05.
@@ -1646,6 +1660,12 @@ func TestPromoPresentClaimAndMatchStartEx(t *testing.T) {
 	if MatchStartFlagUnrankedAlpha != 1<<0 {
 		t.Fatalf("MatchStartFlagUnrankedAlpha = %#x, want 0x01", MatchStartFlagUnrankedAlpha)
 	}
+	if MatchStartFlagUnrankedStage != 1<<1 {
+		t.Fatalf("MatchStartFlagUnrankedStage = %#x, want 0x02", MatchStartFlagUnrankedStage)
+	}
+	if MatchStartFlagsMask != 0x03 {
+		t.Fatalf("MatchStartFlagsMask = %#x, want 0x03", MatchStartFlagsMask)
+	}
 
 	// PromoItem with PromoFlagPresentPending (0x08) round-trips; unknown flag 0x10 rejected.
 	pPresent := Promos{
@@ -1703,13 +1723,15 @@ func TestPromoPresentClaimAndMatchStartEx(t *testing.T) {
 		}
 	}
 
-	// MatchStartEx: Flags=0 and Flags=MatchStartFlagUnrankedAlpha round-trip; arbitrary track/mode/rounds match MatchStart rules.
+	// MatchStartEx: Flags=0, UnrankedAlpha (0x01), UnrankedStage (0x02), and both (0x03) round-trip; arbitrary track/mode/rounds match MatchStart rules.
 	for _, tc := range []struct {
 		name string
 		msg  MatchStartEx
 	}{
 		{"flags_0", MatchStartEx{Sid: a8(1), MatchSeq: 10, Track: 1, Mode: 0, Rounds: 2, TeamA: []uint64{101}, TeamB: []uint64{202}, Flags: 0}},
 		{"flags_unranked_alpha", MatchStartEx{Sid: a8(2), MatchSeq: 11, Track: 0, Mode: 4, Rounds: 3, TeamA: []uint64{101, 102}, TeamB: []uint64{201, 202}, Flags: MatchStartFlagUnrankedAlpha}},
+		{"flags_unranked_stage", MatchStartEx{Sid: a8(4), MatchSeq: 13, Track: 0, Mode: 1, Rounds: 3, TeamA: []uint64{101}, TeamB: []uint64{201}, Flags: MatchStartFlagUnrankedStage}},
+		{"flags_unranked_both", MatchStartEx{Sid: a8(5), MatchSeq: 14, Track: 0, Mode: 1, Rounds: 3, TeamA: []uint64{101}, TeamB: []uint64{201}, Flags: MatchStartFlagUnrankedAlpha | MatchStartFlagUnrankedStage}},
 		{"enum_r6_any_u8", MatchStartEx{Sid: a8(3), MatchSeq: 12, Track: 200, Mode: 201, Rounds: 202, TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0}},
 	} {
 		b := tc.msg.Marshal()
@@ -1721,13 +1743,13 @@ func TestPromoPresentClaimAndMatchStartEx(t *testing.T) {
 			t.Fatalf("MatchStartEx %s trailing byte: got %v, want ErrTrailing", tc.name, err)
 		}
 	}
-	// Unknown flag 0x02 and invalid team sizes rejected.
+	// Unknown flags 0x04 / 0xFF and invalid team sizes rejected.
 	for _, bad := range []struct {
 		name string
 		msg  MatchStartEx
 		want error
 	}{
-		{"flag_0x02", MatchStartEx{Sid: a8(1), TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0x02}, ErrValue},
+		{"flag_0x04", MatchStartEx{Sid: a8(1), TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0x04}, ErrValue},
 		{"flag_0xff", MatchStartEx{Sid: a8(1), TeamA: []uint64{1}, TeamB: []uint64{2}, Flags: 0xFF}, ErrValue},
 		{"team_a_0", MatchStartEx{Sid: a8(1), TeamA: nil, TeamB: []uint64{2}}, ErrBound},
 		{"team_a_3", MatchStartEx{Sid: a8(1), TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}}, ErrBound},
@@ -1739,6 +1761,135 @@ func TestPromoPresentClaimAndMatchStartEx(t *testing.T) {
 		}
 		if p := marshalPanics(bad.msg); p == "" {
 			t.Fatalf("MatchStartEx %s Marshal did not panic", bad.name)
+		}
+	}
+}
+
+func TestStagesSetAndMemberStages(t *testing.T) {
+	if TypeStagesSet != 101 || TypeMemberStages != 102 {
+		t.Fatalf("stage frame types: stages_set=%d member_stages=%d", TypeStagesSet, TypeMemberStages)
+	}
+	if MaxStages != 32 || MaxStageName != 32 {
+		t.Fatalf("stage bounds: max_stages=%d max_stage_name=%d", MaxStages, MaxStageName)
+	}
+	if StatusDoa2uStagesRequired != 13 || RoomLookupStatusDoa2uStagesRequired != 5 {
+		t.Fatalf("stage refusal statuses: status=%d lookup_status=%d", StatusDoa2uStagesRequired, RoomLookupStatusDoa2uStagesRequired)
+	}
+	if MatchStartFlagUnrankedStage != 0x02 || MatchStartFlagsMask != 0x03 {
+		t.Fatalf("match start stage flags: unranked_stage=%#x mask=%#x", MatchStartFlagUnrankedStage, MatchStartFlagsMask)
+	}
+
+	// Exact byte layout for empty and 1-entry StagesSet.
+	if b := (StagesSet{}).Marshal(); !bytes.Equal(b, []byte{0x00}) {
+		t.Fatalf("empty StagesSet layout = %x, want 00", b)
+	} else if got, err := UnmarshalStagesSet(b); err != nil || got.Stages != nil {
+		t.Fatalf("empty StagesSet decode = %#v (%v), want nil Stages", got, err)
+	}
+	fp := a32(0x10)
+	one := StagesSet{Stages: []StageEntry{{Name: "aquarium", StagesVersion: 2, Fingerprint: fp}}}
+	wantOne := append([]byte{0x01, 0x08}, "aquarium"...)
+	wantOne = append(wantOne, 0x02, 0x00, 0x00, 0x00)
+	wantOne = append(wantOne, fp[:]...)
+	if b := one.Marshal(); !bytes.Equal(b, wantOne) {
+		t.Fatalf("1-entry StagesSet layout\n got  %x\n want %x", b, wantOne)
+	} else if got, err := UnmarshalStagesSet(b); err != nil || !reflect.DeepEqual(got, one) {
+		t.Fatalf("1-entry StagesSet decode = %#v (%v)", got, err)
+	}
+
+	// Exact byte layout for empty MemberStages.
+	msEmpty := MemberStages{Sid: a8(0x21), Number: 0x04030201}
+	wantMsEmpty := append(seqBytes(8, 0x21), 0x01, 0x02, 0x03, 0x04, 0x00)
+	if b := msEmpty.Marshal(); !bytes.Equal(b, wantMsEmpty) {
+		t.Fatalf("empty MemberStages layout\n got  %x\n want %x", b, wantMsEmpty)
+	} else if got, err := UnmarshalMemberStages(b); err != nil || !reflect.DeepEqual(got, msEmpty) || got.Stages != nil {
+		t.Fatalf("empty MemberStages decode = %#v (%v)", got, err)
+	}
+
+	// Round-trip 1 entry and MaxStages=32 sorted entries for both StagesSet and MemberStages.
+	entriesN := func(n int) []StageEntry {
+		out := make([]StageEntry, n)
+		for i := range out {
+			out[i] = StageEntry{
+				Name:          fmt.Sprintf("stage_%02d", i),
+				StagesVersion: uint32(i + 1),
+				Fingerprint:   a32(byte(i)),
+			}
+		}
+		return out
+	}
+	maxSS := StagesSet{Stages: entriesN(MaxStages)}
+	maxSSB := maxSS.Marshal()
+	if got, err := UnmarshalStagesSet(maxSSB); err != nil || !reflect.DeepEqual(got, maxSS) {
+		t.Fatalf("MaxStages StagesSet round-trip: %v", err)
+	}
+	maxMS := MemberStages{Sid: a8(0x31), Number: 0x0A0B0C0D, Stages: entriesN(MaxStages)}
+	maxMSB := maxMS.Marshal()
+	if got, err := UnmarshalMemberStages(maxMSB); err != nil || !reflect.DeepEqual(got, maxMS) {
+		t.Fatalf("MaxStages MemberStages round-trip: %v", err)
+	}
+
+	// Short input and trailing byte checks.
+	for _, tc := range []struct {
+		name   string
+		bytes  []byte
+		decode func([]byte) (any, error)
+	}{
+		{"stages_set_1", wantOne, dec(UnmarshalStagesSet)},
+		{"member_stages_empty", wantMsEmpty, dec(UnmarshalMemberStages)},
+		{"member_stages_1", (MemberStages{Sid: a8(0x41), Number: 7, Stages: one.Stages}).Marshal(), dec(UnmarshalMemberStages)},
+	} {
+		for n := 0; n < len(tc.bytes); n++ {
+			if _, err := tc.decode(tc.bytes[:n]); !errors.Is(err, ErrShort) {
+				t.Fatalf("%s short %d/%d: got %v, want ErrShort", tc.name, n, len(tc.bytes), err)
+			}
+		}
+		if _, err := tc.decode(append(append([]byte(nil), tc.bytes...), 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("%s trailing byte: got %v, want ErrTrailing", tc.name, err)
+		}
+	}
+
+	// Invalid cases rejected on both Marshal (panic) and Unmarshal (ErrBound/ErrValue).
+	badName := func(n string) []StageEntry { return []StageEntry{{Name: n, StagesVersion: 1, Fingerprint: fp}} }
+	maxName := strings.Repeat("a", MaxStageName)
+	if got, err := UnmarshalStagesSet((StagesSet{Stages: badName(maxName)}).Marshal()); err != nil || got.Stages[0].Name != maxName {
+		t.Fatalf("MaxStageName=%d failed: %#v %v", MaxStageName, got, err)
+	}
+	badCases := []struct {
+		name   string
+		stages []StageEntry
+		want   error
+	}{
+		{"count_33", entriesN(MaxStages + 1), ErrBound},
+		{"empty_name", badName(""), ErrBound},
+		{"name_33", badName(strings.Repeat("a", MaxStageName+1)), ErrBound},
+		{"name_upper", badName("Aquarium"), ErrValue},
+		{"name_dash", badName("a-b"), ErrValue},
+		{"name_dot", badName("a.b"), ErrValue},
+		{"name_space", badName("a b"), ErrValue},
+		{"unsorted", []StageEntry{
+			{Name: "frozen_peaks", StagesVersion: 1, Fingerprint: fp},
+			{Name: "aquarium", StagesVersion: 1, Fingerprint: fp},
+		}, ErrValue},
+		{"duplicate", []StageEntry{
+			{Name: "aquarium", StagesVersion: 1, Fingerprint: fp},
+			{Name: "aquarium", StagesVersion: 2, Fingerprint: fp},
+		}, ErrValue},
+		{"version_zero", []StageEntry{{Name: "aquarium", StagesVersion: 0, Fingerprint: fp}}, ErrValue},
+	}
+	for _, tc := range badCases {
+		ss := StagesSet{Stages: tc.stages}
+		if p := marshalPanics(ss); p == "" {
+			t.Fatalf("StagesSet %s Marshal did not panic", tc.name)
+		}
+		if _, err := UnmarshalStagesSet(encodeLax(ss)); !errors.Is(err, tc.want) {
+			t.Fatalf("StagesSet %s decode: got %v, want %v", tc.name, err, tc.want)
+		}
+		ms := MemberStages{Sid: a8(0x55), Number: 99, Stages: tc.stages}
+		if p := marshalPanics(ms); p == "" {
+			t.Fatalf("MemberStages %s Marshal did not panic", tc.name)
+		}
+		if _, err := UnmarshalMemberStages(encodeLax(ms)); !errors.Is(err, tc.want) {
+			t.Fatalf("MemberStages %s decode: got %v, want %v", tc.name, err, tc.want)
 		}
 	}
 }

@@ -35,6 +35,7 @@
 #include <thread>
 
 #include "doa4_gamefiles.h"
+#include "doa4_rename_noreplace.h"
 #include "doa4_suit_pack.h"
 #include "doa4_suits_manifest.h"
 #include "doa4_suits_picks.h"
@@ -254,22 +255,17 @@ bool RemoveCreated(const fs::path& dir, std::string* why = nullptr) {
 
 #if defined(_WIN32)
 bool IsBlocked(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED; }
-
-bool Rename(const fs::path& from, const fs::path& to, DWORD* err) {
-  if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
-  *err = GetLastError();
-  return false;
-}
 #else
 // An open file never blocks a rename on Linux; a busy mount point is the only passing obstacle.
 bool IsBlocked(DWORD e) { return e == EBUSY; }
+#endif
 
 bool Rename(const fs::path& from, const fs::path& to, DWORD* err) {  // never replaces, as MoveFileExW without flags
-  if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
-  *err = DWORD(errno);
+  uint32_t os_err = 0;
+  if (doa4::rename_noreplace::RenameNoReplace(from, to, &os_err)) return true;
+  *err = static_cast<DWORD>(os_err);
   return false;
 }
-#endif
 
 enum class RenameResult { kOk, kFailed, kCancelled };
 

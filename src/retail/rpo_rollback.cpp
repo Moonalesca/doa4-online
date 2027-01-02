@@ -11,21 +11,152 @@ bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b) {
   return std::memcmp(a.data(), b.data(), 4) == 0;
 }
 
-std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window) {
-  const uint8_t w = window > kMaxWindow ? kMaxWindow : window;
-  return {kRbCapMagic0, kRbCapMagic1, kRbCapTag, kRbCapVersion, w, 0u, 0u, 0u};
+namespace {
+
+void PutBe32(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>(v >> 24);
+  dst[1] = static_cast<uint8_t>(v >> 16);
+  dst[2] = static_cast<uint8_t>(v >> 8);
+  dst[3] = static_cast<uint8_t>(v);
 }
 
-bool IsRbCapPacket(std::span<const uint8_t> d) {
-  return d.size() >= 3 && d[0] == kRbCapMagic0 && d[1] == kRbCapMagic1 && d[2] == kRbCapTag;
+uint32_t LoadBe32(const uint8_t* src) {
+  return (static_cast<uint32_t>(src[0]) << 24) | (static_cast<uint32_t>(src[1]) << 16) |
+         (static_cast<uint32_t>(src[2]) << 8) | static_cast<uint32_t>(src[3]);
 }
 
-std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d) {
-  if (d.size() < kRbCapBytes || d.size() >= 21) return std::nullopt;
-  if (!IsRbCapPacket(d)) return std::nullopt;
-  if (d[3] != kRbCapVersion) return std::nullopt;
-  if (d[4] > kMaxWindow) return std::nullopt;
-  return d[4];
+void AppendSuggestionMetrics(std::string& out, uint64_t sent, uint64_t recv, uint64_t used, uint64_t hit,
+                             uint64_t miss, uint64_t late_diff) {
+  if (sent == 0 && recv == 0 && used == 0) return;
+  char sug[160];
+  std::snprintf(sug, sizeof sug, " sug=%llu/%llu/%llu(%llu/%llu,late=%llu)",
+                static_cast<unsigned long long>(sent), static_cast<unsigned long long>(recv),
+                static_cast<unsigned long long>(used), static_cast<unsigned long long>(hit),
+                static_cast<unsigned long long>(miss), static_cast<unsigned long long>(late_diff));
+  out += sug;
+}
+
+uint32_t EncodeStickOctant(int16_t x, int16_t y, int16_t dz, int16_t rad) {
+  const int32_t xi = x;
+  const int32_t yi = y;
+  const int32_t dzi = dz;
+  if (-dzi <= xi && xi <= dzi && -dzi <= yi && yi <= dzi) return 0u;
+  const int64_t x64 = xi;
+  const int64_t y64 = yi;
+  const int64_t r64 = rad;
+  if (y64 * y64 + x64 * x64 <= r64 * r64) return 0u;
+  if (yi == 0) return xi < 0 ? 0x04000000u : 0x08000000u;
+
+  const double d = -(static_cast<double>(xi) / static_cast<double>(yi));
+  uint32_t bits = 0u;
+  if (yi < 0) {
+    if (d <= 0.41421356237309503) {
+      if (d < -0.41421356237309503) bits = 0x04000000u;
+    } else {
+      bits = 0x08000000u;
+    }
+    if (d <= -2.414213562373095 || 2.414213562373095 <= d) return bits;
+    return bits | 0x02000000u;
+  }
+  if (d <= 0.41421356237309503) {
+    if (d < -0.41421356237309503) bits = 0x08000000u;
+  } else {
+    bits = 0x04000000u;
+  }
+  if (d <= -2.414213562373095 || 2.414213562373095 <= d) return bits;
+  return bits | 0x01000000u;
+}
+
+}  // namespace
+
+uint32_t EncodeDoa4PadButtons(const RawPadSnapshot& raw, const PadMgrConfig& cfg, const PadBitRemapTable& remap) {
+  uint32_t raw_word = static_cast<uint32_t>(raw.buttons);
+  const int16_t lt = static_cast<int16_t>(raw.lt);
+  const int16_t rt = static_cast<int16_t>(raw.rt);
+
+  if (cfg.octant_mode == 0) {
+    if (cfg.trig_dz < lt) raw_word |= 0x00010000u;
+    if (cfg.trig_dz < rt) raw_word |= 0x00020000u;
+
+    const int32_t ls_dz = cfg.ls_dz;
+    if (static_cast<int32_t>(raw.lx) < -ls_dz) {
+      raw_word |= 0x04000000u;
+    } else if (ls_dz < static_cast<int32_t>(raw.lx)) {
+      raw_word |= 0x08000000u;
+    }
+    if (static_cast<int32_t>(raw.ly) < -ls_dz) {
+      raw_word |= 0x02000000u;
+    } else if (ls_dz < static_cast<int32_t>(raw.ly)) {
+      raw_word |= 0x01000000u;
+    }
+
+    const int32_t rs_dz = cfg.rs_dz;
+    if (static_cast<int32_t>(raw.rx) < -rs_dz) {
+      raw_word |= 0x40000000u;
+    } else if (rs_dz < static_cast<int32_t>(raw.rx)) {
+      raw_word |= 0x80000000u;
+    }
+    if (static_cast<int32_t>(raw.ry) < -rs_dz) {
+      raw_word |= 0x20000000u;
+    } else if (rs_dz < static_cast<int32_t>(raw.ry)) {
+      raw_word |= 0x10000000u;
+    }
+  } else {
+    if (cfg.trig_dz < lt && cfg.lt_dz2 < lt) raw_word |= 0x00010000u;
+    if (cfg.trig_dz < rt && cfg.rt_dz2 < rt) raw_word |= 0x00020000u;
+    const uint32_t ls_bits = EncodeStickOctant(raw.lx, raw.ly, cfg.ls_dz, cfg.ls_rad);
+    const uint32_t rs_bits = EncodeStickOctant(raw.rx, raw.ry, cfg.rs_dz, cfg.rs_rad);
+    raw_word = ((rs_bits & 0x0FFFFFFFu) << 4) | ls_bits | raw_word;
+  }
+
+  uint32_t out = 0u;
+  for (const PadBitRemapPair& pair : remap) {
+    if ((raw_word & pair.in_mask) != 0u) out |= pair.out_mask;
+  }
+  return out;
+}
+
+uint16_t OppositeDpadMask(uint16_t buttons) {
+  uint16_t opp = 0u;
+  if ((buttons & 0x0001u) != 0u) opp |= 0x0002u;
+  if ((buttons & 0x0002u) != 0u) opp |= 0x0001u;
+  if ((buttons & 0x0004u) != 0u) opp |= 0x0008u;
+  if ((buttons & 0x0008u) != 0u) opp |= 0x0004u;
+  return opp;
+}
+
+void MidframeTapMirror::Reset(uint16_t initial_buttons) {
+  prev_ = initial_buttons;
+  latched_ = 0u;
+}
+
+uint16_t MidframeTapMirror::Step(uint16_t cur_buttons) {
+  const uint16_t newly_pressed = static_cast<uint16_t>(cur_buttons & static_cast<uint16_t>(~prev_));
+  const uint16_t keep_mask = static_cast<uint16_t>(~OppositeDpadMask(cur_buttons));
+  latched_ = static_cast<uint16_t>((latched_ & keep_mask) | newly_pressed);
+  prev_ = cur_buttons;
+  return static_cast<uint16_t>(cur_buttons | latched_);
+}
+
+void RelaySuggestionBudget::Reset() {
+  tokens_ = 3.0;
+  last_us_ = 0;
+  has_last_ = false;
+}
+
+bool RelaySuggestionBudget::Allow(int64_t now_us, size_t relay_target_count) {
+  if (relay_target_count != 1u) return false;
+  if (!has_last_) {
+    has_last_ = true;
+    last_us_ = now_us;
+  } else if (now_us > last_us_) {
+    const double dt_us = static_cast<double>(now_us - last_us_);
+    tokens_ = std::min(3.0, tokens_ + dt_us * 25.0 / 1000000.0);
+    last_us_ = now_us;
+  }
+  if (tokens_ < 1.0) return false;
+  tokens_ -= 1.0;
+  return true;
 }
 
 int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead) {
@@ -45,10 +176,29 @@ int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peer
   }
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  // Wide deadband (-0.75f, +2.50f) holds exact 16,667 us (60.000 Hz) so normal jitter and Tag multi-peer variance
-  // never drop the game clock below 60 FPS. Catch-up starts at -0.75f; gentle braking starts at +2.50f and caps at
-  // +500 us (17,167 us, >= 58.25 Hz) to prevent runaway drift into window stalls without dropping to 55 FPS.
+  // Synced peers sit inside (-0.45f, +0.80f) due to integer-frame quantization of max_remote_frame.
+  // - Behind (<= -0.75f): 16,000 us catch-up (~62.5 Hz).
+  // - Mildly behind (-0.75f, -0.45f]: gentle catch-up (16,367..16,617 us, ~60.2-61.1 Hz, never below 60 FPS) so a
+  //   1-frame round-transition hitch does not leave the match asymmetrically split for entire rounds.
+  // - Multi-peer Tag (peers.size() > 1): keep the wide +2.50f upper deadband so multi-peer variance never drops below
+  //   60 FPS; 1v1 adds an imperceptible micro-brake (+30..+125 us, >= 59.55 Hz) at [+0.65f, +2.50f) so a peer sitting
+  //   ~0.7-1.0 frame ahead of a 60 Hz-locked opponent still converges cleanly without mutual braking among synced peers
+  //   (since ahead_A + ahead_B ~ 0, both peers cannot simultaneously reach +0.65f).
   if (smoothed <= -0.75f) return 16000;
+  if (smoothed <= -0.45f) {
+    const int shave = std::clamp(static_cast<int>(std::lround((-0.45 - static_cast<double>(smoothed)) * 1000.0)), 50, 300);
+    return 16667 - shave;
+  }
+  if (peers.size() == 1) {
+    if (smoothed < 0.65f) return 16667;
+    if (smoothed < 2.50f) {
+      const int micro =
+          std::clamp(30 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 0.65) * 52.0)), 30, 125);
+      return 16667 + micro;
+    }
+    const int extra = std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
+    return 16667 + extra;
+  }
   if (smoothed < 2.50f) return 16667;
   const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
   return 16667 + extra;
@@ -58,6 +208,82 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead) {
   const PeerPaceSample sample{min_remote_max_frame, max_rtt_ms};
   return ComputeFramePaceUs(local_tick, std::span<const PeerPaceSample>(&sample, 1), delay, ema_ahead);
+}
+
+int ComputeSceneFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t scene_lead,
+                            float* ema_ahead) {
+  if (peers.empty() || ema_ahead == nullptr) return 0;
+  for (const PeerPaceSample& p : peers) {
+    if (p.max_remote_frame == 0) return 0;
+  }
+  for (const PeerPaceSample& p : peers) {
+    if (!p.rtt_ms.has_value()) return 16667;
+  }
+  float raw_ahead = -1e9f;
+  for (const PeerPaceSample& p : peers) {
+    const double est_remote_tick = static_cast<double>(p.max_remote_frame) - static_cast<double>(scene_lead);
+    const double one_way_frames = static_cast<double>(*p.rtt_ms) / 33.3333333333;
+    const float peer_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
+    if (peer_ahead > raw_ahead) raw_ahead = peer_ahead;
+  }
+  const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
+  *ema_ahead = smoothed;
+  // Wider (-1.25f, +1.25f) deadband than fight pacing so a +/-1 frame RoomSceneLead mismatch between builds or p90
+  // ping hysteresis stays locked at exact 60.000 Hz, while a 2+ frame round-reset hitch converges before FIGHT!.
+  if (smoothed <= -1.50f) return 16000;
+  if (smoothed <= -1.25f) {
+    const int shave = std::clamp(static_cast<int>(std::lround((-1.25 - static_cast<double>(smoothed)) * 1200.0)), 50, 300);
+    return 16667 - shave;
+  }
+  if (peers.size() == 1) {
+    if (smoothed < 1.25f) return 16667;
+    if (smoothed < 2.50f) {
+      const int micro =
+          std::clamp(30 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.25) * 76.0)), 30, 125);
+      return 16667 + micro;
+    }
+    const int extra =
+        std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
+    return 16667 + extra;
+  }
+  if (smoothed < 2.50f) return 16667;
+  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
+  return 16667 + extra;
+}
+
+void PaceLeadTracker::Reset() {
+  active_ = false;
+  last_lead_ = 0;
+  settle_ticks_ = 0;
+}
+
+bool PaceLeadTracker::Step(uint32_t pace_lead, uint32_t rtt_ms, float* ema_ahead) {
+  if (!active_) {
+    active_ = true;
+    last_lead_ = pace_lead;
+    settle_ticks_ = 0;
+    return false;
+  }
+  if (pace_lead != last_lead_) {
+    const uint32_t drain = last_lead_ > pace_lead ? (last_lead_ - pace_lead) : 0u;
+    const uint32_t one_way = (rtt_ms + 33u) / 33u;
+    settle_ticks_ = std::clamp<uint32_t>(drain + one_way + 1u, 2u, 16u);
+    last_lead_ = pace_lead;
+    if (ema_ahead) *ema_ahead = 0.0f;
+  }
+  if (settle_ticks_ > 0u) {
+    --settle_ticks_;
+    if (ema_ahead) *ema_ahead = 0.0f;
+    return true;
+  }
+  return false;
+}
+
+double CatchupVblankRateHz(int pace_us) {
+  if (pace_us <= 0 || pace_us >= 16667) return 0.0;
+  const double raw_hz = 1000000.0 / static_cast<double>(pace_us);
+  const double quantized = std::round(raw_hz * 4.0) / 4.0;
+  return std::clamp(quantized, 60.25, 62.5);
 }
 
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us) {
@@ -77,6 +303,17 @@ int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadl
   if (deadline > now_us + 25000) deadline = now_us + 25000;
   *next_deadline_us = deadline;
   return deadline > now_us ? (deadline - now_us) : 0;
+}
+
+MidframePollWindow ComputeMidframePollWindow(int64_t frame_wake_us, int64_t arm_now_us, int last_pace_us) {
+  const int64_t effective_pace_us = last_pace_us > 0 ? static_cast<int64_t>(last_pace_us) : 16667;
+  const int64_t anchor_us = (frame_wake_us > 0 && arm_now_us >= frame_wake_us) ? frame_wake_us : arm_now_us;
+  const int64_t next_frame_us = anchor_us + effective_pace_us;
+  if ((next_frame_us - arm_now_us) < 5000) return MidframePollWindow{false, 0, 0};
+  const int64_t span_us = std::clamp<int64_t>(effective_pace_us - 4500, 4000, 12500);
+  const int64_t window_end_us = anchor_us + span_us;
+  if (window_end_us <= arm_now_us + 1000) return MidframePollWindow{false, 0, 0};
+  return MidframePollWindow{true, anchor_us, window_end_us};
 }
 
 SendSpan LocalSendSpan(uint32_t next_tick, uint32_t match_delay, uint32_t lead, uint32_t sent_max_tick) {
@@ -140,7 +377,9 @@ std::string MeterLine(uint64_t match_id, uint32_t delay, uint8_t window, const M
                 static_cast<unsigned long long>(d.resim_frames), static_cast<unsigned long long>(d.pred_hits),
                 static_cast<unsigned long long>(d.pred_misses), static_cast<unsigned long long>(d.window_stalls),
                 static_cast<double>(ahead_ema), pace_us);
-  return std::string(buf);
+  std::string out(buf);
+  AppendSuggestionMetrics(out, d.sug_sent, d.sug_recv, d.sug_used, d.sug_hit, d.sug_miss, d.sug_late_diff);
+  return out;
 }
 
 std::string SummaryLine(const MatchSummary& s) {
@@ -158,7 +397,9 @@ std::string SummaryLine(const MatchSummary& s) {
                 static_cast<unsigned long long>(s.window_stalls), static_cast<unsigned long long>(s.load_refused),
                 load_avg, s.load_us_max, resim_avg_ms, resim_max_ms,
                 static_cast<unsigned long long>(s.proactive_resends));
-  return std::string(buf);
+  std::string out(buf);
+  AppendSuggestionMetrics(out, s.sug_sent, s.sug_recv, s.sug_used, s.sug_hit, s.sug_miss, s.sug_late_diff);
+  return out;
 }
 
 void RollbackEngine::Reset() {
@@ -290,13 +531,17 @@ bool RollbackEngine::GetLocalInput(uint32_t tick, InputBytes* out) const {
   return true;
 }
 
-void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes) {
+void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes,
+                                   int64_t now_us) {
   if (!active_ || match_id != match_id_) return;
   const int idx = FindParticipant(sender_xuid);
   if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
 
   Participant& p = participants_[static_cast<size_t>(idx)];
-  if (tick > p.max_remote_frame) p.max_remote_frame = tick;
+  if (tick > p.max_remote_frame) {
+    p.max_remote_frame = tick;
+    if (now_us > 0) p.last_remote_advance_us = now_us;
+  }
 
   Slot& s = p.ring[tick & kHistoryMask];
   if (s.has_real && s.real_tick >= tick) return;  // already received, or a packet so late that its slot holds a newer tick
@@ -312,7 +557,8 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
 
   if (s.has_used && s.used_tick == tick && s.used_predicted) {
     s.used_predicted = false;
-    if (InputsEqualForRollback(s.used_bytes, bytes)) {
+    const bool hit = InputsEqualForRollback(s.used_bytes, bytes);
+    if (hit) {
       ++summary_.pred_hits;
       ++meter_.pred_hits;
     } else {
@@ -323,8 +569,55 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
         earliest_mispred_tick_ = tick;
       }
     }
+    if (s.used_from_sug) {
+      s.used_from_sug = false;
+      if (hit) {
+        ++summary_.sug_hit;
+        ++meter_.sug_hit;
+      } else {
+        ++summary_.sug_miss;
+        ++meter_.sug_miss;
+      }
+    }
   }
   AdvanceConfirmedTick();
+}
+
+void RollbackEngine::NoteSuggestionsSent(uint32_t count) {
+  if (!active_) return;
+  summary_.sug_sent += count;
+  meter_.sug_sent += count;
+}
+
+void RollbackEngine::OnRemoteSuggestion(uint32_t match_key, uint64_t sender_xuid, uint32_t tick, uint32_t pad_buttons,
+                                        uint8_t seq) {
+  if (!active_ || match_key != SuggestionMatchKey(match_id_) || seq == 0u) return;
+  const int idx = FindParticipant(sender_xuid);
+  if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
+
+  Participant& p = participants_[static_cast<size_t>(idx)];
+  if (tick <= confirmed_tick_) return;
+  if (p.has_last_confirmed && tick <= p.last_confirmed_tick) return;
+  if ((tick - confirmed_tick_) > kHistoryTicks / 2u) return;
+
+  Slot& s = p.ring[tick & kHistoryMask];
+  if (s.has_real && s.real_tick == tick) return;
+  if (s.has_sug && s.sug_tick == tick && seq <= s.sug_seq) return;
+
+  s.has_sug = true;
+  s.sug_tick = tick;
+  s.sug_seq = seq;
+  s.sug_buttons = pad_buttons;
+
+  ++summary_.sug_recv;
+  ++meter_.sug_recv;
+
+  if (s.has_used && s.used_tick == tick && s.used_predicted) {
+    if (pad_buttons != LoadBe32(s.used_bytes.data())) {
+      ++summary_.sug_late_diff;
+      ++meter_.sug_late_diff;
+    }
+  }
 }
 
 void RollbackEngine::AdvanceConfirmedTick() {
@@ -371,6 +664,7 @@ void RollbackEngine::BeginResim(const RollbackPlan& plan) {
       if (s.has_used && s.used_tick == t) {
         s.has_used = false;
         s.used_predicted = false;
+        s.used_from_sug = false;
       }
     }
   }
@@ -474,6 +768,7 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_tick = tick;
       s.used_bytes = s.real_bytes;
       s.used_predicted = false;
+      s.used_from_sug = false;
     } else if (i == local_index_) {
       // Early startup ticks (tick <= delay) before first local send carry neutral bytes.
       out_inputs[i] = InputBytes{};
@@ -481,14 +776,47 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_tick = tick;
       s.used_bytes = out_inputs[i];
       s.used_predicted = false;
+      s.used_from_sug = false;
     } else {
-      // Predict from the latest confirmed real input for this remote participant (or neutral if none yet).
-      const InputBytes pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+      // Predict from exact-tick suggestion, newest earlier unconfirmed suggestion in the ring
+      // (scanning backwards so an out-of-order suggestion for tick+1 never hides tick-1), or latest
+      // confirmed real input.
+      InputBytes pred{};
+      bool from_sug = false;
+      if (s.has_sug && s.sug_tick == tick) {
+        PutBe32(pred.data(), s.sug_buttons);
+        from_sug = true;
+      } else {
+        const uint32_t floor_tick =
+            p.has_last_confirmed ? std::max(p.last_confirmed_tick, confirmed_tick_) : confirmed_tick_;
+        if (tick > floor_tick + 1u) {
+          const uint32_t max_back = std::min<uint32_t>(tick - floor_tick, kHistoryTicks);
+          for (uint32_t back = 1u; back < max_back; ++back) {
+            const uint32_t cand_tick = tick - back;
+            const Slot& cs = p.ring[cand_tick & kHistoryMask];
+            if (cs.has_sug && cs.sug_tick == cand_tick) {
+              PutBe32(pred.data(), cs.sug_buttons);
+              from_sug = true;
+              break;
+            }
+          }
+        }
+        if (!from_sug) {
+          pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+        }
+      }
       out_inputs[i] = pred;
       s.has_used = true;
       s.used_tick = tick;
       s.used_bytes = pred;
       s.used_predicted = true;
+      s.used_from_sug = from_sug;
+      if (from_sug && !(s.sug_used_counted && s.sug_used_counted_tick == tick)) {
+        s.sug_used_counted = true;
+        s.sug_used_counted_tick = tick;
+        ++summary_.sug_used;
+        ++meter_.sug_used;
+      }
       used_pred = true;
     }
   }
@@ -521,6 +849,7 @@ void RollbackEngine::ClearPredictedMarkers() {
   for (uint32_t i = 0; i < member_count_; ++i) {
     for (Slot& s : participants_[i].ring) {
       s.used_predicted = false;
+      s.used_from_sug = false;
     }
   }
 }
@@ -553,8 +882,11 @@ void RollbackEngine::ClearRoundFallback() {
 
 bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us,
                                           int64_t cooldown_us, uint32_t* out_participant_idx, uint32_t* out_tick,
-                                          uint32_t stall_min_age_ticks) {
+                                          uint32_t stall_min_age_ticks, int64_t trailing_quiet_us) {
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return false;
+  // At the rollback window edge, yield to CollectMissingTicksForStall (OnMatchStepPre) so it issues a
+  // multi-tick both-paths burst instead of OnFrameHead sending a single-tick single-path request first.
+  if (window_ > 0 && (current_tick - confirmed_tick_) >= window_) return false;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
   if (current_tick < first_unconfirmed + min_age_ticks) return false;
   const uint32_t effective_stall_age = stall_min_age_ticks > min_age_ticks ? stall_min_age_ticks : min_age_ticks;
@@ -571,6 +903,10 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
       const bool is_gap = p.max_remote_frame > t;
       const uint32_t req_age = is_gap ? min_age_ticks : effective_stall_age;
       if (current_tick < t + req_age) break;
+      if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+          (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+        break;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+      }
       if (p.last_resend_tick == t && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
         break;  // already requested this participant's earliest missing tick recently
       }
@@ -586,7 +922,8 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
 }
 
 size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
-                                                   std::span<StallResendReq> out, bool* out_any_gap) {
+                                                   std::span<StallResendReq> out, bool* out_any_gap,
+                                                   int64_t trailing_quiet_us) {
   if (out_any_gap) *out_any_gap = false;
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_ || out.empty()) return 0;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
@@ -604,8 +941,14 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       }
     }
     if (earliest_missing == 0) continue;
-    if (out_any_gap && p.max_remote_frame > earliest_missing) *out_any_gap = true;
-    if (p.last_resend_tick == earliest_missing && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
+    const bool is_gap = p.max_remote_frame > earliest_missing;
+    if (out_any_gap && is_gap) *out_any_gap = true;
+    if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+        (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+      continue;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+    }
+    if (p.last_stall_resend_tick == earliest_missing && p.last_stall_resend_us > 0 &&
+        (now_us - p.last_stall_resend_us) < cooldown_us) {
       continue;
     }
     size_t peer_emitted = 0;
@@ -617,8 +960,8 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       ++peer_emitted;
     }
     if (peer_emitted > 0) {
-      p.last_resend_tick = earliest_missing;
-      p.last_resend_us = now_us;
+      p.last_stall_resend_tick = earliest_missing;
+      p.last_stall_resend_us = now_us;
     }
   }
   return count;

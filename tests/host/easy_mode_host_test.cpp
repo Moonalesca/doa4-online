@@ -469,6 +469,61 @@ void TestScopedUnlockBypass() {
   }
 }
 
+void TestBlockTimeAttackAndSurvivalAchievementsOnEasy() {
+  using namespace doa4::easy_mode;
+  FakeGuest fg;
+  const auto guest = fg.Bytes();
+
+  // Offline Easy (online == 0, diff == 0):
+  // - Block Time Attack Single/Tag Bronze/Silver/Gold (0x09..0x0E)
+  // - Block Survival Single/Tag Bronze/Silver/Gold/100 Wins (0x0F..0x16)
+  // - Allow Story clears (0x06/0x07), All Costumes (0x08), Collect All Survival Items (0x17),
+  //   character unlocks (0x1A..0x1F), playtime (0x20..0x22), online (0x23..0x34), and all others.
+  fg.SeedBe32(kOnlineFlagAddr, 0);
+  fg.mem[kMatchRuleDiffAddr] = 0;
+  for (uint32_t id = 0; id <= 0x3Fu; ++id) {
+    const bool expected_blocked = (id >= 0x09u && id <= 0x16u);
+    CHECK(IsTimeAttackOrSurvivalMedalAchievement(id) == expected_blocked);
+    CHECK(ShouldBlockAchievementOnEasy(guest, id) == expected_blocked);
+  }
+  // Explicit spot-checks on critical IDs.
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x06u));  // Story cleared (1 char)
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x07u));  // Story cleared (all chars)
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x08u));  // All costumes unlocked
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x09u));   // Time Attack Single Bronze
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Au));   // Time Attack Single Silver
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Bu));   // Time Attack Single Gold
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Cu));   // Time Attack Tag Bronze
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Du));   // Time Attack Tag Silver
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Eu));   // Time Attack Tag Gold
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x0Fu));   // Survival Single Bronze (20)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x10u));   // Survival Single Silver (50)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x11u));   // Survival Single Gold (80)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x12u));   // Survival Single 100 Wins
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x13u));   // Survival Tag Bronze (20)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x14u));   // Survival Tag Silver (50)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x15u));   // Survival Tag Gold (80)
+  CHECK(ShouldBlockAchievementOnEasy(guest, 0x16u));   // Survival Tag 100 Wins
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x17u));  // Survival Collect All Items (ALLOWED)
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x1Au));  // Ein unlock
+  CHECK(!ShouldBlockAchievementOnEasy(guest, 0x1Fu));  // Tengu unlock
+
+  // Normal (1), Hard (2), Very Hard (3): never block any achievement.
+  for (uint8_t diff = 1; diff <= 3; ++diff) {
+    fg.mem[kMatchRuleDiffAddr] = diff;
+    for (uint32_t id = 0; id <= 0x3Fu; ++id) {
+      CHECK(!ShouldBlockAchievementOnEasy(guest, id));
+    }
+  }
+
+  // Online active: never block even if match-rule difficulty byte is 0.
+  fg.SeedBe32(kOnlineFlagAddr, 1);
+  fg.mem[kMatchRuleDiffAddr] = 0;
+  for (uint32_t id = 0; id <= 0x3Fu; ++id) {
+    CHECK(!ShouldBlockAchievementOnEasy(guest, id));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +533,7 @@ int main() {
   TestTeamBattleClamp();
   TestRecordEasyClearFlag();
   TestScopedUnlockBypass();
+  TestBlockTimeAttackAndSurvivalAchievementsOnEasy();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

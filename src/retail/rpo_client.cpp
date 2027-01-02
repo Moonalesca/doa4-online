@@ -273,6 +273,7 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeRoomEnd: return wire::DecodeRoomEnd(b).has_value();
     case wire::kTypeRoomHeartbeat: return wire::DecodeRoomHeartbeat(b).has_value();
     case wire::kTypeCatalogSet: return wire::DecodeCatalogSet(b).has_value();
+    case wire::kTypeStagesSet: return wire::DecodeStagesSet(b).has_value();
     case wire::kTypeRoomClaim: return wire::DecodeRoomClaim(b).has_value();
     case wire::kTypeStatsWrite: return wire::DecodeStatsWrite(b).has_value();
     case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
@@ -446,6 +447,20 @@ SignIn Client::Start(const ClientConfig& config, const Identity& identity, Log l
       has_local_catalog_ = true;
     }
   }
+  if (wire::Encode(wire::StagesSet{cfg_.initial_stages}).empty()) {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.encode_failures;
+    }
+    Say("error: initial stages invalid: ignored");
+    cfg_.initial_stages.clear();
+  } else if (!cfg_.initial_stages.empty()) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!has_local_stages_) {
+      local_stages_ = cfg_.initial_stages;
+      has_local_stages_ = true;
+    }
+  }
   if (cfg_.host.empty()) {
     Say("no built-in server: this start is offline");
     return SignIn{};
@@ -606,6 +621,24 @@ void Client::SetLocalCatalog(std::vector<uint8_t> bytes) {
   has_local_catalog_ = true;
   if (link_ == Link::kUp && !stop_ && !wire_body.empty()) {
     out_.push_back({0, 0, wire::kTypeCatalogSet, std::move(wire_body)});
+  }
+}
+
+void Client::SetLocalStages(std::vector<wire::StageEntry> stages) {
+  std::vector<uint8_t> wire_body = wire::Encode(wire::StagesSet{stages});
+  if (wire_body.empty()) {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.encode_failures;
+    }
+    Say("error: local stages invalid: ignored");
+    return;
+  }
+  std::lock_guard<std::mutex> l(mu_);
+  local_stages_ = std::move(stages);
+  has_local_stages_ = true;
+  if (link_ == Link::kUp && !stop_) {
+    out_.push_back({0, 0, wire::kTypeStagesSet, std::move(wire_body)});
   }
 }
 
@@ -869,6 +902,15 @@ bool Client::TakeMemberCatalog(wire::MemberCatalog* out) {
   return true;
 }
 
+bool Client::TakeMemberStages(wire::MemberStages* out) {
+  if (!out) return false;
+  std::lock_guard<std::mutex> l(mu_);
+  if (member_stages_.empty()) return false;
+  *out = std::move(member_stages_.front());
+  member_stages_.pop_front();
+  return true;
+}
+
 bool Client::TakeRoomGone(wire::RoomGone* out) {
   std::lock_guard<std::mutex> l(mu_);
   if (gone_.empty()) return false;
@@ -981,6 +1023,10 @@ void Client::QueueAutoRequestsLocked() {
   if (has_local_catalog_) {
     std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
     if (!wire_body.empty()) out_.push_back({0, 0, wire::kTypeCatalogSet, std::move(wire_body)});
+  }
+  {
+    std::vector<uint8_t> st_body = wire::Encode(wire::StagesSet{local_stages_});
+    if (!st_body.empty()) out_.push_back({0, 0, wire::kTypeStagesSet, std::move(st_body)});
   }
   out_.push_back({0, 0, wire::kTypePromoList, {}});
   out_.push_back({0, 0, wire::kTypeEconomyGet, {}});
@@ -1274,6 +1320,14 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       std::lock_guard<std::mutex> l(mu_);
       member_catalogs_.push_back(std::move(*mc));
       if (member_catalogs_.size() > kMaxCatalogPushes) member_catalogs_.pop_front(), ++counters_.push_drops;
+      return true;
+    }
+    case wire::kTypeMemberStages: {
+      auto ms = wire::DecodeMemberStages(body);
+      if (!ms) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      member_stages_.push_back(std::move(*ms));
+      if (member_stages_.size() > kMaxStagesPushes) member_stages_.pop_front(), ++counters_.push_drops;
       return true;
     }
     case wire::kTypeRoomGone: {

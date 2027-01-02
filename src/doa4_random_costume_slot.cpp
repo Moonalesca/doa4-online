@@ -86,6 +86,9 @@ PartsPolicy PolicyFromOutfit(const library::Outfit& outfit) {
     return PartsPolicy{PartsKind::kNone, 1, u, 0};
   }
   const uint8_t rows = static_cast<uint8_t>(std::min<size_t>(outfit.parts.size(), size_t(library::kMaxRows)));
+  if (outfit.colour_rows) {
+    return PartsPolicy{PartsKind::kColor, rows, u, 0};
+  }
   if (outfit.character == library::kLeon) {
     for (size_t i = 0; i < rows; ++i) {
       const library::PartRef& p = outfit.parts[i];
@@ -106,11 +109,15 @@ PartsPolicy PolicyFromOutfit(const library::Outfit& outfit) {
   return PartsPolicy{PartsKind::kHairstyle, rows, u, 0};
 }
 
-PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row) {
+PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row,
+                                         bool is_color_rows) {
   const uint8_t u = static_cast<uint8_t>(std::clamp<int>(underwear, 1, library::kMaxUnderwear));
   const uint8_t r = static_cast<uint8_t>(std::clamp<int>(rows, 1, library::kMaxRows));
   if (r <= 1) {
     return PartsPolicy{PartsKind::kNone, 1, u, 0};
+  }
+  if (is_color_rows) {
+    return PartsPolicy{PartsKind::kColor, r, u, 0};
   }
   if (character == static_cast<uint8_t>(library::kLeon)) {
     return PartsPolicy{PartsKind::kAccessory, r, u, default_row < r ? default_row : uint8_t(0)};
@@ -174,23 +181,64 @@ RetailHairstyles RetailHairstyleVariants(uint8_t character, uint8_t costume, uin
   return single;
 }
 
+RetailHairstyles RetailRandomVariants(uint8_t character, uint8_t costume, uint8_t var_count) {
+  RetailHairstyles single;
+  single.variants[0] = 0;
+  single.count = 1;
+  if (var_count <= 1) return single;
+
+  if (character == 5 && costume < 7) {
+    static constexpr std::array<uint8_t, 4> kKasumi{0, 1, 2, 3};
+    return FilterVariants(kKasumi, var_count);
+  }
+  if (character == 12 && costume < 7) {
+    if (costume == 0 || costume == 1 || costume == 3 || costume == 4) {
+      static constexpr std::array<uint8_t, 9> kLeiFull{0, 1, 2, 4, 5, 6, 7, 8, 9};
+      return FilterVariants(kLeiFull, var_count);
+    }
+    static constexpr std::array<uint8_t, 2> kLeiTwo{0, 1};
+    return FilterVariants(kLeiTwo, var_count);
+  }
+  if (character == 15 && costume < 5) {
+    static constexpr std::array<uint8_t, 4> kLisa{0, 1, 2, 3};
+    return FilterVariants(kLisa, var_count);
+  }
+  if (character == 21 && costume == 7) {
+    static constexpr std::array<uint8_t, 4> kHitomi{0, 1, 2, 3};
+    return FilterVariants(kHitomi, var_count);
+  }
+  return single;
+}
+
 RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<CostumeMeta(uint8_t)>& lookup_meta,
                                        const std::function<uint32_t()>& draw31) {
   uint8_t costume = 0;
   if (!in.allowed_costumes.empty()) {
     const uint32_t pool = static_cast<uint32_t>(std::min<size_t>(in.allowed_costumes.size(), kMaxRealCostumes));
-    uint32_t pick = random_costume::UniformBelow(pool, draw31);
-    costume = in.allowed_costumes[pick];
-    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1u) {
-      costume = in.allowed_costumes[(pick + 1u) % pool];
+    uint32_t avoid_idx = ~uint32_t(0);
+    if (in.avoid_costume && pool > 1u) {
+      for (uint32_t i = 0u; i < pool; ++i) {
+        if (in.allowed_costumes[i] == *in.avoid_costume) {
+          avoid_idx = i;
+          break;
+        }
+      }
     }
+    const uint32_t pick = random_costume::PickWeightedIndex(
+        in.character, pool,
+        [&](uint32_t i) { return in.is_doax2 && in.is_doax2(in.allowed_costumes[i]); },
+        draw31, avoid_idx);
+    costume = in.allowed_costumes[pick];
   } else {
     if (in.actual_count == 0) return RollResult{0, 0};
     const uint32_t pool = std::min(in.actual_count, kMaxRealCostumes);
-    costume = static_cast<uint8_t>(random_costume::UniformBelow(pool, draw31));
-    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1) {
-      costume = static_cast<uint8_t>((uint32_t(costume) + 1u) % pool);
-    }
+    const uint32_t avoid_idx =
+        (in.avoid_costume && pool > 1u && *in.avoid_costume < pool) ? uint32_t(*in.avoid_costume) : ~uint32_t(0);
+    const uint32_t pick = random_costume::PickWeightedIndex(
+        in.character, pool,
+        [&](uint32_t i) { return in.is_doax2 && in.is_doax2(uint8_t(i)); },
+        draw31, avoid_idx);
+    costume = static_cast<uint8_t>(pick);
   }
 
   const CostumeMeta meta = lookup_meta ? lookup_meta(costume) : CostumeMeta{};
@@ -201,15 +249,18 @@ RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<
     const uint8_t u_count = p.underwear >= 1 ? p.underwear : uint8_t(1);
     const uint8_t r_count = p.rows >= 1 ? p.rows : uint8_t(1);
     const uint8_t u = in.underwear_button < u_count ? in.underwear_button : uint8_t(0);
-    uint8_t row = 0;
-    if (r_count > 1 && p.kind == PartsKind::kHairstyle) {
-      row = static_cast<uint8_t>(random_costume::UniformBelow(r_count, draw31));
-    } else {
-      row = p.default_row < r_count ? p.default_row : uint8_t(0);
-    }
+    const bool roll_row =
+        r_count > 1 && (p.kind == PartsKind::kColor ||
+                        (in.random_accessories_and_hair &&
+                         (p.kind == PartsKind::kHairstyle || p.kind == PartsKind::kAccessory)));
+    const uint8_t row = roll_row ? static_cast<uint8_t>(random_costume::UniformBelow(r_count, draw31))
+                                 : (p.default_row < r_count ? p.default_row : uint8_t(0));
     variant = static_cast<uint8_t>(uint32_t(row) * uint32_t(u_count) + uint32_t(u));
-  } else if (costume < in.retail_max) {
-    const RetailHairstyles hs = RetailHairstyleVariants(in.character, costume, meta.retail_var_count);
+  } else if (costume < in.retail_max && in.random_accessories_and_hair) {
+    const RetailHairstyles hs =
+        (meta.distinct_retail_variants && meta.distinct_retail_variants->count > 0)
+            ? *meta.distinct_retail_variants
+            : RetailRandomVariants(in.character, costume, meta.retail_var_count);
     if (hs.count > 1) {
       const uint32_t pick = random_costume::UniformBelow(hs.count, draw31);
       variant = hs.variants[pick];
@@ -219,11 +270,39 @@ RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<
   return RollResult{costume, variant};
 }
 
-uint8_t RollRandomCharacterVariant(const std::optional<PartsPolicy>& policy, const std::function<uint32_t()>& draw31) {
-  if (!policy || policy->rows <= 1 || policy->kind != PartsKind::kHairstyle) return 0;
-  const uint8_t u_count = policy->underwear >= 1 ? policy->underwear : uint8_t(1);
-  const uint32_t row = random_costume::UniformBelow(policy->rows, draw31);
-  return static_cast<uint8_t>(row * uint32_t(u_count));
+uint8_t RollRandomCharacterVariant(uint8_t character, uint8_t costume, uint8_t retail_max, const CostumeMeta& meta,
+                                   bool random_accessories_and_hair, const std::function<uint32_t()>& draw31) {
+  if (meta.doa2u.has_value()) {
+    const PartsPolicy& p = *meta.doa2u;
+    const uint8_t u_count = p.underwear >= 1 ? p.underwear : uint8_t(1);
+    const uint8_t r_count = p.rows >= 1 ? p.rows : uint8_t(1);
+    const bool roll_row =
+        r_count > 1 && (p.kind == PartsKind::kColor ||
+                        (random_accessories_and_hair &&
+                         (p.kind == PartsKind::kHairstyle || p.kind == PartsKind::kAccessory)));
+    const uint8_t row = roll_row ? static_cast<uint8_t>(random_costume::UniformBelow(r_count, draw31))
+                                 : (p.default_row < r_count ? p.default_row : uint8_t(0));
+    return static_cast<uint8_t>(uint32_t(row) * uint32_t(u_count));
+  }
+  if (costume < retail_max && random_accessories_and_hair) {
+    const RetailHairstyles hs =
+        (meta.distinct_retail_variants && meta.distinct_retail_variants->count > 0)
+            ? *meta.distinct_retail_variants
+            : RetailRandomVariants(character, costume, meta.retail_var_count);
+    if (hs.count > 1) {
+      const uint32_t pick = random_costume::UniformBelow(hs.count, draw31);
+      return hs.variants[pick];
+    }
+  }
+  return 0u;
+}
+
+uint8_t RollRandomCharacterVariant(const std::optional<PartsPolicy>& policy, const std::function<uint32_t()>& draw31,
+                                   bool random_accessories_and_hair) {
+  if (!policy) return 0u;
+  CostumeMeta meta;
+  meta.doa2u = policy;
+  return RollRandomCharacterVariant(0u, 0u, 0u, meta, random_accessories_and_hair, draw31);
 }
 
 bool IsRandomCharacterLookupSite(uint32_t lr) { return lr == 0x82523604u; }
@@ -297,6 +376,8 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     in.underwear_button = s.variant;
     in.avoid_costume = avoid;
     in.allowed_costumes = info.allowed_costumes;
+    in.random_accessories_and_hair = info.random_accessories_and_hair;
+    in.is_doax2 = info.is_doax2;
     const RollResult rolled = RollRandomCostumeAndVariant(in, info.lookup_meta, draw31);
     taken.push_back({s.team, s.character, rolled.costume});
     out[idx] = {s.team, s.idx, s.variant, rolled.costume, rolled.variant};

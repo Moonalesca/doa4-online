@@ -15,6 +15,7 @@ REX_EXTERN(__imp__sub_823F6678);
 REX_EXTERN(__imp__sub_82407FB8);
 REX_EXTERN(__imp__sub_82408198);
 REX_EXTERN(__imp__sub_824083F0);
+REX_EXTERN(__imp__sub_82408F60);
 }
 
 namespace {
@@ -63,4 +64,17 @@ REX_HOOK_RAW(sub_824083F0) {
   }
   doa4::easy_mode::ScopedUnlockBypass bypass(MakeGuestBytes(base), false);
   __imp__sub_824083F0(ctx, base);
+}
+
+// Achievement eligibility check (ach_IsAchievementEarned): block Time Attack
+// (0x09..0x0E) and Survival (0x0F..0x16) medal/win achievements on offline Easy
+// while keeping Story clears (0x06/0x07), All Costumes (0x08), Collect All
+// Survival Items (0x17), and character/playtime achievements unaffected.
+REX_HOOK_RAW(sub_82408F60) {
+  if (!doa4::np::Active() &&
+      doa4::easy_mode::ShouldBlockAchievementOnEasy(MakeGuestBytes(base), ctx.r4.u32)) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  __imp__sub_82408F60(ctx, base);
 }

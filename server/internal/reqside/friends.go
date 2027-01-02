@@ -22,6 +22,8 @@ func mapRoomLookupStatus(st uint8) uint8 {
 		return wire.RoomLookupStatusInviteOnly
 	case rooms.StatusRefused:
 		return wire.RoomLookupStatusWrongBuild
+	case rooms.StatusDoa2uStagesRequired:
+		return wire.RoomLookupStatusDoa2uStagesRequired
 	default:
 		return wire.RoomLookupStatusNoRoom
 	}
@@ -92,7 +94,7 @@ func (s *Server) snapshotTargetPresence(target store.Player) targetPresenceSnap 
 
 // buildFriendEntry constructs a viewer-specific wire.FriendEntry for target.
 // Lock-safe: queries s.mu, s.rooms, and s.st independently without nesting locks.
-func (s *Server) buildFriendEntry(viewerNum uint32, viewerBuild string, target store.Player) wire.FriendEntry {
+func (s *Server) buildFriendEntry(viewerNum uint32, viewerBuild, viewerCrossplayGroup string, viewerConsole bool, target store.Player) wire.FriendEntry {
 	snap := s.snapshotTargetPresence(target)
 	if !snap.online {
 		return wire.FriendEntry{
@@ -106,12 +108,14 @@ func (s *Server) buildFriendEntry(viewerNum uint32, viewerBuild string, target s
 	if inRoom && !info.HostAbsent {
 		inviteOnly = s.hostInviteOnly(info.HostNumber)
 	}
-	return s.buildFriendEntryFromSnap(viewerNum, viewerBuild, target, snap, info, inRoom, inviteOnly)
+	return s.buildFriendEntryFromSnap(viewerNum, viewerBuild, viewerCrossplayGroup, viewerConsole, target, snap, info, inRoom, inviteOnly)
 }
 
 func (s *Server) buildFriendEntryFromSnap(
 	viewerNum uint32,
 	viewerBuild string,
+	viewerCrossplayGroup string,
+	viewerConsole bool,
 	target store.Player,
 	snap targetPresenceSnap,
 	info rooms.RoomSlotInfo,
@@ -136,7 +140,7 @@ func (s *Server) buildFriendEntryFromSnap(
 		if info.Started {
 			entry.Flags |= wire.FriendFlagInMatch
 		}
-		if info.Build == viewerBuild {
+		if rooms.CanJoinRoom(info.Build, info.CrossplayGroup, info.Crossplay, viewerBuild, viewerCrossplayGroup, viewerConsole) {
 			entry.Flags |= wire.FriendFlagSameBuild
 		}
 		if inviteOnly {
@@ -154,9 +158,11 @@ func (s *Server) buildFriendEntryFromSnap(
 // enqueue non-blockingly without holding s.mu across socket writes or store/rooms calls.
 
 type syncedViewer struct {
-	num   uint32
-	build string
-	c     *conn
+	num            uint32
+	build          string
+	crossplayGroup string
+	console        bool
+	c              *conn
 }
 
 func (s *Server) pushEventToPlayer(targetNum uint32, ev wire.FriendEventPush) {
@@ -194,10 +200,13 @@ func (s *Server) pushPresenceToViewer(targetNum, viewerNum uint32) {
 	s.mu.Lock()
 	vp := s.players[viewerNum]
 	var vc *conn
-	var vBuild string
+	var vBuild, vCrossplayGroup string
+	var vConsole bool
 	if vp != nil && vp.cur != nil && vp.cur.friendsSynced {
 		vc = vp.cur
 		vBuild = vp.cur.sess.BuildId
+		vCrossplayGroup = vp.cur.sess.CrossplayGroup
+		vConsole = vp.cur.sess.Console
 	}
 	s.mu.Unlock()
 	if vc == nil {
@@ -207,7 +216,7 @@ func (s *Server) pushPresenceToViewer(targetNum, viewerNum uint32) {
 	if !ok {
 		return
 	}
-	entry := s.buildFriendEntry(viewerNum, vBuild, target)
+	entry := s.buildFriendEntry(viewerNum, vBuild, vCrossplayGroup, vConsole, target)
 	b, err := marshal(wire.FriendPresencePush{Entry: entry})
 	if err != nil {
 		s.log.Error("friend presence push", err)
@@ -247,9 +256,11 @@ func (s *Server) pushPresenceToFriendsExcept(targetNum, excludeViewer uint32) {
 		}
 		if fp := s.players[fNum]; fp != nil && fp.cur != nil && fp.cur.friendsSynced {
 			viewers = append(viewers, syncedViewer{
-				num:   fNum,
-				build: fp.cur.sess.BuildId,
-				c:     fp.cur,
+				num:            fNum,
+				build:          fp.cur.sess.BuildId,
+				crossplayGroup: fp.cur.sess.CrossplayGroup,
+				console:        fp.cur.sess.Console,
+				c:              fp.cur,
 			})
 		}
 	}
@@ -279,7 +290,7 @@ func (s *Server) pushPresenceToFriendsExcept(targetNum, excludeViewer uint32) {
 		inviteOnly = s.hostInviteOnly(info.HostNumber)
 	}
 	for _, v := range viewers {
-		entry := s.buildFriendEntryFromSnap(v.num, v.build, target, snap, info, inRoom, inviteOnly)
+		entry := s.buildFriendEntryFromSnap(v.num, v.build, v.crossplayGroup, v.console, target, snap, info, inRoom, inviteOnly)
 		b, err := marshal(wire.FriendPresencePush{Entry: entry})
 		if err != nil {
 			s.log.Error("friend presence push", err)
@@ -374,7 +385,7 @@ func (s *Server) handleFriendsSync(c *conn, f wire.Frame) bool {
 	}
 	friendEntries := make([]wire.FriendEntry, 0, len(friends))
 	for _, fr := range friends {
-		friendEntries = append(friendEntries, s.buildFriendEntry(n, c.sess.BuildId, fr))
+		friendEntries = append(friendEntries, s.buildFriendEntry(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, fr))
 	}
 
 	if len(incoming) > wire.MaxFriendReqs {
@@ -793,12 +804,13 @@ func (s *Server) handleRoomLookup(c *conn, f wire.Frame) bool {
 		return false
 	}
 	n := c.sess.Player.Number
-	res := s.rooms.Lookup(n, c.sess.BuildId, m.Sid, false)
+	askerStages := s.playerStages(n)
+	res := s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, false, askerStages)
 	inviteOnly := false
 	if res.Status != rooms.StatusNoRoom && res.Slots.HostNumber != 0 {
 		inviteOnly = s.hostInviteOnly(res.Slots.HostNumber)
 		if inviteOnly {
-			res = s.rooms.Lookup(n, c.sess.BuildId, m.Sid, true)
+			res = s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, true, askerStages)
 		}
 	}
 	wireSt := mapRoomLookupStatus(res.Status)

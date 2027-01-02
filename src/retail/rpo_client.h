@@ -135,6 +135,9 @@ struct ClientConfig {
   // Custom costumes (kProto = 2): opaque local catalog bytes (<= wire::kMaxCatalog) uploaded via CATALOG_SET right
   // after WELCOME on initial sign-in and every reconnect. Empty = nothing uploaded until SetLocalCatalog is called.
   std::vector<uint8_t> initial_catalog;
+  // DOA2U stages (types 101..102): local stage digests uploaded via STAGES_SET right after WELCOME on initial sign-in
+  // and every reconnect. Always sent (even when empty, count = 0) so d4ro marks stagesSynced and pushes MEMBER_STAGES.
+  std::vector<wire::StageEntry> initial_stages;
   // Server promos: optional callback invoked on the client thread (with no client lock held) whenever a PROMOS reply
   // is decoded.
   std::function<void(const wire::Promos&)> on_promos;
@@ -211,6 +214,7 @@ class Client {
   static constexpr size_t kMaxTickets = 64;
   static constexpr size_t kMaxPushes = 16;
   static constexpr size_t kMaxCatalogPushes = 64;
+  static constexpr size_t kMaxStagesPushes = 64;
 
   Client() = default;
   ~Client();
@@ -229,12 +233,17 @@ class Client {
   std::optional<uint8_t> PeekReplyStatus(uint32_t ticket, uint8_t* out_type = nullptr) const;
   bool TakeMembers(wire::Members* out);
   bool TakeMemberCatalog(wire::MemberCatalog* out);
+  bool TakeMemberStages(wire::MemberStages* out);
   bool TakeRoomGone(wire::RoomGone* out);
   bool TakeMatchSettled(wire::MatchSettled* out);
   // Custom costumes: updates the stored opaque local catalog (<= wire::kMaxCatalog; larger inputs increment
   // encode_failures and leave the stored catalog unchanged). Sends CATALOG_SET immediately when link() == kUp, and
   // uploads it right after WELCOME on every reconnect.
   void SetLocalCatalog(std::vector<uint8_t> bytes);
+  // DOA2U stages: validates and stores local stage digests (invalid/oversized/unsorted inputs increment
+  // encode_failures and leave stored stages unchanged). Sends STAGES_SET immediately when link() == kUp, and always
+  // uploads right after WELCOME on every reconnect (including count = 0 when empty).
+  void SetLocalStages(std::vector<wire::StageEntry> stages);
   // Server promos: encodes wire::PromoClaim{id, stage, lobby_id} and tracks it for durable delivery (deduplicated by
   // (id, stage, lobby_id)). Sent when link() == kUp and resent after WELCOME / reconnect before PROMO_LIST until
   // acknowledged with ACK StatusOk (0) or StatusInvalid (2). Does nothing if encoding fails (empty body).
@@ -373,11 +382,14 @@ class Client {
   std::deque<Out> out_;
   std::deque<wire::Members> members_;
   std::deque<wire::MemberCatalog> member_catalogs_;
+  std::deque<wire::MemberStages> member_stages_;
   std::deque<wire::RoomGone> gone_;
   std::deque<wire::MatchSettled> match_settled_;
   std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
   std::vector<uint8_t> local_catalog_;
   bool has_local_catalog_ = false;
+  std::vector<wire::StageEntry> local_stages_;
+  bool has_local_stages_ = false;
   uint8_t local_conn_type_ = wire::kConnUnknown;
   std::vector<PendingPromoClaim> pending_promo_claims_;
   uint32_t next_sync_id_ = 1;

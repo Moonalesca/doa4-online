@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <string>
 
 #include <rex/kernel/heap.h>
@@ -49,6 +52,14 @@ std::string ExePath() {
     buf.resize(buf.size() * 2);
   }
   return WidePathUtf8OrUnknown(buf);  // F6: a path that is not valid UTF-16 reads "(unknown)", never a throw
+#elif defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (!size) return "(unknown)";
+  std::string path(size, '\0');
+  if (_NSGetExecutablePath(path.data(), &size) != 0) return "(unknown)";
+  path.resize(path.find('\0'));
+  return path;
 #else
   std::error_code ec;
   const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);

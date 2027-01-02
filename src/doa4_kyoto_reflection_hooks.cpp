@@ -28,6 +28,8 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_water_reflection_pass_scope.h"
+
 extern "C" {
 REX_EXTERN(__imp__sub_82616768);
 REX_EXTERN(__imp__sub_82629398);
@@ -76,6 +78,7 @@ REX_HOOK_RAW(sub_82616768) {
   if (guard.saved != 0 && !g_logged_day.exchange(true, std::memory_order_relaxed)) {
     REXLOG_INFO("[doa4][KYOTO] lifted Kyoto Day canal water-reflection throttle (0x{:08x})", kKyotoDayThrottleAddr);
   }
+  doa4::water_reflection_edge::ScopedHiResWaterReflectionPass hires_guard(base);
   __imp__sub_82616768(ctx, base);
 }
 
@@ -84,6 +87,7 @@ REX_HOOK_RAW(sub_82629398) {
   if (guard.saved != 0 && !g_logged_night.exchange(true, std::memory_order_relaxed)) {
     REXLOG_INFO("[doa4][KYOTO] lifted Kyoto Night canal water-reflection throttle (0x{:08x})", kKyotoNightThrottleAddr);
   }
+  doa4::water_reflection_edge::ScopedHiResWaterReflectionPass hires_guard(base);
   __imp__sub_82629398(ctx, base);
 }
 
@@ -93,6 +97,7 @@ REX_HOOK_RAW(sub_825E2F18) {
   if (guard.saved != 0 && !g_logged_playground.exchange(true, std::memory_order_relaxed)) {
     REXLOG_INFO("[doa4][REFL] lifted Experimental Playground reflection throttle (0x{:08x})", addr);
   }
+  doa4::water_reflection_edge::ScopedHiResWaterReflectionPass hires_guard(base);
   __imp__sub_825E2F18(ctx, base);
 }
 
@@ -102,6 +107,7 @@ REX_HOOK_RAW(sub_826C2B78) {
   if (guard.saved != 0 && !g_logged_safari.exchange(true, std::memory_order_relaxed)) {
     REXLOG_INFO("[doa4][REFL] lifted Savannah Safari reflection throttle (0x{:08x})", addr);
   }
+  doa4::water_reflection_edge::ScopedHiResWaterReflectionPass hires_guard(base);
   __imp__sub_826C2B78(ctx, base);
 }
 

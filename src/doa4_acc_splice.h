@@ -24,6 +24,9 @@ struct SpliceOutput {
   std::vector<uint8_t> tpr;
   std::vector<uint8_t> cat;
   uint8_t knockoff_blocks_emitted = 0;
+  // Bitmask of loose-part indices [0..7] in the merged .cat +8 directory that belong to spliced DOAX2
+  // knockoff records (main + reflection), excluding any pre-existing kind==0 parts from base_cat.
+  uint8_t spliced_loose_part_mask = 0;
 };
 
 // Splices up to three converted DOAX2 accessory chunks (Head/Eyes/Feet) onto a

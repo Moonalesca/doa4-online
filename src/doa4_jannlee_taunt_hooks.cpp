@@ -9,6 +9,7 @@
 
 #include "doa4_jannlee_taunt.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "retail/rpo_live.h"
 #include "rollback/rb_announce.h"
 
 extern "C" {
@@ -19,7 +20,8 @@ REX_EXTERN(__imp__sub_823FB900);
 // When the pack is retail janlee.bin, we let the stock rebase finish and then
 // point list[26] (F+P+K taunts) and list[27] (Taunt button) at copies in our
 // 4 KiB persistent guest buffer that add 88 F+P+K and 8a -> move 0x131 without
-// replacing any of his existing taunts.
+// replacing any of his existing taunts. Skipped in Xbox 360 crossplay rooms so
+// fighter move tables stay 100% retail vanilla.
 REX_HOOK_RAW(sub_823FB900) {
   const uint32_t pack_addr = ctx.r3.u32;
   doa4::GuestBytes guest;
@@ -27,6 +29,7 @@ REX_HOOK_RAW(sub_823FB900) {
   guest.write = [base](uint32_t addr, uint8_t value) { DOA4_RB_ANNOUNCE(base + addr, 1); base[addr] = value; };
 
   const bool is_janlee =
+      !doa4::rpo::live::CurrentRoomCrossplay() &&
       doa4::jannlee_taunt::GlobalPatcher().ready() &&
       doa4::jannlee_taunt::Patcher::IsRawJannLeePack(guest, pack_addr);
 

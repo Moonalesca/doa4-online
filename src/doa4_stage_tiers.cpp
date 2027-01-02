@@ -243,7 +243,19 @@ std::optional<StageSpawn> CustomLowerTierSpawn(uint8_t /*stage_id*/) { return st
 std::optional<int16_t> CustomLowerTierPreviewCamera(uint8_t /*stage_id*/) { return std::nullopt; }
 
 bool ShouldKeepPreviewCameraActive(uint32_t scene_state, uint32_t exit_reason) {
-  return (scene_state == 0u || scene_state == 1u) && exit_reason == kSelectExitNone;
+  if (scene_state == 0u || scene_state == 1u) {
+    return exit_reason == kSelectExitNone;
+  }
+  if (scene_state == 2u) {
+    // Stage Select stays on screen rendering the live 3D stage preview during its 30-frame confirm fade-out
+    // until sub_825381A0 finishes the scene and clears the preview camera TTL.
+    return exit_reason == kSelectExitConfirm || exit_reason == kSelectExitNone;
+  }
+  if (scene_state == 3u) {
+    // Likewise during the 30-frame B-cancel / abort fade-out until sub_82538178 finishes the scene.
+    return exit_reason == kSelectExitNone || exit_reason == kSelectExitCancel;
+  }
+  return false;
 }
 
 bool ShouldApplyLowerTierPreviewCamera(uint32_t stage_select_ttl, uint8_t camera_mode, uint8_t active_stage) {

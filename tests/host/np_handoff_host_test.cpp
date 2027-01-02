@@ -327,7 +327,7 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_suits_full_bust is carried (Task 5, kPortCarried): no longer read since the "Age:" box (Part B), but kept so old
 // recordings and hand-offs, which hold its line, still apply. doa4_bust_age_on and doa4_bust_age are carried (Part B,
 // ruling A35): their rescale writes guest memory, so both PCs run the host's box and age.
-// doa4_suits_import_pending: a player's own start-up state; never carried into a session.
+// doa4_suits_import_pending and doa4_suits_source: a player's own start-up state and local DOAX2 source path; never carried into a session.
 // doa4_doa2u_import_pending and doa4_doa2u_source (DOA2U one-pick, Task 5): the same for the DOA2U import, a player's
 // own start-up state and a path on this PC; never carried. What a session loads is the library's checksum, not these.
 // doa4_skip_intro (update G6, Task 14, ruling R50): not carried; a session skips every movie on both PCs (kMovie), and the
@@ -336,18 +336,22 @@ static const NotCarried kSdkNotCarried[] = {
 // touches no guest memory.
 // doa4_update_notice (update G7, Task 15): not carried, host-only; a session relaunch never checks or shows the notice
 // (doa4_update_notice.h), and nothing it does touches guest memory.
+// doa4_import_update_notice: not carried, host-only; local start-up check for outdated imported costumes/stages
+// (doa4_import_notice.h), suppressed in session relaunches and non-lobby processes, touches no guest memory.
 // doa4_idle_waits (issue #4, CPU heat): not carried, host-only; it changes only the host time between the guest's own checks
 // (the loader and fence waits sleep instead of spinning), never a guest-visible value: a fight recorded with it off and with
 // it on is equal on every digest frame, sweep block and progress counter (ou_runs/cpu det_off / det_on, 2026-11-11).
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_suits_source", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_import_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",
                                               // DOA2U one-pick (Task 5): the import's own start-up state, never sent
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
+                                              // the DOA2U stages are offline only: a session lists none of them
+                                              "doa4_doa2u_stage_textures",
                                               // portable folder migration: local start-up prompt and merge flag, never sent
                                               "doa4_portable_prompt_done", "doa4_portable_merge_pending",
                                               // DOA3 one-pick (Task 9): the import's own start-up state, never sent
@@ -360,6 +364,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_hide_duplicate_costumes",
                                               // host-only DOAX2 accessories toggle in Extras; never carried
                                               "doa4_doax2_accessories",
+                                              // host-only random select accessories/hairstyles toggle (synced in RPO v3 catalog); never carried
+                                              "doa4_random_select_accessories",
                                               // never sent: the button pictures of this PC (doa4_button_prompts.h)
                                               "doa4_button_prompts",
                                               // never sent: lobby-only settings (doa4_ultrawide.h); a match process runs 16:9
@@ -369,6 +375,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_player_name",
                                               // host-only music (BGM) mute toggle beside Volume; never carried
                                               "doa4_mute_music",
+                                              // host-only Extras toggle silencing DOA4's copyrighted Aerosmith tracks; never carried
+                                              "doa4_streamer_mode",
                                               // host-only Extras toggle for Story Mode random CPU costumes; never carried
                                               "doa4_story_random_cpu_costumes",
                                               // offline Extras toggle for a player's Alpha-152; never carried
@@ -389,10 +397,25 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "netplay_rollback", "netplay_rollback_window",
                                               // DOA ONLINE lobby rollback (Option A): local lobby-rollback toggle & window cap, never carried
                                               "rpo_rollback", "rpo_rollback_window",
+                                              "rpo_subframe_suggestions",
                                               // DOA ONLINE Create Lobby Max Ping preference: local room-creation UI setting, never carried
                                               "online_create_max_ping",
                                               // DOA ONLINE Create Lobby one-time Alpha-152 notice seen flag: local UI setting, never carried
-                                              "online_alpha152_notice_seen"};
+                                              "online_alpha152_notice_seen",
+                                              // Native renderer (doa4_native) resolution scale & host-side quality/gamma toggles;
+                                              // zero guest RAM writes (100% rollback VSM hash identical), never carried
+                                              "doa4_native_scale_pct", "doa4_native_shadows", "doa4_native_dof",
+                                              "doa4_native_bloom", "doa4_native_fur", "doa4_native_reflections",
+                                              "doa4_native_shadow_scale", "doa4_native_xbox_gamma",
+                                              "doa4_native_frame_delay",
+                                              // host-only Controls toggle: disable controller Guide / Share / PS touchpad menu trigger; never carried
+                                              "doa4_disable_guide_button",
+                                              // host-only Online tab toggle & volume: challenger ready-up turn chime / taskbar flash; never carried
+                                              "doa4_ready_turn_ping", "doa4_ready_turn_ping_volume",
+                                              // host-only Extras custom stage/lobby motto (offline + DOA ONLINE hostInfo); never carried
+                                              "doa4_motto",
+                                              // DOA ONLINE Create Lobby one-time DOA2U stages notice seen flag: local UI setting, never carried
+                                              "online_doa2u_stages_notice_seen"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;

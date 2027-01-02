@@ -17,7 +17,11 @@
 
 #include <bcrypt.h>
 #else
+#if defined(__APPLE__)
+#include <cstdlib>
+#else
 #include <sys/random.h>
+#endif
 
 #include <cerrno>
 #endif
@@ -47,6 +51,9 @@ bool OsRandom(std::span<uint8_t> out) {
     p += n;
     left -= n;
   }
+  return true;
+#elif defined(__APPLE__)
+  if (left) arc4random_buf(p, left);
   return true;
 #else
   while (left > 0) {

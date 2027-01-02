@@ -17,6 +17,11 @@
 #else
 #include <spawn.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <crt_externs.h>
+#include <sys/spawn.h>
+#endif
 
 #include <cstring>
 #include <map>
@@ -271,6 +276,15 @@ fs::path CurrentExePath() {
   const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (length == 0 || length == MAX_PATH) return {};
   return fs::path(exe);
+#elif defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (!size) return {};
+  std::vector<char> path(size);
+  if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+  std::error_code ec;
+  const auto exe = fs::weakly_canonical(path.data(), ec);
+  return ResolveRelaunchExe(ec ? fs::path(path.data()) : exe);
 #else
   std::error_code ec;
   return ResolveRelaunchExe(fs::read_symlink("/proc/self/exe", ec));
@@ -397,9 +411,16 @@ namespace {
 
 // This process's own arguments, from /proc/self/cmdline (NUL-separated).
 std::vector<std::string> OwnArguments() {
+#if defined(__APPLE__)
+  std::vector<std::string> args;
+  const int argc = *_NSGetArgc();
+  char** argv = *_NSGetArgv();
+  for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+#else
   std::ifstream in("/proc/self/cmdline", std::ios::binary);
   std::vector<std::string> args;
   for (std::string arg; std::getline(in, arg, '\0');) args.push_back(arg);
+#endif
   return args;
 }
 
@@ -462,9 +483,21 @@ bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
   // otherwise keep this game's UDP socket and its port open.
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
+#if defined(__APPLE__)
+  for (int fd = 0; fd < 3; ++fd) posix_spawn_file_actions_addinherit_np(&actions, fd);
+  posix_spawnattr_t attrs;
+  int e = posix_spawnattr_init(&attrs);
+  pid_t child = 0;
+  if (e == 0) {
+    e = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (e == 0) e = posix_spawn(&child, exe.c_str(), &actions, &attrs, argv.data(), envp.data());
+    posix_spawnattr_destroy(&attrs);
+  }
+#else
   posix_spawn_file_actions_addclosefrom_np(&actions, 3);
   pid_t child = 0;
   const int e = posix_spawn(&child, exe.c_str(), &actions, nullptr, argv.data(), envp.data());
+#endif
   posix_spawn_file_actions_destroy(&actions);
   if (e != 0) {
     *error = "posix_spawn failed (" + std::string(std::strerror(e)) + ")";

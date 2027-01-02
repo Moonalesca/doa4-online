@@ -706,7 +706,10 @@ int RoomSceneLead(int match_delay, bool fight_or_unconfirmed, int ping_ms, int* 
     return base;
   }
   if (ping_ms < 0) return std::max(base, *cur);
-  *cur = StepSceneDelay(*cur, base, std::max(base, RoomAutoDelay(ping_ms)));
+  // Non-interactive scenes (intros, round resets, KO breaks, winner/menus) run lockstep without rollback prediction:
+  // adding +2 frames of transit slack (capped at kRoomAutoDelayMax) has zero gameplay input-feel cost while absorbing
+  // 2-frame round-reset hitches (e.g. savestate page scans on heavy stages) without stalling WaitForOthers.
+  *cur = StepSceneDelay(*cur, base, std::max(base, RoomAutoDelay(ping_ms, /*offset=*/2)));
   return *cur;
 }
 

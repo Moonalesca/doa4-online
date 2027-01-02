@@ -166,6 +166,10 @@ void ClampTeamBattleEasyDifficulty(const GuestBytes& guest) {
   guest.Write(kAiDifficultyAddr, level);
 }
 
+bool ShouldBlockAchievementOnEasy(const GuestBytes& guest, uint32_t achievement_id) {
+  return IsOfflineEasy(guest) && IsTimeAttackOrSurvivalMedalAchievement(achievement_id);
+}
+
 void RecordEasyClearFlag(const GuestBytes& guest, uint8_t cleared) {
   if (cleared != 1 || !IsOfflineEasy(guest)) return;
 

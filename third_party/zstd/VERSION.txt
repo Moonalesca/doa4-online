@@ -1,0 +1,15 @@
+libzstd 1.6.0
+
+Source: https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz (fetched 2026-12-29)
+  archive SHA-256 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+
+Files copied unmodified from the archive (BSD 3-Clause, LICENSE):
+  LICENSE, README.md
+  lib/zstd.h, lib/zstd_errors.h -> zstd.h, zstd_errors.h
+  lib/common/*.c, lib/common/*.h -> common/
+  lib/compress/*.c, lib/compress/*.h -> compress/
+  lib/decompress/*.c, lib/decompress/*.h -> decompress/
+
+Omitted: lib/decompress/*.S (portable C build with ZSTD_DISABLE_ASM),
+lib/dictBuilder/, lib/legacy/, lib/deprecated/, lib/dll/, programs/,
+tests/, doc/, examples/, build/, contrib/.

@@ -62,6 +62,8 @@
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include "render/doa4_native_capture.h"
+#include "render/doa4_native_driver.h"
 #include <rex/ppc/hook.h>
 #include <rex/savestate.h>
 
@@ -112,6 +114,7 @@ REX_EXTERN(sub_824F0F00);  // gfx_BeginFrameTilingAndClearDrawLists
 REX_EXTERN(sub_8245D538);         // her body pass for one fighter (hooked: the antlers' outline)
 REX_EXTERN(__imp__sub_8245D598);  // whether a fighter is shown and hers
 REX_EXTERN(__imp__sub_8245D628);  // the stage draw's request for it: her gate and the copy of the scene's depth
+REX_EXTERN(__imp__sub_8245D460);  // queues sub_8245C860 (scene depth resolve) in group2ByKey
 REX_EXTERN(__imp__sub_827655C0);  // a colour word as four floats
 REX_EXTERN(__imp__sub_8274FDD8);  // D3DDevice_Resolve
 }
@@ -380,6 +383,11 @@ void ResolveColor(PPCContext& ctx, uint8_t* base, uint32_t texture) {
   ctx.r8.u64 = 0;
   ctx.r9.u64 = 0;
   ctx.r10.u64 = color;
+  if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                        ctx.r7.u32, ctx.r10.u32, static_cast<float>(ctx.f1.f64),
+                                        Get32(base, frame.sp + 92));
+  }
   __imp__sub_8274FDD8(ctx, base);
 }
 
@@ -615,6 +623,20 @@ REX_HOOK_RAW(sub_8245D628) {
   __imp__sub_8245D628(ctx, base);
   DOA4_RB_ANNOUNCE(shared, room.size());
   std::memcpy(shared, room.data(), room.size());
+}
+
+// Alpha-152's scene depth resolve callback (sub_8245C860): rewrite sortKey 99999 -> -1 so it runs before
+// occlusion-faded walls (sortKey 0, ZWRITEENABLE = 1) in both offline and online play.
+REX_HOOK_RAW(sub_8245D460) {
+  const uint32_t cursor_before = Get32(base, as::kDeferredDrawQueueCursor);
+  __imp__sub_8245D460(ctx, base);
+  const uint32_t cursor_after = Get32(base, as::kDeferredDrawQueueCursor);
+  if (cursor_before == 0u || cursor_after != cursor_before + as::kDeferredDepthNodeBytes) return;
+  const uint32_t sort_key = GetAny32(base, cursor_before);
+  const uint32_t callback = GetAny32(base, cursor_before + 4u);
+  if (as::ShouldRewindDepthResolveSortKey(cursor_before, cursor_after, sort_key, callback)) {
+    PutAny32(base, cursor_before, as::kDepthResolveBeforeFadedWallsSortKey);
+  }
 }
 
 // Whether a fighter is hers, asked only by her body's pass (sub_8245D538). In the lobby room the TV pass has drawn her; at the

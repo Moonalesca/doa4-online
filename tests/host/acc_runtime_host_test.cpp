@@ -1047,11 +1047,18 @@ void TestGuestLoadedSlotReloadChecks() {
 
   // 5. Clearing selections (e.g., entering DOA ONLINE room) retains GuestSlotHasAccessories == true
   //    so an accessorized offline slot is rejected and reloaded bare.
+  //    Head #1 is not knockoff-eligible (mask == 0); Eyes #1 IS knockoff-eligible (mask != 0).
+  CK(acc::GuestSlotAccessoryLoosePartMask(0) == 0u);
+  const acc::AccessorySelection selE1{0, 1, 0};
+  acc::SetPreviewSelection(0, 10, 1640, 1641, selE1);
+  CK(acc::ResolveDynamicPair(0, true, 1640, 1641).has_value());
+  CK(acc::GuestSlotAccessoryLoosePartMask(0) != 0u);
   acc::ClearAllSelections();
   CK(acc::GuestSlotHasAccessories(0));
   CK(acc::SlotNeedsReloadFor(0, false, 0, 10, acc::MatchFallbackMode::kNone, 1640, 1641));
   acc::RecordGuestSlotBare(0, 10, 1640, 1641);
   CK(!acc::GuestSlotHasAccessories(0));
+  CK(acc::GuestSlotAccessoryLoosePartMask(0) == 0u);
   CK(!acc::SlotNeedsReloadFor(0, false, 0, 10, acc::MatchFallbackMode::kNone, 1640, 1641));
 
   // 6. BaseFileResolver failure records a non-empty LastResolveError and marks slot bare.
@@ -1096,6 +1103,62 @@ void TestPairStepFor() {
   }
 }
 
+void TestTagKnockoffHelpers() {
+  for (int slot = 0; slot < 4; ++slot) {
+    const uint32_t base = acc::kModelFighterRecordsAddr + uint32_t(slot) * acc::kModelFighterRecordStride;
+    for (uint32_t i = 0; i < acc::kModelLoosePartMaxCount; ++i) {
+      const uint32_t part = base + acc::kModelLoosePartsOffset + i * acc::kModelLoosePartStride;
+      const auto got_part = acc::TagKnockoffModelPart(part);
+      CK(got_part.has_value() && got_part->slot == slot && got_part->part_index == uint8_t(i));
+      const auto got = acc::TagKnockoffModelSlot(part);
+      CK(got.has_value() && *got == slot);
+      // Unaligned address inside a loose-part record is rejected.
+      CK(!acc::TagKnockoffModelPart(part + 4u).has_value());
+    }
+    // Addresses inside the model record outside loose parts return nullopt.
+    CK(!acc::TagKnockoffModelSlot(base).has_value());
+    CK(!acc::TagKnockoffModelSlot(base + acc::kModelLoosePartsOffset - 1u).has_value());
+    CK(!acc::TagKnockoffModelSlot(base + acc::kModelLoosePartsOffset +
+                                  acc::kModelLoosePartMaxCount * acc::kModelLoosePartStride).has_value());
+  }
+  // Out-of-bounds slots rejected.
+  CK(!acc::TagKnockoffModelSlot(acc::kModelFighterRecordsAddr - 4u).has_value());
+  CK(!acc::TagKnockoffModelSlot(acc::kModelFighterRecordsAddr + 4u * acc::kModelFighterRecordStride +
+                                acc::kModelLoosePartsOffset).has_value());
+
+  // Only desc_kind == 1 in Tag mode for a part_index present in acc_part_mask is restored.
+  // E.g. costume's own part 0 is NOT restored when only spliced DOAX2 parts 1..2 are in mask (0b0110).
+  constexpr uint8_t kSplicedParts12 = 0x06u;
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, kSplicedParts12, 0u));
+  CK(acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, kSplicedParts12, 1u));
+  CK(acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, kSplicedParts12, 2u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, kSplicedParts12, 3u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(0u, true, true, false, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(4u, true, true, false, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(5u, true, true, false, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, false, true, false, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, false, false, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, true, kSplicedParts12, 1u));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, 0u, 1u));
+
+  // Partner OOB guard masks kind=1 only for fighterIndex >= 2.
+  CK(!acc::ShouldMaskPartnerLoosePartKind(0u, 1u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(1u, 1u));
+  CK(acc::ShouldMaskPartnerLoosePartKind(2u, 1u));
+  CK(acc::ShouldMaskPartnerLoosePartKind(3u, 1u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(2u, 0u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(2u, 5u));
+
+  // Mid-fight tag partner reset return addresses vs intro/victory script (0x8237FDB8).
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnStandingTagOut));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnGenericTagThrow));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnPairTagThrow));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnReplay));
+  CK(!acc::IsMidFightTagPartnerResetReturn(0x8237FDB8u));
+  CK(acc::TagPartnerRecordAddr(1u) == acc::kTagPartnerRecordOddAddr);
+  CK(acc::TagPartnerRecordAddr(0u) == acc::kTagPartnerRecordEvenAddr);
+}
+
 int main() {
   TestDynamicMemorySource();
   TestMissingAndInvalidFolder();
@@ -1104,6 +1167,7 @@ int main() {
   TestPostUnlockRaceInResolveDynamicPair();
   TestGuestLoadedSlotReloadChecks();
   TestPairStepFor();
+  TestTagKnockoffHelpers();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

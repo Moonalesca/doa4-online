@@ -272,6 +272,36 @@ static void TestNoticeLayout() {
   const float edge = 38.35f * 720.0f / 43.5f;
   CHECK(Near(NoticeLayoutFor(edge + 0.5f, 10.0f, 8.0f, 8.0f).font_scale, 1.755f));
   CHECK(NoticeLayoutFor(edge - 0.5f, 10.0f, 8.0f, 8.0f).font_scale < 1.755f);
+
+  // Stacked 2-line notice (update + outdated imports) in the same band.
+  const auto height2 = [](const NoticeLayout& l) { return 2.0f * 10.0f * l.font_scale + l.line_gap + 2.0f * l.pad_y; };
+  const auto inside2 = [&](const NoticeLayout& l, float h) {
+    const float top = l.center_y - height2(l) / 2, bottom = l.center_y + height2(l) / 2;
+    return top >= (kNoticeBandTop + kNoticeMargin) * h - 0.001f && bottom <= (kNoticeBandBottom - kNoticeMargin) * h + 0.001f;
+  };
+  // lines <= 1 keeps the exact 1-line layout (line_gap = 0).
+  const NoticeLayout one = NoticeLayoutFor(720.0f, 10.0f, 8.0f, 8.0f, 1, 4.0f);
+  CHECK(Near(one.font_scale, a.font_scale) && Near(one.pad_x, a.pad_x) && Near(one.pad_y, a.pad_y) &&
+        Near(one.line_gap, 0.0f));
+  // 2560x1440 (room = 87): 2 lines unshrunk (2*17.55 + 5.2 + 20.8 = 61.1 <= 87).
+  const NoticeLayout two_1440 = NoticeLayoutFor(1440.0f, 10.0f, 8.0f, 8.0f, 2, 4.0f);
+  CHECK(Near(two_1440.font_scale, 1.755f) && Near(two_1440.pad_y, 10.4f) && Near(two_1440.line_gap, 5.2f));
+  CHECK(Near(height2(two_1440), 61.1f) && inside2(two_1440, 1440.0f));
+  // 1280x720 (room = 43.5): 2 lines shrink proportionally to fit inside the band without clipping.
+  const NoticeLayout two_720 = NoticeLayoutFor(720.0f, 10.0f, 8.0f, 8.0f, 2, 4.0f);
+  CHECK(two_720.font_scale < 1.755f && Near(height2(two_720), 43.5f));
+  CHECK(Near(two_720.pad_y / two_720.font_scale, 10.4f / 1.755f));
+  CHECK(Near(two_720.line_gap / two_720.font_scale, 5.2f / 1.755f));
+  CHECK(inside2(two_720, 720.0f));
+  // 1280x720 at 150% DPI (480 high, room = 29): still fits cleanly inside the band.
+  const NoticeLayout two_480 = NoticeLayoutFor(480.0f, 10.0f, 8.0f, 8.0f, 2, 4.0f);
+  CHECK(Near(height2(two_480), (47.5f - 4.0f) * 480.0f / 720.0f) && inside2(two_480, 480.0f));
+
+  // Horizontal fit helper: keeps scale when box fits, shrinks when text + 2*pad_x exceeds max_box_w.
+  CHECK(Near(FitNoticeScaleForWidth(1.755f, 400.0f, 10.0f, 1200.0f), 1.755f));
+  CHECK(Near(FitNoticeScaleForWidth(1.755f, 1000.0f, 10.0f, 520.0f), 1.755f * 500.0f / 1000.0f));
+  CHECK(Near(FitNoticeScaleForWidth(1.5f, 0.0f, 10.0f, 500.0f), 1.5f));
+  CHECK(Near(FitNoticeScaleForWidth(1.5f, 600.0f, 10.0f, 20.0f), 1.5f));
 }
 
 // The match box (match-box plan Task 2): centred at 5 % of the 16:9 picture's height, text 16/720 of it, never below

@@ -125,6 +125,84 @@ int main() {
     for (const uint32_t h : hits) even = even && h >= 9500 && h <= 10500;
     CHECK(even);
   }
+  {  // Christie (20), Kokoro (10), Lisa (15) DOAX2 swimwear cap: exact 30% DOAX2 / 70% non-DOAX2 when raw DOAX2 > 30%.
+    CHECK(IsDoax2CappedCharacter(10u));
+    CHECK(IsDoax2CappedCharacter(15u));
+    CHECK(IsDoax2CappedCharacter(20u));
+    CHECK(!IsDoax2CappedCharacter(1u));   // Tina
+    CHECK(!IsDoax2CappedCharacter(5u));   // Kasumi
+    CHECK(!IsDoax2CappedCharacter(7u));   // Helena
+    CHECK(!IsDoax2CappedCharacter(12u));  // Leifang
+    CHECK(!IsDoax2CappedCharacter(13u));  // Ayane
+    CHECK(!IsDoax2CappedCharacter(21u));  // Hitomi
+
+    // Exhaustive period verification for Lisa (5 non-DOAX2 + 13 DOAX2), Kokoro (9 + 13), Christie (10 + 13).
+    for (const auto& [ch, n_other, n_doax2] :
+         std::array<std::array<uint32_t, 3>, 3>{{{15u, 5u, 13u}, {10u, 9u, 13u}, {20u, 10u, 13u}}}) {
+      const uint32_t count = n_other + n_doax2;
+      const uint32_t total_w = kDoax2CapDen * n_other * n_doax2;
+      std::vector<uint32_t> hits(count, 0u);
+      uint32_t doax2_hits = 0u;
+      for (uint32_t r = 0u; r < total_w; ++r) {
+        const uint32_t idx = PickWeightedIndex(
+            uint8_t(ch), count, [&](uint32_t i) { return i >= n_other; }, [&] { return r; });
+        CHECK(idx < count);
+        ++hits[idx];
+        if (idx >= n_other) ++doax2_hits;
+      }
+      // Exact 30% DOAX2, 70% non-DOAX2, uniform within each group.
+      CHECK(doax2_hits * kDoax2CapDen == total_w * kDoax2CapNum);
+      for (uint32_t i = 0u; i < n_other; ++i) CHECK(hits[i] == (kDoax2CapDen - kDoax2CapNum) * n_doax2);
+      for (uint32_t i = n_other; i < count; ++i) CHECK(hits[i] == kDoax2CapNum * n_other);
+    }
+
+    // Non-capped character (Kasumi 5) stays strictly uniform even if >30% DOAX2.
+    {
+      std::array<uint32_t, 18> hits{};
+      for (uint32_t r = 0u; r < 18u; ++r) {
+        const uint32_t idx = PickWeightedIndex(5u, 18u, [](uint32_t i) { return i >= 5u; }, [&] { return r; });
+        ++hits[idx];
+      }
+      for (uint32_t h : hits) CHECK(h == 1u);
+    }
+
+    // Capped character with raw DOAX2 <= 30% (10 non-DOAX2 + 2 DOAX2 = 16.7%) is NOT inflated — stays uniform.
+    {
+      std::array<uint32_t, 12> hits{};
+      for (uint32_t r = 0u; r < 12u; ++r) {
+        const uint32_t idx = PickWeightedIndex(15u, 12u, [](uint32_t i) { return i >= 10u; }, [&] { return r; });
+        ++hits[idx];
+      }
+      for (uint32_t h : hits) CHECK(h == 1u);
+    }
+
+    // DOAX2-only pool (e.g. DOAX2 costume set filter): stays strictly uniform across all 13 DOAX2 slots.
+    {
+      std::array<uint32_t, 13> hits{};
+      for (uint32_t r = 0u; r < 13u; ++r) {
+        const uint32_t idx = PickWeightedIndex(15u, 13u, [](uint32_t) { return true; }, [&] { return r; });
+        ++hits[idx];
+      }
+      for (uint32_t h : hits) CHECK(h == 1u);
+    }
+
+    // Mirror-match avoidance (`avoid_idx = 4`, last DOA4 costume on Lisa): never returns 4, remaining 4 DOA4 = 70%, 13 DOAX2 = 30%.
+    {
+      const uint32_t total_w = kDoax2CapDen * 4u * 13u;
+      std::array<uint32_t, 18> hits{};
+      uint32_t doax2_hits = 0u;
+      for (uint32_t r = 0u; r < total_w; ++r) {
+        const uint32_t idx = PickWeightedIndex(15u, 18u, [](uint32_t i) { return i >= 5u; }, [&] { return r; }, 4u);
+        CHECK(idx != 4u);
+        ++hits[idx];
+        if (idx >= 5u) ++doax2_hits;
+      }
+      CHECK(hits[4] == 0u);
+      CHECK(doax2_hits * 10u == total_w * 3u);
+      for (uint32_t i = 0u; i < 4u; ++i) CHECK(hits[i] == 7u * 13u);
+      for (uint32_t i = 5u; i < 18u; ++i) CHECK(hits[i] == 3u * 4u);
+    }
+  }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

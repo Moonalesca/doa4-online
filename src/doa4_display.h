@@ -107,12 +107,18 @@ struct NoticeLayout {
   float center_y = 0;    // the box's centre (ImGui display units)
   float font_scale = 0;  // the window font scale
   float pad_x = 0, pad_y = 0;  // the window padding
+  float line_gap = 0;    // vertical ItemSpacing between stacked lines (0 for a single line)
 };
-// display_h: ImGui's display height; font_px: the font's size; pad_x/pad_y: the style's window padding. The box (one text
-// line: font_px * font_scale, plus pad_y twice) is kNoticeScale times Task 15's, unless that would not fit the band less
-// its margins: then text and padding shrink together until it does (a small or high-DPI window: ImGui's units are
-// physical pixels * 96 / DPI, so a 720-pixel window at 150 % is 480 high).
-NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y);
+// display_h: ImGui's display height; font_px: the font's size; pad_x/pad_y: the style's window padding; lines: 1 or 2
+// stacked lines (update notice and/or outdated import notice); item_spacing_y: style.ItemSpacing.y between lines.
+// The box is kNoticeScale times Task 15's, unless that would not fit the band less its margins: then text, padding and
+// line_gap shrink together until it does (a small or high-DPI window: ImGui's units are physical pixels * 96 / DPI, so
+// a 720-pixel window at 150 % is 480 high).
+NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y, int lines = 1,
+                             float item_spacing_y = 0.0f);
+// Shrinks `font_scale` proportionally when `widest_line_at_scale + 2 * pad_x` exceeds `max_box_w`, keeping the title
+// notice inside narrow windows; returns `font_scale` unchanged when it already fits or inputs are non-positive.
+float FitNoticeScaleForWidth(float font_scale, float widest_line_at_scale, float pad_x, float max_box_w);
 
 // The game's 16:9 picture inside the display (letterboxed/pillarboxed when `letterbox` is true, or the whole display).
 struct PictureRect {

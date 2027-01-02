@@ -593,7 +593,8 @@ std::vector<uint8_t> BuildType0Record(const Type0Spec& t, uint16_t oid_word) {
 }
 
 std::vector<uint8_t> BuildMergedCat(std::span<const uint8_t> base_cat, std::span<const RigidSpec> rigids,
-                                    std::span<const Type0Spec> type0s) {
+                                    std::span<const Type0Spec> type0s, uint8_t* out_spliced_loose_part_mask) {
+  if (out_spliced_loose_part_mask) *out_spliced_loose_part_mask = 0u;
   const be::Reader rd(base_cat);
   const uint32_t old_d4 = rd.U32(4);
   const uint32_t old_d8 = rd.U32(8);
@@ -783,6 +784,18 @@ std::vector<uint8_t> BuildMergedCat(std::span<const uint8_t> base_cat, std::span
     for (const Type0Spec& t : type0s) {
       recs.emplace_back(&t, static_cast<uint16_t>(t.oid & 0x7FFu));
       if (t.refl_oid) recs.emplace_back(&t, static_cast<uint16_t>(0x1000u | (*t.refl_oid & 0x7FFu)));
+    }
+    if (out_spliced_loose_part_mask) {
+      uint32_t old_type0_count = 0u;
+      for (const OldPhysEnt& e : old_ents) {
+        if (e.kind == 0u) ++old_type0_count;
+      }
+      uint8_t mask = 0u;
+      for (uint32_t i = 0u; i < static_cast<uint32_t>(recs.size()); ++i) {
+        const uint32_t slot_idx = old_type0_count + i;
+        if (slot_idx < 8u) mask |= static_cast<uint8_t>(1u << slot_idx);
+      }
+      *out_spliced_loose_part_mask = mask;
     }
     const uint32_t total_ents = static_cast<uint32_t>(old_ents.size() + recs.size());
     const uint32_t new_dir_end = AlUp((total_ents + 1u) * 8u, 16u);
@@ -1191,7 +1204,7 @@ SpliceOutput SpliceCostumeWith(const SpliceInput& in, bool reflections, bool* ad
           "SpliceCostume: TPR budget exceeded (" + std::to_string(out.tpr.size()) + " > " +
               std::to_string(in.budget_tpr) + ")");
 
-  out.cat = BuildMergedCat(in.base_cat, rigid_specs, type0_specs);
+  out.cat = BuildMergedCat(in.base_cat, rigid_specs, type0_specs, &out.spliced_loose_part_mask);
   Require(out.cat.size() <= in.budget_cat,
           "SpliceCostume: CAT budget exceeded (" + std::to_string(out.cat.size()) + " > " +
               std::to_string(in.budget_cat) + ")");

@@ -21,6 +21,7 @@
 
 #include "doa4_alpha_colours.h"
 #include "doa4_costume_moves.h"
+#include "doa4_doa2u_stages.h"
 #include "rollback/rb_announce.h"
 #include "rollback/rb_chain.h"
 #include "rollback/rb_d3d_shader_state.h"
@@ -36,8 +37,6 @@
 #include "rollback/rb_rewind.h"
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_rung2_glue.h"
-
-#include <xmmintrin.h>
 
 #include <algorithm>
 #include <chrono>
@@ -165,6 +164,7 @@ bool SaveViewWriteChecked(uint32_t address, const uint8_t* in, uint32_t n) {
 void SaveViewWrite(uint32_t address, const uint8_t* in, uint32_t n) { (void)SaveViewWriteChecked(address, in, n); }
 
 bool SaveViewCommitted(uint32_t address, uint32_t n);
+bool SaveViewRangesCommitted(const GuestRange* ranges, size_t count);
 
 bool SaveViewReadBe32(uint32_t address, uint32_t* out) {
   uint8_t b[4] = {};
@@ -201,6 +201,7 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   snap.pause_reset = doa4::np::PauseResetGet();
   snap.alpha_trail = doa4::alpha_colours::SnapshotTrailState();
   snap.moves = doa4::costume_moves::Snapshot();
+  snap.doa2u_stage = doa4::doa2u_stages::SnapshotRollbackState();
   uint32_t device = 0;
   if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device)) {
     snap.invalid_why = "device unreadable";
@@ -214,13 +215,22 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   }
   snap.device = device;
   const uint32_t decl_addr = device + rung2::kDeclOffset;
-  if (!SaveViewCommitted(decl_addr, 4) || !SaveViewRead(decl_addr, snap.decl, 4) ||
-      !CaptureD3dShaderState(device, &snap.d3d_shader_state, SaveViewRead, SaveViewCommitted) ||
-      !SaveViewCommitted(rung2::kD3dPresentCount, 4) || !SaveViewRead(rung2::kD3dPresentCount, snap.d3d, 4) ||
-      !SaveViewCommitted(rung2::kD3dRing1Index, 8) || !SaveViewRead(rung2::kD3dRing1Index, snap.d3d + 4, 8) ||
-      !SaveViewCommitted(rung2::kD3dRing1Slots, rung2::kD3dRing1SlotsBytes) ||
+  const GuestRange d3d_ranges[] = {
+      {decl_addr, 4u},
+      {device + kD3dVsFloatDirtyOffset, kD3dDirtyMasksBytes},
+      {device + kD3dFloatConstsOffset, kD3dFloatConstsBytes},
+      {device + kD3dBoolConstsOffset, kD3dBoolConstsBytes},
+      {rung2::kD3dPresentCount, 4u},
+      {rung2::kD3dRing1Index, 8u},
+      {rung2::kD3dRing1Slots, rung2::kD3dRing1SlotsBytes},
+      {rung2::kD3dRing2Index, 8u},
+  };
+  const auto already_committed = [](uint32_t, uint32_t) { return true; };
+  if (!SaveViewRangesCommitted(d3d_ranges, std::size(d3d_ranges)) || !SaveViewRead(decl_addr, snap.decl, 4) ||
+      !CaptureD3dShaderState(device, &snap.d3d_shader_state, SaveViewRead, already_committed) ||
+      !SaveViewRead(rung2::kD3dPresentCount, snap.d3d, 4) || !SaveViewRead(rung2::kD3dRing1Index, snap.d3d + 4, 8) ||
       !SaveViewRead(rung2::kD3dRing1Slots, snap.d3d_ring1_slots, rung2::kD3dRing1SlotsBytes) ||
-      !SaveViewCommitted(rung2::kD3dRing2Index, 8) || !SaveViewRead(rung2::kD3dRing2Index, snap.d3d + 12, 8)) {
+      !SaveViewRead(rung2::kD3dRing2Index, snap.d3d + 12, 8)) {
     snap.invalid_why = "d3d state unreadable";
     TheHostRing().Push(std::move(snap));
     return;
@@ -239,6 +249,33 @@ void FightStopOp(const FightTotals& totals) {
 // RangeCommitted): a cut asks for every fiber record and stack slice, on every live and re-simulated frame.
 bool SaveViewCommitted(uint32_t address, uint32_t n) {
   return rex::savestate::Enabled() && judge::RangeCommitted(&rex::savestate::SavePtr, address, n);
+}
+
+bool SaveViewRangesCommitted(const GuestRange* ranges, size_t count) {
+  if (!rex::savestate::Enabled()) return false;
+  if (count == 0) return true;
+  if (ranges == nullptr) return false;
+  judge::CommittedRange stack_buf[64];
+  std::vector<judge::CommittedRange> heap_buf;
+  judge::CommittedRange* dst = stack_buf;
+  if (count > std::size(stack_buf)) {
+    heap_buf.resize(count);
+    dst = heap_buf.data();
+  }
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = judge::CommittedRange{ranges[i].addr, ranges[i].size};
+  }
+  return judge::RangesCommitted(&rex::savestate::SavePtr, dst, count);
+}
+
+bool DeviceStateCommitted(uint32_t device) {
+  const GuestRange ranges[] = {
+      {device + rung2::kDeclOffset, 4u},
+      {device + kD3dVsFloatDirtyOffset, kD3dDirtyMasksBytes},
+      {device + kD3dFloatConstsOffset, kD3dFloatConstsBytes},
+      {device + kD3dBoolConstsOffset, kD3dBoolConstsBytes},
+  };
+  return SaveViewRangesCommitted(ranges, std::size(ranges));
 }
 
 // T15g fix 1 F3 (review C-M1): the memcpy puts back the cached MXCSR (fpscr.csr) but not the register; the generated
@@ -478,6 +515,7 @@ DriverOps MakeOps() {
   o.write_nv_batch = &WriteNvBatchOp;
   o.verbose_log = &RbVerboseLog;
   o.collect_guest_stacks = &CollectGuestStacksOp;
+  o.guest_ranges_committed = &SaveViewRangesCommitted;
   return o;
 }
 
@@ -541,7 +579,7 @@ Driver& TheDriver() { return *TheInstalled().driver; }
 // counters (closing can invoke inline CRI jobs), and dead guest stack bytes.
 void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
   const ::PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const doa4::np::ThreadClock saved_clock = doa4::np::det::SaveCurrentThreadClock();
   uint32_t saved_counters[doa4::np::det::kGlueCounterCount] = {};
   const bool have_counters = doa4::np::det::CountersGet(saved_counters, doa4::np::det::kGlueCounterCount);
@@ -566,7 +604,7 @@ void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
   }
   doa4::np::det::RestoreCurrentThreadClock(saved_clock);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 }  // namespace
@@ -621,8 +659,7 @@ bool CanRollbackToNpFrame(int64_t target_np, std::string* why) {
     return fail("device unreadable");
   }
   if (!rung2::DeviceInRange(device_now) || device_now != snap->device) return fail("device moved");
-  if (!SaveViewCommitted(device_now + rung2::kDeclOffset, 4)) return fail("device decl uncommitted");
-  if (!D3dShaderStateCommitted(device_now, SaveViewCommitted)) return fail("device shader state uncommitted");
+  if (!DeviceStateCommitted(device_now)) return fail("device state uncommitted");
   return true;
 }
 
@@ -638,6 +675,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
   }
   const uint32_t pre_load_adxf =
       (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const uint8_t pre_load_tier = doa4::doa2u_stages::ActiveTierForRollback();
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -656,6 +694,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     doa4::costume_moves::Restore(s.moves);
+    doa4::doa2u_stages::RestoreRollbackHostState(s.doa2u_stage);
     rewind::TheHold().Arm(a->target_np, a->current_np);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
@@ -682,6 +721,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_np, target_np, post_load_adxf);
     }
+    doa4::doa2u_stages::SyncRestoredGuestStage(ctx, base, pre_load_tier, snap.doa2u_stage);
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);
@@ -689,25 +729,41 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
   return r;
 }
 
-bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
+bool CanRollbackToRpoCuts(int64_t cur_cut_key, int64_t old_cut_key, std::string* why) {
   auto fail = [&](const std::string& w) {
     if (why != nullptr) *why = w;
     return false;
   };
-  if (target_cut_key < 0) return fail("invalid cut key");
+  if (cur_cut_key < 0) return fail("invalid cut key");
+  const bool check_old = old_cut_key < cur_cut_key;
+  if (check_old && old_cut_key < 0) return fail("invalid cut key");
   Driver& d = TheDriver();
   if (!d.Started() || d.Closing() || d.Dead()) return fail("driver not ready");
-  const uint32_t save_frame = d.SaveOfNpFrame(target_cut_key);
-  if (save_frame == 0) return fail("not in ring");
-  if (!rex::savestate::CanLoad(save_frame)) return fail("savestate not loadable");
-  const HostSnap* const snap = TheHostRing().FindByNp(target_cut_key);
-  if (snap == nullptr) return fail("no host snap");
-  if (!snap->valid) return fail(snap->invalid_why.empty() ? "invalid host snap" : snap->invalid_why);
-  if (snap->save_frame != save_frame) return fail("host snap frame mismatch");
-  const rewind::ClockResult cr = rewind::TheClocks().Check(snap->clocks);
-  if (cr.status != rewind::ClockStatus::kOk) {
-    return fail(std::string("clocks: ") + rewind::ClockStatusName(cr.status));
+
+  auto check_entry = [&](int64_t cut_key, uint32_t* out_device) -> bool {
+    const uint32_t save_frame = d.SaveOfNpFrame(cut_key);
+    if (save_frame == 0) return fail("not in ring");
+    if (!rex::savestate::CanLoad(save_frame)) return fail("savestate not loadable");
+    const HostSnap* const snap = TheHostRing().FindByNp(cut_key);
+    if (snap == nullptr) return fail("no host snap");
+    if (!snap->valid) return fail(snap->invalid_why.empty() ? "invalid host snap" : snap->invalid_why);
+    if (snap->save_frame != save_frame) return fail("host snap frame mismatch");
+    const rewind::ClockResult cr = rewind::TheClocks().Check(snap->clocks);
+    if (cr.status != rewind::ClockStatus::kOk) {
+      return fail(std::string("clocks: ") + rewind::ClockStatusName(cr.status));
+    }
+    *out_device = snap->device;
+    return true;
+  };
+
+  uint32_t cur_device = 0;
+  if (!check_entry(cur_cut_key, &cur_device)) return false;
+  if (check_old) {
+    uint32_t old_device = 0;
+    if (!check_entry(old_cut_key, &old_device)) return false;
+    if (old_device != cur_device) return fail("device moved");
   }
+
   if (doa4::np::det::ExtraVblanks() != 0) return fail("extra vblanks pending");
   if (doa4::np::det::LimiterPending() != 0) return fail("limiter pending");
   rewind::AudioSnap audio_now;
@@ -718,10 +774,13 @@ bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
   if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device_now)) {
     return fail("device unreadable");
   }
-  if (!rung2::DeviceInRange(device_now) || device_now != snap->device) return fail("device moved");
-  if (!SaveViewCommitted(device_now + rung2::kDeclOffset, 4)) return fail("device decl uncommitted");
-  if (!D3dShaderStateCommitted(device_now, SaveViewCommitted)) return fail("device shader state uncommitted");
+  if (!rung2::DeviceInRange(device_now) || device_now != cur_device) return fail("device moved");
+  if (!DeviceStateCommitted(device_now)) return fail("device state uncommitted");
   return true;
+}
+
+bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
+  return CanRollbackToRpoCuts(target_cut_key, target_cut_key, why);
 }
 
 bool RpoLoadCanRetry(int64_t target_cut_key, RbLoad refused) {
@@ -745,6 +804,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
   }
   const uint32_t pre_load_adxf =
       (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const uint8_t pre_load_tier = doa4::doa2u_stages::ActiveTierForRollback();
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -760,6 +820,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     doa4::costume_moves::Restore(s.moves);
+    doa4::doa2u_stages::RestoreRollbackHostState(s.doa2u_stage);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
       return false;
@@ -786,6 +847,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on RPO rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_cut_key, target_cut_key, post_load_adxf);
     }
+    doa4::doa2u_stages::SyncRestoredGuestStage(ctx, base, pre_load_tier, snap.doa2u_stage);
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);

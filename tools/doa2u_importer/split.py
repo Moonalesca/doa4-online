@@ -633,8 +633,9 @@ class _Planner:
                     self.one_costume(cos, v0, "own head cannot be cut: %s" % why, recipe=v0)
                     continue
                 parts.append(own["id"])
+                fitted_for_cos = {e["source"] for e, pid in fitted if pid is not None and cos in e["outfits"]}
                 for a in sorted(set(slots.values()) - {v0}):
-                    if _head_set(self.t["recipes"].get(a)) != (objs, rws):
+                    if a not in fitted_for_cos and _head_set(self.t["recipes"].get(a)) != (objs, rws):
                         self.note(cos, a, "row", "own head not offered: v0 only (%s's differs from %s's)" % (a, v0))
             for h in sorted(rows_by_h):
                 fit = [pid for e, pid in fitted if e["h"] == h and cos in e["outfits"]]

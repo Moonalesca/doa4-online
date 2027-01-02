@@ -50,8 +50,10 @@ void trail(PPCContext& ctx,uint8_t* base,uint32_t d,uint32_t owner,uint32_t part
  const auto s=d+4,pool=REX_LOAD_U32(s+16);require(pool,"trail pool");const auto phase=REX_LOAD_U8(owner+0x38748);const bool enabled=phase==1;
  REX_STORE_U8(s,enabled);if(enabled&&phase!=REX_LOAD_U8(owner+2))REX_STORE_U16(s+2,0);
  if(!REX_LOAD_U32(owner+0x38738)){
+  const auto count=REX_LOAD_U8(owner+16);require(count>0&&count<=32,"trail chain count");
   const auto nodes=REX_LOAD_U32(owner+88);require(nodes,"trail chain nodes");auto cursor=REX_LOAD_U8(s+1)&31u,p=pool+cursor*32;
-  auto pos=vector(base,nodes+5*64),segment=vector(base,nodes+5*64+16);for(unsigned k=0;k<3;++k)pos[k]+=segment[k];vector(base,p,pos);
+  const auto tip=nodes+uint32_t(count-1)*64u;
+  auto pos=vector(base,tip),segment=vector(base,tip+16);for(unsigned k=0;k<3;++k)pos[k]+=segment[k];vector(base,p,pos);
   if(enabled){static constexpr float sizes[]={1,2,3,2.3f,2,1.8f,1.7f,1.65f,1.61f,1.58f,1.55f};auto age=REX_LOAD_U16(s+2);float size;
    if(age<11){size=sizes[age];REX_STORE_U16(s+2,age+1);}else size=(float(random(base,s+52))*(1.f/32768.f))*.5f+1.f;
    put(base,p+20,size);put(base,p+16,std::bit_cast<float>(0x3f7fbe77u));

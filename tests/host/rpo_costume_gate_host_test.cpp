@@ -1381,6 +1381,27 @@ static void RoomRandomPickTests() {
     const gate::FixedPick p = gate::RoomRandomPick(s_alpha, m, &custom, [&] { return draws[i++]; });
     CHECK(p.character == 5 && p.costume == 4 && i == 4);
   }
+  // Lisa (15) with 5 retail + 13 kDoax2 in catalog: RoomRandomPick caps DOAX2 at exact 30%.
+  {
+    gate::RetailMax ml = m;
+    ml.by_character[15] = 5;
+    cat::Catalog lisa_cat;
+    for (uint8_t k = 0; k < 13; ++k) {
+      lisa_cat.entries.push_back(
+          {15, cat::EntryKind::kCustomAppended, uint8_t(5 + k), uint8_t(20 + k), 1, 1, FakeHash(uint8_t(80 + k)), 0,
+           0, cat::EntryCategory::kDoax2});
+    }
+    const uint32_t total_w = 10u * 5u * 13u;
+    uint32_t doax2_hits = 0u;
+    for (uint32_t r = 0u; r < total_w; ++r) {
+      const uint32_t draws[] = {15u, r};  // cell 15 = char 15 (Lisa)
+      size_t i = 0;
+      const gate::FixedPick p = gate::RoomRandomPick(s, ml, &lisa_cat, [&] { return draws[i++]; });
+      CHECK(p.character == 15 && p.costume < 18u);
+      if (p.costume >= 5u) ++doax2_hits;
+    }
+    CHECK(doax2_hits * 10u == total_w * 3u);
+  }
 }
 
 // ---- the test seam: every value back to its initial state ----
@@ -1616,6 +1637,106 @@ static void Alpha152RoomParityTests() {
   }
 }
 
+// ---- Crossplay select-parity bypass & retail Tag-stage capture ----
+static void CrossplaySelectBypassTests() {
+  // PC-PC rooms keep fixed all-unlock select parity; Xbox 360 crossplay rooms disable character/costume
+  // parity so PC matches console lockstep grids and costume counts, while keeping all 17 retail stages open.
+  CHECK(!gate::UseRoomSelectParity(/*in_room=*/false, /*crossplay=*/false));
+  CHECK(!gate::UseRoomSelectParity(/*in_room=*/false, /*crossplay=*/true));
+  CHECK(gate::UseRoomSelectParity(/*in_room=*/true, /*crossplay=*/false));
+  CHECK(!gate::UseRoomSelectParity(/*in_room=*/true, /*crossplay=*/true));
+  CHECK(!gate::UseRoomAllStages(/*in_room=*/false));
+  CHECK(gate::UseRoomAllStages(/*in_room=*/true));
+
+  // Per-character RANDOM costume row stays active offline and in PC-PC rooms, but is off in
+  // crossplay rooms so PC never adds a +1 costume row that stock Xbox 360 lacks.
+  CHECK(gate::AllowRandomCostumeSlot(/*np_online=*/false, /*select_window=*/true, /*random_slot=*/true,
+                                     /*crossplay=*/false));
+  CHECK(!gate::AllowRandomCostumeSlot(/*np_online=*/false, /*select_window=*/true, /*random_slot=*/true,
+                                      /*crossplay=*/true));
+  CHECK(!gate::AllowRandomCostumeSlot(/*np_online=*/true, /*select_window=*/true, /*random_slot=*/true,
+                                      /*crossplay=*/false));
+  CHECK(!gate::AllowRandomCostumeSlot(/*np_online=*/false, /*select_window=*/false, /*random_slot=*/true,
+                                      /*crossplay=*/false));
+  CHECK(!gate::AllowRandomCostumeSlot(/*np_online=*/false, /*select_window=*/true, /*random_slot=*/false,
+                                      /*crossplay=*/false));
+
+  // ClampCrossplaySnapshot clamps outgoing PC unlock snapshots DOWN to retail max (and Alpha-152 to 0)
+  // without ever raising locked characters/costumes or touching header/tail bytes, while forcing Tatami
+  // (byte 25) and Biolab Core (byte 26) to 1 so all 17 retail stages remain open online in crossplay.
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+  {
+    std::array<uint8_t, 35> short_snap{};
+    short_snap.fill(0x77);
+    CHECK(!gate::ClampCrossplaySnapshot(short_snap, s, m));
+    CHECK(short_snap[2] == 0x77);
+
+    std::array<uint8_t, 37> long_snap{};
+    long_snap.fill(0x88);
+    CHECK(!gate::ClampCrossplaySnapshot(long_snap, s, m));
+    CHECK(long_snap[2] == 0x88);
+  }
+  {
+    std::array<uint8_t, gate::kSnapshotBytes> snap{};
+    for (size_t i = 0; i < snap.size(); ++i) snap[i] = uint8_t(0xA0u + i);
+    for (size_t i = 0; i < gate::kProfileChars; ++i) {
+      const uint8_t c = s.profile_char[i];
+      if (i == 0) {
+        snap[2 + i] = 0;  // locked character: must stay 0
+      } else if (i == 1) {
+        snap[2 + i] = 1;  // partial unlock below RetailMax: must stay 1
+      } else if (i == kAlphaProfile) {
+        snap[2 + i] = 2;  // Alpha-152: must clamp to 0
+      } else {
+        snap[2 + i] = uint8_t(m.by_character[c] + 5u);  // custom/extra counts above RetailMax: clamp down
+      }
+    }
+    snap[25] = 0;  // Tatami locked in save: must be forced to 1
+    snap[26] = 0;  // Biolab locked in save: must be forced to 1
+    CHECK(gate::ClampCrossplaySnapshot(snap, s, m));
+    CHECK(snap[0] == 0xA0u && snap[1] == 0xA1u);
+    CHECK(snap[2 + 0] == 0u);
+    CHECK(snap[2 + 1] == std::min<uint8_t>(1u, m.by_character[s.profile_char[1]]));
+    CHECK(snap[2 + kAlphaProfile] == 0u);
+    for (size_t i = 2; i < gate::kProfileChars; ++i) {
+      if (i == kAlphaProfile) continue;
+      CHECK(snap[2 + i] == m.by_character[s.profile_char[i]]);
+    }
+    CHECK(snap[25] == 1u && snap[26] == 1u);
+    for (size_t i = 27; i < gate::kSnapshotBytes; ++i) CHECK(snap[i] == uint8_t(0xA0u + i));
+  }
+
+  // RetailTagStages capture, publication, and ResetForTest cleanup.
+  gate::ResetForTest();
+  CHECK(gate::CapturedRetailTagStages() == nullptr);
+  std::array<uint8_t, 16> bad16{};
+  std::array<uint8_t, 18> bad18{};
+  CHECK(!gate::CaptureRetailTagStages(0x14u, bad16).has_value());
+  CHECK(!gate::CaptureRetailTagStages(0x14u, bad18).has_value());
+  std::array<uint8_t, gate::kTagStageCount> tag17{};
+  tag17[3] = 1u;
+  tag17[14] = 1u;
+  tag17[15] = 1u;
+  const auto cap = gate::CaptureRetailTagStages(0x14u, tag17);
+  CHECK(cap.has_value());
+  CHECK(cap->default_cursor == 0x14u && cap->allowed == tag17);
+  gate::SetRetailTagStages(cap);
+  const gate::RetailTagStages* got = gate::CapturedRetailTagStages();
+  CHECK(got != nullptr && got->default_cursor == 0x14u && got->allowed == tag17);
+
+  // CrossplayTagDefaultCursor restores only the retail Tag default cursor (0x82C32AF7) in crossplay rooms when
+  // captured, leaving offline/PC-PC rooms and missing-capture states at the current byte.
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/false, 0xFFu, got) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/false, 0xFFu, nullptr) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0xFFu, nullptr) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0xFFu, got) == 0x14u);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0x14u, got) == 0x14u);
+
+  gate::ResetForTest();
+  CHECK(gate::CapturedRetailTagStages() == nullptr);
+}
+
 int main() {
   InitialValues();  // first: before any reset
   HostDraws();      // B2: its range check is the process's first HostDraw31
@@ -1645,6 +1766,7 @@ int main() {
   RandomCostumeSlotRoomInvariant();
   Mode3RandomPickDispatchTests();
   Alpha152RoomParityTests();
+  CrossplaySelectBypassTests();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

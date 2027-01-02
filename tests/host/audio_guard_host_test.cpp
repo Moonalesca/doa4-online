@@ -162,6 +162,25 @@ void TestReverbBufferSanitizer() {
   CHECK(LoadBeF32(mem.data() + ptrs[0]) == 0.0f);
 }
 
+// Mapped output channels need not share a common host base.
+void TestTranslatedReverbChannels() {
+  uint8_t first[8]{}, second[8]{}, unrelated[8]{};
+  StoreBeF32(first, 0.5f);
+  StoreBeF32(second, std::numeric_limits<float>::quiet_NaN());
+  StoreBeF32(unrelated, 0.75f);
+  uint8_t* channels[5]{first, nullptr, second, nullptr, nullptr};
+  int announced = 0;
+  CHECK(SanitizeBigEndianReverbChannels(channels, 2, [&](uint8_t* ptr, size_t bytes) {
+    CHECK(ptr == first || ptr == second);
+    CHECK(bytes == 8);
+    ++announced;
+  }));
+  CHECK(announced == 2);
+  CHECK(LoadBeF32(first) == 0.0f);
+  CHECK(LoadBeF32(second) == 0.0f);
+  CHECK(LoadBeF32(unrelated) == 0.75f);
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +190,7 @@ int main() {
   TestAvatarTvLifecycleDecisions();
   TestAvatarTvStopRangesPreserveLobbyAudio();
   TestReverbBufferSanitizer();
+  TestTranslatedReverbChannels();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

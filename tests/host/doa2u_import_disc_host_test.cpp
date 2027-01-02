@@ -397,14 +397,15 @@ void TestSourceStamp() {
                                        {"DOA2/datahdd2.afs", kHdd2},
                                        {"DOA2/DOA2.xbe", kXbe}};
   {
-    // The stamp's form: the absolute path, the size, the ticks; tab separated; LF.
+    // The stamp's form: the absolute path, the size, the ticks; tab separated; LF; then what this version extracts.
     const fs::path row = Row("stampform");
     const fs::path image = WriteImage(row, a);
     CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
     const std::string stamp = ReadAll(row / "t" / "DOA2" / "source.txt");
     const std::string prefix = fs::absolute(image).string() + "\t" + std::to_string(fs::file_size(image)) + "\t";
     CHECK(stamp.compare(0, prefix.size(), prefix) == 0);
-    CHECK(stamp.size() > prefix.size() + 1 && stamp.back() == '\n' && stamp.find('\n') == stamp.size() - 1);
+    const size_t line = stamp.find('\n');
+    CHECK(line > prefix.size() && line != std::string::npos && stamp.substr(line) == "\nextract 2\n");
     CHECK(!fs::exists(row / "t" / "DOA2" / "source.txt.tmp"));
   }
   {
@@ -519,52 +520,79 @@ void TestConstants() {
   CHECK(imp::kDiscChunk == uint64_t(8) * 1024 * 1024);
 }
 
-void TestSelectiveAfsCompaction() {
-  Group("selective AFS compaction keeps costume entries and drops stages");
-  auto put32 = [](std::string& s, size_t off, uint32_t v) {
-    s[off + 0] = char(v & 0xFFu);
-    s[off + 1] = char((v >> 8) & 0xFFu);
-    s[off + 2] = char((v >> 16) & 0xFFu);
-    s[off + 3] = char((v >> 24) & 0xFFu);
-  };
-  auto get32 = [](const std::string& s, size_t off) -> uint32_t {
-    return uint32_t(uint8_t(s[off])) | (uint32_t(uint8_t(s[off + 1])) << 8) |
-           (uint32_t(uint8_t(s[off + 2])) << 16) | (uint32_t(uint8_t(s[off + 3])) << 24);
-  };
-  auto build_afs = [&](const std::vector<std::pair<std::string, std::string>>& items) {
-    const uint32_t n = uint32_t(items.size());
-    const size_t hdr_end = ((8 + (n + 1) * 8 + 2047) / 2048) * 2048;
-    std::string out(hdr_end, '\0');
-    out[0] = 'A'; out[1] = 'F'; out[2] = 'S'; out[3] = '\0';
-    put32(out, 4, n);
-    size_t cur = hdr_end;
-    for (uint32_t i = 0; i < n; ++i) {
-      put32(out, 8 + i * 8, uint32_t(cur));
-      put32(out, 8 + i * 8 + 4, uint32_t(items[i].second.size()));
-      out.append(items[i].second);
-      const size_t pad = ((items[i].second.size() + 2047) / 2048) * 2048 - items[i].second.size();
-      out.append(pad, '\0');
-      cur += items[i].second.size() + pad;
-    }
-    const size_t ft_sz = size_t(n) * 48;
-    put32(out, 8 + n * 8, uint32_t(cur));
-    put32(out, 8 + n * 8 + 4, uint32_t(ft_sz));
-    std::string ft(ft_sz, '\0');
-    for (uint32_t i = 0; i < n; ++i) {
-      std::memcpy(ft.data() + i * 48, items[i].first.data(), std::min<size_t>(items[i].first.size(), 31));
-    }
-    out.append(ft);
-    const size_t pad = ((ft_sz + 2047) / 2048) * 2048 - ft_sz;
-    out.append(pad, '\0');
-    return out;
-  };
+using AfsItems = std::vector<std::pair<std::string, std::string>>;
 
+void Put32(std::string& s, size_t off, uint32_t v) {
+  s[off + 0] = char(v & 0xFFu);
+  s[off + 1] = char((v >> 8) & 0xFFu);
+  s[off + 2] = char((v >> 16) & 0xFFu);
+  s[off + 3] = char((v >> 24) & 0xFFu);
+}
+uint32_t Get32(const std::string& s, size_t off) {
+  return uint32_t(uint8_t(s[off])) | (uint32_t(uint8_t(s[off + 1])) << 8) |
+         (uint32_t(uint8_t(s[off + 2])) << 16) | (uint32_t(uint8_t(s[off + 3])) << 24);
+}
+
+// A whole archive, laid out as DOA2U's are.
+std::string BuildAfs(const AfsItems& items) {
+  const uint32_t n = uint32_t(items.size());
+  const size_t hdr_end = ((8 + (n + 1) * 8 + 2047) / 2048) * 2048;
+  std::string out(hdr_end, '\0');
+  out[0] = 'A'; out[1] = 'F'; out[2] = 'S'; out[3] = '\0';
+  Put32(out, 4, n);
+  size_t cur = hdr_end;
+  for (uint32_t i = 0; i < n; ++i) {
+    Put32(out, 8 + i * 8, uint32_t(cur));
+    Put32(out, 8 + i * 8 + 4, uint32_t(items[i].second.size()));
+    out.append(items[i].second);
+    const size_t pad = ((items[i].second.size() + 2047) / 2048) * 2048 - items[i].second.size();
+    out.append(pad, '\0');
+    cur += items[i].second.size() + pad;
+  }
+  const size_t ft_sz = size_t(n) * 48;
+  Put32(out, 8 + n * 8, uint32_t(cur));
+  Put32(out, 8 + n * 8 + 4, uint32_t(ft_sz));
+  std::string ft(ft_sz, '\0');
+  for (uint32_t i = 0; i < n; ++i) {
+    std::memcpy(ft.data() + i * 48, items[i].first.data(), std::min<size_t>(items[i].first.size(), 31));
+  }
+  out.append(ft);
+  const size_t pad = ((ft_sz + 2047) / 2048) * 2048 - ft_sz;
+  out.append(pad, '\0');
+  return out;
+}
+
+// What the extract makes of such an archive, worked out here from the header's description: the same table and names, an
+// entry that is not kept as offset 0 and size 0, the kept ones moved together, each at a multiple of 2048.
+std::string Compacted(const AfsItems& items, const std::vector<bool>& kept) {
+  const size_t n = items.size();
+  std::string out(((8 + (n + 1) * 8 + 2047) / 2048) * 2048, '\0');
+  std::string names(n * 48, '\0');
+  std::memcpy(out.data(), "AFS", 3);
+  Put32(out, 4, uint32_t(n));
+  for (size_t i = 0; i < n; ++i) {
+    std::memcpy(names.data() + i * 48, items[i].first.data(), items[i].first.size());
+    if (!kept[i]) continue;
+    Put32(out, 8 + i * 8, uint32_t(out.size()));
+    Put32(out, 12 + i * 8, uint32_t(items[i].second.size()));
+    out += items[i].second;
+    out.resize((out.size() + 2047) / 2048 * 2048, '\0');
+  }
+  Put32(out, 8 + n * 8, uint32_t(out.size()));
+  Put32(out, 12 + n * 8, uint32_t(names.size()));
+  out += names;
+  out.resize((out.size() + 2047) / 2048 * 2048, '\0');
+  return out;
+}
+
+void TestSelectiveAfsCompaction() {
+  Group("selective AFS compaction keeps costume entries and drops others");
   const std::string kas_xpr = Bytes(3000, 11);
   const std::string kas_cat = Bytes(1500, 12);
   const std::string stage_big = Bytes(60000, 13);
-  const std::string dvd = build_afs({{"stage_GL1.xpr", stage_big}, {"kas00.xpr", kas_xpr}, {"kas00.cat", kas_cat}});
-  const std::string hdd = build_afs({{"stage_DS1.xpr", stage_big}, {"efc0.xpr", Bytes(20000, 14)}});
-  const std::string hdd2 = build_afs({{"aya01.xpr", Bytes(2500, 15)}, {"stage_OH.xpr", stage_big}});
+  const std::string dvd = BuildAfs({{"stage_WM.xpr", stage_big}, {"kas00.xpr", kas_xpr}, {"kas00.cat", kas_cat}});
+  const std::string hdd = BuildAfs({{"stage_DS1.xpr", stage_big}, {"efc0.xpr", Bytes(20000, 14)}});
+  const std::string hdd2 = BuildAfs({{"aya01.xpr", Bytes(2500, 15)}, {"stage_OH.xpr", stage_big}});
 
   const fs::path row = Row("selective_afs");
   const fs::path image = WriteImage(row, {{"DOA2/datadvd.afs", dvd},
@@ -585,14 +613,14 @@ void TestSelectiveAfsCompaction() {
   CHECK(got_hdd2.size() < hdd2.size());
   // Entry count preserved, stage entry 0 zeroed, costume entries 1 and 2 byte-exact!
   CHECK(got_dvd.substr(0, 4) == std::string("AFS\0", 4));
-  CHECK(get32(got_dvd, 4) == 3u);
-  CHECK(get32(got_dvd, 8) == 0u && get32(got_dvd, 12) == 0u);
-  const uint32_t off1 = get32(got_dvd, 16), sz1 = get32(got_dvd, 20);
-  const uint32_t off2 = get32(got_dvd, 24), sz2 = get32(got_dvd, 28);
+  CHECK(Get32(got_dvd, 4) == 3u);
+  CHECK(Get32(got_dvd, 8) == 0u && Get32(got_dvd, 12) == 0u);
+  const uint32_t off1 = Get32(got_dvd, 16), sz1 = Get32(got_dvd, 20);
+  const uint32_t off2 = Get32(got_dvd, 24), sz2 = Get32(got_dvd, 28);
   CHECK(sz1 == kas_xpr.size() && got_dvd.substr(off1, sz1) == kas_xpr);
   CHECK(sz2 == kas_cat.size() && got_dvd.substr(off2, sz2) == kas_cat);
   // Filename table preserved and reachable.
-  const uint32_t ftoff = get32(got_dvd, 32), ftsz = get32(got_dvd, 36);
+  const uint32_t ftoff = Get32(got_dvd, 32), ftsz = Get32(got_dvd, 36);
   CHECK(ftsz == 3u * 48u && ftoff + ftsz <= got_dvd.size());
   CHECK(std::string(got_dvd.data() + ftoff + 48, 9) == "kas00.xpr");
   // The free-space check's number is what was written, far below the four whole files (0.4.46 review B3).
@@ -605,6 +633,134 @@ void TestSelectiveAfsCompaction() {
   const R r2 = imp::ExtractDoa2uFiles(image, target, [] { return false; }, pr2.Fn(), kSmallChunk);
   CHECK(r2.outcome == R::kOk);
   CHECK(pr2.calls.size() == 4);
+}
+
+// The entries the three stages are made from: the table in the design of the DOA2U stages, section 4.
+const std::vector<std::string> kStageEntries = {
+    "stage_GL1.xpr", "sGL1_dat.bin", "stage_BC.xpr", "sBC_dat.bin", "stage_SEA.xpr", "sSEA_dat.bin", "env_GL.wva",
+    "env_BC.wva",    "env_SEA.wva",  "stage_GL2.xpr", "sGL2_dat.bin", "pdg01.xpr",    "pdg01.cat"};
+
+std::string Upper(std::string s) {
+  for (char& c : s) c = (c >= 'a' && c <= 'z') ? char(c - 'a' + 'A') : c;
+  return s;
+}
+
+std::vector<fx::FakeFile> DiscOf(const AfsItems& dvd, const AfsItems& hdd, const AfsItems& hdd2) {
+  return {{"DOA2/datadvd.afs", BuildAfs(dvd)},
+          {"DOA2/datahdd.afs", BuildAfs(hdd)},
+          {"DOA2/datahdd2.afs", BuildAfs(hdd2)},
+          {"DOA2/DOA2.xbe", kXbe}};
+}
+
+void TestStageEntries() {
+  Group("the entries of the three stages are kept, by their whole name, in each archive");
+  CHECK(kStageEntries.size() == 13);
+  // Names that only look like one of them, and a large stage that nobody asks for.
+  const std::vector<std::string> others = {"stage_GL1x.xpr", "stage_GL3.xpr",     "xstage_GL1.xpr", "stage_GL1",
+                                           "stage_GL1.cat",  "stage_GL1.xpr.bak", "sGL1_dat.bin2",  "sGL3_dat.bin",
+                                           "env_GLX.wva",    "pdg02.xpr",         "pdg01.wva",      "stage_DS1.xpr"};
+  AfsItems items, without;  // `without`: the same archive, but its stage entries have names that nobody asks for
+  std::vector<bool> kept, kept_without;
+  uint64_t stage_bytes = 0;
+  int seed = 50;
+  for (size_t i = 0; i < std::max(kStageEntries.size(), others.size()); ++i) {
+    if (i < others.size()) {
+      items.emplace_back(others[i], Bytes(i + 1 == others.size() ? 60000 : 900 + i, ++seed));
+      without.push_back(items.back());
+      kept.push_back(false);
+      kept_without.push_back(false);
+    }
+    if (i < kStageEntries.size()) {
+      items.emplace_back(kStageEntries[i], Bytes(1000 + 500 * i, ++seed));
+      without.emplace_back("other" + std::to_string(i) + ".bin", items.back().second);
+      kept.push_back(true);
+      kept_without.push_back(false);
+      stage_bytes += (items.back().second.size() + 2047) / 2048 * 2048;
+    }
+  }
+  items.emplace_back("kas00.xpr", Bytes(3000, 11));
+  without.push_back(items.back());
+  kept.push_back(true);
+  kept_without.push_back(true);
+  AfsItems upper = items;
+  for (auto& [name, data] : upper) name = Upper(name);
+
+  const fs::path row = Row("stage_entries");
+  const fs::path image = WriteImage(row, DiscOf(items, upper, items));
+  CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+  CHECK(ReadAll(row / "t" / "DOA2" / "datadvd.afs") == Compacted(items, kept));
+  CHECK(ReadAll(row / "t" / "DOA2" / "datahdd.afs") == Compacted(upper, kept));
+  CHECK(ReadAll(row / "t" / "DOA2" / "datahdd2.afs") == Compacted(items, kept));
+  for (size_t i = 0; i < items.size(); ++i) {  // the same, entry by entry, so that a failure names one
+    const std::string got = ReadAll(row / "t" / "DOA2" / "datahdd.afs");
+    const bool is_kept = got.size() > 12 + i * 8 && Get32(got, 12 + i * 8) == items[i].second.size();
+    if (is_kept != kept[i]) std::printf("  %s is %s\n", items[i].first.c_str(), is_kept ? "kept" : "dropped");
+    CHECK(is_kept == kept[i]);
+  }
+
+  // The free-space figure grows by exactly these entries, in each of the three archives.
+  const fs::path row2 = Row("stage_entries_without");
+  const fs::path image2 = WriteImage(row2, DiscOf(without, without, without));
+  const auto with_stages = imp::Doa2uExtractBytes(image), costumes_only = imp::Doa2uExtractBytes(image2);
+  CHECK(with_stages && costumes_only && *with_stages == *costumes_only + 3 * stage_bytes);
+  CHECK(imp::ExtractDoa2uFiles(image2, row2 / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+  CHECK(ReadAll(row2 / "t" / "DOA2" / "datadvd.afs") == Compacted(without, kept_without));
+}
+
+void TestCostumesOnly() {
+  Group("archives without these entries give what they gave before");
+  const AfsItems items = {{"kas00.xpr", Bytes(3000, 11)}, {"stage_DS1.xpr", Bytes(60000, 13)}, {"KAS00.CAT", Bytes(1500, 12)},
+                          {"efc0.xpr", Bytes(20000, 14)}, {"zac123.xpr", Bytes(2048, 15)},     {"kas0x.xpr", Bytes(700, 16)},
+                          {"tng01.cat", Bytes(1, 17)},    {"pdg00.xpr", Bytes(900, 18)}};
+  const std::vector<bool> kept = {true, false, true, false, true, false, true, false};
+  const fs::path row = Row("costumes_only");
+  const fs::path image = WriteImage(row, DiscOf(items, items, items));
+  CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+  for (const char* name : {"datadvd.afs", "datahdd.afs", "datahdd2.afs"}) {
+    CHECK(ReadAll(row / "t" / "DOA2" / name) == Compacted(items, kept));
+  }
+}
+
+void TestOlderExtract() {
+  Group("a finished folder of an older version is made anew, one of this version is used again");
+  const std::vector<fx::FakeFile> files = {{"DOA2/datadvd.afs", kDvd},
+                                           {"DOA2/datahdd.afs", kHdd},
+                                           {"DOA2/datahdd2.afs", kHdd2},
+                                           {"DOA2/DOA2.xbe", kXbe}};
+  const std::vector<std::pair<std::string, std::string>> right = {
+      {"datadvd.afs", kDvd}, {"datahdd.afs", kHdd}, {"datahdd2.afs", kHdd2}, {"DOA2.xbe", kXbe}};
+  for (const bool from_source : {false, true}) {  // both ways in: a picked file, and an opened source
+    const fs::path row = Row(from_source ? "older_source" : "older_file");
+    const fs::path image = WriteImage(row, files), out = row / "t" / "DOA2";
+    const auto extract = [&] {
+      if (!from_source) return imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk);
+      FaultSource source(fx::BuildImage(files));
+      return imp::ExtractDoa2uFilesFrom(source, "a.iso", row / "t", nullptr, nullptr, kSmallChunk);
+    };
+    // Other bytes at the same size show whether a file is kept or copied again.
+    const auto mark_all = [&] {
+      for (const auto& [name, data] : right) CHECK(WriteAll(out / name, std::string(data.size(), 'Z')));
+    };
+    CHECK(extract().outcome == R::kOk);
+    const std::string stamp = ReadAll(out / "source.txt");
+    const std::string added = "extract 2\n";
+    CHECK(stamp.size() > added.size() && stamp.substr(stamp.size() - std::min(stamp.size(), added.size())) == added);
+    const std::string old_stamp = stamp.substr(0, stamp.find('\n') + 1);  // all that the older version wrote
+    CHECK(old_stamp + added == stamp);
+
+    mark_all();
+    CHECK(extract().outcome == R::kOk);
+    for (const auto& [name, data] : right) CHECK(ReadAll(out / name) == std::string(data.size(), 'Z'));
+
+    for (const std::string& other : {old_stamp, old_stamp + "extract 1\n", old_stamp + "extract 3\n", stamp + "more\n"}) {
+      mark_all();
+      CHECK(WriteAll(out / "source.txt", other));
+      CHECK(extract().outcome == R::kOk);
+      for (const auto& [name, data] : right) CHECK(ReadAll(out / name) == data);
+      CHECK(ReadAll(out / "source.txt") == stamp);
+      CHECK(Count(out) == 5);
+    }
+  }
 }
 
 // 0.4.46 review B3: the bytes the extract writes, asked before anything is copied.
@@ -659,6 +815,9 @@ int main() {
   TestSourceStamp();
   TestNoWriteAccess();
   TestSelectiveAfsCompaction();
+  TestStageEntries();
+  TestCostumesOnly();
+  TestOlderExtract();
   TestExtractBytes();
   if (g_failures == 0) {
     fs::remove_all(g_data, ec);

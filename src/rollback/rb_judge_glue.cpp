@@ -90,6 +90,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/memory/mapped_ptr.h>
 #include <rex/savestate.h>
 
 #include "doa4_sdk.h"

@@ -170,10 +170,13 @@ double NpRemainder(double a, double b) {
 }
 
 // The triangles of the non-native parts with an index buffer, positions minus own (the (P, T) of _trim_copy :121-131
-// and of top_snap :255-265); owner < 0 takes every owner.
-void Surface(const std::vector<Part*>& parts, const Vec3& own, int64_t owner, std::vector<Vec3>& P, std::vector<Tri>& T) {
+// and of top_snap :255-265); owner < 0 takes every owner. skip_model (when non-null) omits that model's parts (used by
+// TopSnap so suit accessories attached to neck_oid, such as vay_sk_d's halter neck-tie ribbon, cannot outrank the body
+// skin neck's top ring).
+void Surface(const std::vector<Part*>& parts, const Vec3& own, int64_t owner, std::vector<Vec3>& P, std::vector<Tri>& T,
+             const Model* skip_model = nullptr) {
   for (const Part* p : parts) {
-    if (p->native || (owner >= 0 && p->owner != owner) || p->ib.empty()) continue;
+    if (p->native || (skip_model && p->model == skip_model) || (owner >= 0 && p->owner != owner) || p->ib.empty()) continue;
     const int64_t off = static_cast<int64_t>(P.size());
     for (const auto& v : p->verts) P.push_back(Vec3{v.pos[0] - own[0], v.pos[1] - own[1], v.pos[2] - own[2]});
     const std::vector<uint16_t> idx = UnpackH(p->ib, p->icount);
@@ -183,7 +186,7 @@ void Surface(const std::vector<Part*>& parts, const Vec3& own, int64_t owner, st
 
 // top_snap (:232-304)
 void TopSnap(const std::vector<Part*>& parts, int64_t neck_oid, const Vec3& own, const HeadPiece& hp, double cx, double cz,
-             double margin) {
+             double margin, const Model* suit) {
   // the piece's top ring: its open loop with the highest mean y (max: first wins), sorted by angle
   const Loops hl = OpenLoops(hp.P, hp.T);
   auto mean_y = [](const Loops& l, const std::vector<int64_t>& L) {
@@ -210,10 +213,10 @@ void TopSnap(const std::vector<Part*>& parts, int64_t neck_oid, const Vec3& own,
     rr.push_back(Hypot(At(ring, i)[0] - cx, At(ring, i)[2] - cz));
   }
 
-  // the converted neck's own surface, local to the neck node
+  // the converted body neck's own surface, local to the neck node (exclude suit accessories attached to neck_oid)
   std::vector<Vec3> P;
   std::vector<Tri> T;
-  Surface(parts, own, neck_oid, P, T);
+  Surface(parts, own, neck_oid, P, T, suit);
   const Loops nl = OpenLoops(P, T);
   double y_lo = hp.P.at(0)[1], y_hi = hp.P.at(0)[1];
   for (const Vec3& v : hp.P) y_lo = std::min(y_lo, v[1]), y_hi = std::max(y_hi, v[1]);
@@ -240,7 +243,7 @@ void TopSnap(const std::vector<Part*>& parts, int64_t neck_oid, const Vec3& own,
     new_of[KeyOf(q[0], q[1], q[2])] = Vec3{cx + dx * s, y_t, cz + dz * s};
   }
   for (Part* p : parts) {
-    if (p->native) continue;
+    if (p->native || (suit && p->model == suit)) continue;
     for (auto& v : p->verts) {
       const auto it = new_of.find(KeyOf(v.pos[0] - own[0], v.pos[1] - own[1], v.pos[2] - own[2]));
       if (it != new_of.end()) v.pos = Vec3{it->second[0] + own[0], it->second[1] + own[1], it->second[2] + own[2]};
@@ -545,7 +548,7 @@ void Cover(std::vector<std::optional<core::Object>>& objects, const core::PyDict
   for (const auto& ob : objects)
     if (ob)
       for (Part* p : ob->ps) parts.push_back(p);
-  if (snap_top) TopSnap(parts, neck_oid, own, hp, cx, cz, margin);
+  if (snap_top) TopSnap(parts, neck_oid, own, hp, cx, cz, margin, suit);
   std::set<const Part*> seen;
   for (Part* p : parts) {
     if (p->native || seen.count(p)) continue;

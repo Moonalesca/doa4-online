@@ -409,7 +409,7 @@ void Transport::Impl::WaitForWork() {
   const int64_t wait_us = std::max<int64_t>(0, next - NowUs());
   const timespec timeout{time_t(wait_us / 1000000), long(wait_us % 1000000) * 1000};
   pollfd waits[2] = {{sock, POLLIN, 0}, {wake, POLLIN, 0}};
-  if (ppoll(waits, 2, &timeout, nullptr) > 0 && (waits[1].revents & POLLIN)) posix::Consume(wake);
+  if (posix::Poll(waits, 2, &timeout) > 0 && (waits[1].revents & POLLIN)) posix::Consume(wake);
 }
 #endif
 

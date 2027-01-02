@@ -39,6 +39,7 @@
 
 #include "doa4_acc_manifest.h"
 #include "doa4_gamefiles.h"
+#include "doa4_rename_noreplace.h"
 #include "doa4_suitconv_num.h"
 
 namespace doa4::acc {
@@ -68,24 +69,12 @@ std::string Utf8(const fs::path& p) {
 std::string OsError(DWORD e) { return "Windows error " + std::to_string(e); }
 DWORD LastOsError() { return GetLastError(); }
 bool IsBlocked(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED; }
-
-bool RenameNoReplace(const fs::path& from, const fs::path& to, DWORD* err) {
-  if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
-  *err = GetLastError();
-  return false;
-}
 #else
 using DWORD = uint32_t;
 std::string Utf8(const fs::path& p) { return doa4::Utf8(p); }
 std::string OsError(DWORD e) { return std::string(std::strerror(int(e))) + " (errno " + std::to_string(e) + ")"; }
 DWORD LastOsError() { return DWORD(errno); }
 bool IsBlocked(DWORD e) { return e == EBUSY; }
-
-bool RenameNoReplace(const fs::path& from, const fs::path& to, DWORD* err) {
-  if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
-  *err = DWORD(errno);
-  return false;
-}
 
 bool WriteAll(int fd, const void* data, size_t n) {
   const auto* p = static_cast<const char*>(data);
@@ -99,6 +88,13 @@ bool WriteAll(int fd, const void* data, size_t n) {
   return true;
 }
 #endif
+
+bool RenameNoReplace(const fs::path& from, const fs::path& to, DWORD* err) {
+  uint32_t os_err = 0;
+  if (doa4::rename_noreplace::RenameNoReplace(from, to, &os_err)) return true;
+  *err = static_cast<DWORD>(os_err);
+  return false;
+}
 
 bool Exists(const fs::path& p) {
   std::error_code ec;

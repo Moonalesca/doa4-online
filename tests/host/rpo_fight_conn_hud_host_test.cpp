@@ -223,6 +223,26 @@ static void TestPublishTtlAndClear() {
   // Explicit Clear() bypasses debounce and hides immediately (pause menu / leaving fight / offline).
   Clear();
   CHECK(Published(4048) == Snapshot{});
+
+  // OnLiveFrameTop: refreshes TTL while live gamertags were drawn on the previous frame,
+  // hides cleanly when live frames stop drawing gamertags (e.g. victory scene), and clears immediately if ineligible.
+  Publish(snap, 5000);
+  NoteLiveNameplatesDrawn();
+  OnLiveFrameTop(/*hud_eligible=*/true, 5000 + kHudStaleMs);
+  CHECK(Published(5000 + kHudStaleMs + 500) == snap);
+  // Previous frame drew nothing (e.g. victory scene skipped sub_823CC5B8): does NOT touch TTL forever; hides in kHideDebounceFrames.
+  for (uint8_t m = 1; m < kHideDebounceFrames; ++m) {
+    OnLiveFrameTop(/*hud_eligible=*/true, 10600 + uint64_t(m) * 16u);
+    CHECK(Published(10600 + uint64_t(m) * 16u) == snap);
+  }
+  OnLiveFrameTop(/*hud_eligible=*/true, 10600 + uint64_t(kHideDebounceFrames) * 16u);
+  CHECK(Published(10600 + uint64_t(kHideDebounceFrames) * 16u) == Snapshot{});
+
+  // Ineligible frame head (e.g. HUD mode left fight or pause menu opened) clears immediately even after a drawn frame.
+  Publish(snap, 12000);
+  NoteLiveNameplatesDrawn();
+  OnLiveFrameTop(/*hud_eligible=*/false, 12016);
+  CHECK(Published(12016) == Snapshot{});
 }
 
 static void TestVerticalAlignment() {

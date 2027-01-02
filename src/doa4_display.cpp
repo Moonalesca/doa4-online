@@ -88,21 +88,32 @@ void DropModeText(std::vector<ExclusiveMode>& modes, const std::string& text) {
               modes.end());
 }
 
-NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y) {
+NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y, int lines,
+                             float item_spacing_y) {
+  const int n = lines > 1 ? lines : 1;
   NoticeLayout l;
   l.center_y = display_h * (kNoticeBandTop + kNoticeBandBottom) / 2;
   l.font_scale = kNoticeBaseFontScale * kNoticeScale;
   l.pad_x = pad_x * kNoticeScale;
   l.pad_y = pad_y * kNoticeScale;
-  const float height = font_px * l.font_scale + 2 * l.pad_y;
+  l.line_gap = n > 1 ? item_spacing_y * kNoticeScale : 0.0f;
+  const float height = float(n) * font_px * l.font_scale + float(n - 1) * l.line_gap + 2 * l.pad_y;
   const float room = display_h * (kNoticeBandBottom - kNoticeBandTop - 2 * kNoticeMargin);
   if (height > room && height > 0) {
     const float k = room / height;
     l.font_scale *= k;
     l.pad_x *= k;
     l.pad_y *= k;
+    l.line_gap *= k;
   }
   return l;
+}
+
+float FitNoticeScaleForWidth(float font_scale, float widest_line_at_scale, float pad_x, float max_box_w) {
+  const float avail = max_box_w - 2.0f * pad_x;
+  if (font_scale <= 0.0f || widest_line_at_scale <= 0.0f || avail <= 0.0f) return font_scale;
+  if (widest_line_at_scale <= avail) return font_scale;
+  return font_scale * (avail / widest_line_at_scale);
 }
 
 PictureRect PictureRectFor(float display_w, float display_h, bool letterbox) {

@@ -471,6 +471,7 @@ class Recipe:
             "-DDOA4_DOA2U_TEST_NP=OFF",
             "-DDOA4_DOA2U_EYE_COUNTERS=OFF",
             "-DDOA4_DOA2U_PORTRAIT_TEST=OFF",
+            "-DDOA4_STAGES_TEST_NP=OFF",
             "-DDOA4_RELEASE_CHANNEL=alpha",
             "-DDOA4_ROLLBACK_TARGET=OFF",
         ]

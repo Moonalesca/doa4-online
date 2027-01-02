@@ -2798,6 +2798,42 @@ void TestMode2GuestStacks() {
     Check("(mode2) uncommitted guest stack refuses LoadFrame before DrainGpu/Load",
           r == RbLoad::kNotLoadable && Pos(w.calls, "drain(100)") == SIZE_MAX && Pos(w.calls, "load(1)") == SIZE_MAX);
   }
+  // 3. Batched guest_ranges_committed fast path & fallback on uncommitted record/stack.
+  {
+    static size_t batch_calls = 0;
+    batch_calls = 0;
+    DriverOps ops = Ops();
+    ops.collect_guest_stacks = collector;
+    ops.guest_ranges_committed = [](const doa4::rb::GuestRange* ranges, size_t count) -> bool {
+      ++batch_calls;
+      for (size_t i = 0; i < count; ++i) {
+        if (!FakeCommitted(ranges[i].addr, ranges[i].size)) return false;
+      }
+      return true;
+    };
+    World w;
+    W = &w;
+    w.registry = {kRecA, kRecC};
+    w.mem[kRecA].assign(doa4::rb::kFiberRecordBytes, 0x11u);
+    w.mem[kRecC].assign(doa4::rb::kFiberRecordBytes, 0x22u);
+    w.mem[kStk1].assign(kStk1Len, 0xA1u);
+    w.mem[kStk2].assign(kStk2Len, 0xB2u);
+    Driver d(ops, DriverConfig{});
+    D = &d;
+    FakeCtx ctx{};
+    d.Cut(&ctx, sizeof ctx, true, 100);
+    d.Cut(&ctx, sizeof ctx, true, 101);
+    const size_t calls_before_load = batch_calls;
+    const RbLoad ok = d.LoadCut(&ctx, sizeof ctx, 1);
+    Check("(mode2) batched guest_ranges_committed used in BuildBlock and LoadFrame (1 call on Load)",
+          ok == RbLoad::kOk && calls_before_load == 4 && batch_calls == 5);
+    // Re-cut frame 2, mark kRecC uncommitted, and verify fallback logs and increments records_uncommitted.
+    d.Cut(&ctx, sizeof ctx, true, 101);
+    w.uncommitted = {kRecC};
+    const RbLoad fail_r = d.LoadCut(&ctx, sizeof ctx, 1);
+    Check("(mode2) batched guest_ranges_committed failure falls back to exact record refusal counter",
+          fail_r == RbLoad::kNotLoadable && d.Totals().records_uncommitted.load() == 1);
+  }
 }
 
 }  // namespace

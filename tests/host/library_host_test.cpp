@@ -1779,6 +1779,93 @@ static std::optional<std::filesystem::path> GameDir() {
   return std::filesystem::path(v);
 }
 
+static void TestLoadLegacyReusesPrecheckedSources() {
+  class CountingSource final : public doa4::afs::Source {
+   public:
+    CountingSource(std::vector<uint8_t> data, std::atomic<int>* reads)
+        : data_(std::move(data)), reads_(reads) {}
+    uint64_t size() const override { return data_.size(); }
+    bool Read(uint64_t offset, void* dst, size_t n) const override {
+      if (reads_) reads_->fetch_add(1, std::memory_order_relaxed);
+      if (offset > data_.size() || n > data_.size() - offset) return false;
+      if (n) std::memcpy(dst, data_.data() + offset, n);
+      return true;
+    }
+   private:
+    std::vector<uint8_t> data_;
+    std::atomic<int>* reads_;
+  };
+
+  const fs::path user = g_root / "legacy_prechecked";
+  const fs::path legacy = user / "doax2_suits";
+  const std::vector<uint8_t> a_tpr = Content("pre_a.tpr", 40);
+  const std::vector<uint8_t> a_cat = Content("pre_a.cat", 50);
+  const std::vector<uint8_t> b_tpr = Content("pre_b.tpr", 40);
+  const std::vector<uint8_t> b_cat = Content("pre_b.cat", 50);
+  const std::vector<uint8_t> c_tpr = Content("pre_c.tpr", 40);
+  const std::vector<uint8_t> c_cat = Content("pre_c.cat", 50);
+  // Only suit c lives on disk; suit a's files are NOT on disk (proving prechecked sources are reused without re-reading disk),
+  // and suit b has a stale SHA-1 in prechecked so it must fall back to disk!
+  WriteBytes(legacy / "pre_b.tpr", b_tpr);
+  WriteBytes(legacy / "pre_b.cat", b_cat);
+  WriteBytes(legacy / "pre_c.tpr", c_tpr);
+  WriteBytes(legacy / "pre_c.cat", c_cat);
+
+  std::string m = "doax2-suits 1\nconverter t7\n";
+  auto add_suit = [&](int ch, const std::string& part, const std::string& design, const std::string& tn,
+                      const std::vector<uint8_t>& tb, const std::string& cn, const std::vector<uint8_t>& cb, int num) {
+    m += "suit " + std::to_string(ch) + " append " + std::to_string(num) + " " + std::to_string(num + 1) + " " + part +
+         " " + design + " 0 " + tn + " " + std::to_string(tb.size()) + " " + ShaOf(tb) + " " + cn + " " +
+         std::to_string(cb.size()) + " " + ShaOf(cb) + "\n";
+  };
+  add_suit(5, "511 512", "vks_pre_a", "pre_a.tpr", a_tpr, "pre_a.cat", a_cat, 600);
+  add_suit(5, "511 512", "vks_pre_b", "pre_b.tpr", b_tpr, "pre_b.cat", b_cat, 602);
+  add_suit(1, "- -", "tina_pre_c", "pre_c.tpr", c_tpr, "pre_c.cat", c_cat, 604);
+  WriteText(legacy / "manifest.txt", m);
+
+  std::atomic<int> a_reads{0};
+  auto src_a_tpr = std::make_shared<CountingSource>(a_tpr, &a_reads);
+  auto src_a_cat = std::make_shared<CountingSource>(a_cat, &a_reads);
+  auto stale_b_tpr = std::make_shared<CountingSource>(b_tpr, nullptr);
+
+  doa4::library::PrecheckedMap prechecked;
+  prechecked["pre_a.tpr"] = doa4::library::PrecheckedFile{a_tpr.size(), ShaOf(a_tpr), src_a_tpr};
+  prechecked["pre_a.cat"] = doa4::library::PrecheckedFile{a_cat.size(), ShaOf(a_cat), src_a_cat};
+  prechecked["pre_b.tpr"] = doa4::library::PrecheckedFile{b_tpr.size(), Sha('0'), stale_b_tpr};  // mismatched SHA-1 -> must not reuse
+
+  const Loaded l = Load(user, TestHeads, &prechecked);
+  CheckLines("prechecked: skipped", l.skipped, {});
+  CHECK(l.outfits.size() == 3);
+  if (l.outfits.size() == 3) {
+    CHECK(l.outfits[0].outfit.label == "vks_pre_a");
+    CHECK(l.outfits[0].bodies.size() == 1);
+    CHECK(l.outfits[0].bodies[0].tpr.get() == src_a_tpr.get());
+    CHECK(l.outfits[0].bodies[0].cat.get() == src_a_cat.get());
+    // Reused without hashing/reading again!
+    CHECK(a_reads.load() == 0);
+    // Suit b fell back to disk (did not reuse stale_b_tpr) and still loaded cleanly.
+    CHECK(l.outfits[1].outfit.label == "vks_pre_b");
+    CHECK(l.outfits[1].bodies.size() == 1 && l.outfits[1].bodies[0].tpr.get() != stale_b_tpr.get());
+    CHECK(l.outfits[2].outfit.label == "tina_pre_c");
+  }
+
+  // When every required legacy file is prechecked, Load must not even fail on a missing/unreadable pack on disk.
+  const fs::path user_all = g_root / "legacy_all_prechecked";
+  const fs::path legacy_all = user_all / "doax2_suits";
+  std::string m2 = "doax2-suits 1\nconverter t7\n";
+  m2 += "suit 5 append 600 601 511 512 vks_only 0 pre_a.tpr " + std::to_string(a_tpr.size()) + " " + ShaOf(a_tpr) +
+        " pre_a.cat " + std::to_string(a_cat.size()) + " " + ShaOf(a_cat) + "\n";
+  WriteText(legacy_all / "manifest.txt", m2);
+  a_reads.store(0);
+  const Loaded l2 = Load(user_all, TestHeads, &prechecked);
+  CheckLines("all prechecked: skipped", l2.skipped, {});
+  CHECK(l2.outfits.size() == 1 && l2.outfits[0].bodies[0].tpr.get() == src_a_tpr.get());
+  CHECK(a_reads.load() == 0);
+  std::error_code rm_ec;
+  fs::remove_all(user, rm_ec);
+  fs::remove_all(user_all, rm_ec);
+}
+
 int main() {
   TestIdentityPins();
   TestIdentityDependsOn();
@@ -1790,6 +1877,7 @@ int main() {
   TestManifestCases();
   TestFromSuits();
   TestLoad();
+  TestLoadLegacyReusesPrecheckedSources();
   std::string why;
   const std::optional<doa4_test::CostumeImage> image = doa4_test::LoadCostumeImage(&why);
   if (image) {

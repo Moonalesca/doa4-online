@@ -48,9 +48,12 @@
 #include <vector>
 
 #include <rex/logging/log_category.h>
+#include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/savestate.h>
 
+#include "doa4_acc_runtime.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_costume_art.h"
 #include "doa4_costume_looks.h"
@@ -64,6 +67,8 @@
 extern "C" {
 REX_EXTERN(__imp__sub_8234F538);
 REX_EXTERN(__imp__sub_82337708);
+REX_EXTERN(__imp__sub_8233F568);
+REX_EXTERN(__imp__sub_824227D0);
 REX_EXTERN(__imp__sub_82334FE8);
 REX_EXTERN(__imp__sub_8234F9A8);
 REX_EXTERN(__imp__sub_82736BA8);
@@ -74,6 +79,7 @@ REX_EXTERN(__imp__sub_8245C0A8);
 REX_EXTERN(__imp__sub_8245BF38);
 REX_EXTERN(__imp__sub_8245D538);
 REX_EXTERN(__imp__sub_8245C8D0);
+bool doa4_rpo_acc_blocked();
 }
 
 namespace doa4::costume_moves {
@@ -571,12 +577,81 @@ REX_HOOK_RAW(sub_8234F538) {
   if (cm::Installed() && fighter < 4 && slot < cm::kModelSlots) cm::StepLightsAndHat(base, fighter, slot);
 }
 
+REX_HOOK_RAW(sub_8233F568) {
+  const uint32_t part_addr = ctx.r3.u32;
+  const uint32_t desc_addr = ctx.r4.u32;
+  const uint8_t desc_kind = desc_addr != 0u ? *rex::memory::GuestPtr<const uint8_t*>(base, desc_addr) : 0u;
+  __imp__sub_8233F568(ctx, base);
+  const auto part = doa4::acc::TagKnockoffModelPart(part_addr);
+  if (!part.has_value()) return;
+  const bool tag_mode = base[doa4::acc::kTagFlagAddr] != 0u;
+  const uint8_t acc_mask = doa4::acc::GuestSlotAccessoryLoosePartMask(part->slot);
+  if (doa4::acc::ShouldRestoreTagKnockoffKind(desc_kind, tag_mode, doa4::acc::RuntimeActive(),
+                                              doa4_rpo_acc_blocked(), acc_mask, part->part_index)) {
+    uint8_t* const part_kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);
+    DOA4_RB_ANNOUNCE(part_kind_ptr, 1);
+    *part_kind_ptr = desc_kind;
+  }
+}
+
+REX_HOOK_RAW(sub_824227D0) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const int32_t mode = ctx.r3.s32;
+  __imp__sub_824227D0(ctx, base);
+  if (mode == 0 || !doa4::acc::IsMidFightTagPartnerResetReturn(lr)) return;
+  if (!doa4::acc::RuntimeActive() || doa4_rpo_acc_blocked()) return;
+  const uint32_t selector = rex::memory::load_and_swap<uint32_t>(base + doa4::acc::kTagPartnerSelectorAddr);
+  const uint32_t partner_rec = doa4::acc::TagPartnerRecordAddr(selector);
+  const uint8_t model_slot = base[partner_rec + doa4::acc::kTagPartnerModelSlotOffset];
+  if (model_slot >= doa4::acc::kMatchSlotCount ||
+      doa4::acc::GuestSlotAccessoryLoosePartMask(int(model_slot)) == 0u) {
+    return;
+  }
+  const uint32_t flags_addr =
+      doa4::acc::kModelFighterRecordsAddr + uint32_t(model_slot) * doa4::acc::kModelFighterRecordStride;
+  uint8_t* const flags_ptr = rex::memory::GuestPtr<uint8_t*>(base, flags_addr);
+  const uint16_t flags = rex::memory::load_and_swap<uint16_t>(flags_ptr);
+  if ((flags & doa4::acc::kModelRecordReattachBit) != 0u) {
+    DOA4_RB_ANNOUNCE(flags_ptr, 2);
+    rex::memory::store_and_swap<uint16_t>(flags_ptr, uint16_t(flags & ~doa4::acc::kModelRecordReattachBit));
+  }
+}
+
 REX_HOOK_RAW(sub_82337708) {
+  const uint32_t fighter = ctx.r3.u32 & 0xFFu, slot = ctx.r4.u32 & 0xFFu;
   if (cm::Installed()) {
-    const uint32_t fighter = ctx.r3.u32 & 0xFF, slot = ctx.r4.u32 & 0xFF;
     if (fighter < 4 && slot < cm::kModelSlots) cm::StepHerPresents(ctx, base, fighter, slot);
   }
+  // Guard sub_8233F8C8 against OOB fighter-table reads when stepping Tag partner slots (fighter >= 2)
+  // that carry restored kind=1 DOAX2 knockoff accessories.
+  std::array<uint32_t, doa4::acc::kModelLoosePartMaxCount> masked_addrs{};
+  size_t masked_count = 0;
+  const uint8_t acc_mask = (fighter >= 2u && slot < doa4::acc::kMatchSlotCount && doa4::acc::RuntimeActive() &&
+                            !doa4_rpo_acc_blocked())
+                               ? doa4::acc::GuestSlotAccessoryLoosePartMask(int(slot))
+                               : 0u;
+  if (acc_mask != 0u) {
+    const uint32_t record = doa4::acc::kModelFighterRecordsAddr + slot * doa4::acc::kModelFighterRecordStride;
+    const uint8_t count = std::min<uint8_t>(base[record + doa4::acc::kModelLoosePartCountOffset],
+                                            uint8_t(doa4::acc::kModelLoosePartMaxCount));
+    for (uint8_t i = 0; i < count; ++i) {
+      if ((acc_mask & static_cast<uint8_t>(1u << i)) == 0u) continue;
+      const uint32_t part_addr =
+          record + doa4::acc::kModelLoosePartsOffset + uint32_t(i) * doa4::acc::kModelLoosePartStride;
+      uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);
+      if (doa4::acc::ShouldMaskPartnerLoosePartKind(fighter, *kind_ptr)) {
+        DOA4_RB_ANNOUNCE(kind_ptr, 1);
+        *kind_ptr = 0u;
+        masked_addrs[masked_count++] = part_addr;
+      }
+    }
+  }
   __imp__sub_82337708(ctx, base);
+  for (size_t i = 0; i < masked_count; ++i) {
+    uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, masked_addrs[i]);
+    DOA4_RB_ANNOUNCE(kind_ptr, 1);
+    *kind_ptr = 1u;
+  }
 }
 
 REX_HOOK_RAW(sub_8234F9A8) {

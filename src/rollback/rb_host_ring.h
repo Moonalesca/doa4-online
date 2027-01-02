@@ -14,6 +14,7 @@
 
 #include "doa4_alpha_trail_state.h"
 #include "doa4_costume_moves.h"
+#include "doa4_doa2u_stage_rollback.h"
 #include "doa4_pause_reset.h"
 #include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_rewind.h"
@@ -34,6 +35,7 @@ struct HostSnap {
   doa4::pause_reset::Pads pause_reset;
   doa4::alpha_colours::TrailArray alpha_trail{};
   doa4::costume_moves::State moves{};
+  doa4::doa2u_stages::RollbackSnap doa2u_stage{};
   uint32_t device = 0;
   uint8_t decl[4] = {};
   uint8_t d3d[20] = {};

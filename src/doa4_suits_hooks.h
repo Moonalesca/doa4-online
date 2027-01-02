@@ -79,4 +79,8 @@ bool WriteSelectSwitch(uint8_t value);
 // PC has zero local DOA2U outfits installed. Called once at startup after SetUpExtras().
 void InstallRpoRemoteDimsProvider(const GuestBytes& guest);
 
+// Installs the DOA ONLINE per-slot Costume Set Filter catalog provider so shared select (Tag, Winner Stays, etc.)
+// resolves both local and remote peers' costume categories from their v3 catalogs in lockstep.
+void InstallRpoCostumeFilterProvider(const GuestBytes& guest);
+
 }  // namespace doa4::suits

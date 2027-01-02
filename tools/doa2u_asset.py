@@ -149,9 +149,10 @@ def part_problem(part):
     return ""
 
 
-def entry_name_problem(name, seen_folded=None):
+def entry_name_problem(name, seen_folded=None, prefix=ENTRY_PREFIX):
     """Why the game's reader refuses the zip entry name, or "" (EntryProblem for a plain file entry). seen_folded: the
-    ASCII-folded names accepted so far; an accepted name is added to it, and a name already in it is a duplicate."""
+    ASCII-folded names accepted so far; an accepted name is added to it, and a name already in it is a duplicate.
+    prefix: the package's folder (tools/doa2u_upscaler_asset.py has another)."""
     if any(ord(c) < 0x20 for c in name):
         return "a control character"
     if chr(92) in name:
@@ -160,9 +161,9 @@ def entry_name_problem(name, seen_folded=None):
         return "a colon"
     if name.startswith("/"):
         return "an absolute path"
-    if not name.startswith(ENTRY_PREFIX):
-        return "outside doa2u/"
-    rest = name[len(ENTRY_PREFIX):]
+    if not name.startswith(prefix):
+        return "outside " + prefix
+    rest = name[len(prefix):]
     if rest == "":
         return "an empty name"
     if rest.endswith("/"):
@@ -483,8 +484,8 @@ def make_asset(a):
 
 # ---- the pin check --------------------------------------------------------------------------------------------------
 
-def pin_problem(path):
-    """None when the pin file is well formed, else why."""
+def pin_problem(path, stem="DOA2U-importer"):
+    """None when the pin file is well formed, else why. stem: the start of the zip's name."""
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -515,8 +516,8 @@ def pin_problem(path):
     v = values["library_version"]
     if not POSITIVE.fullmatch(v) or len(v) > 9:
         return f"library_version {v!r} is not a decimal number from 1 to 999999999 without leading zeros"
-    want_win = f"DOA2U-importer-{values['content_id'][:12]}.zip"
-    want_lin = f"DOA2U-importer-linux-{values['content_id'][:12]}.zip"
+    want_win = f"{stem}-{values['content_id'][:12]}.zip"
+    want_lin = f"{stem}-linux-{values['content_id'][:12]}.zip"
     if values["name"] not in (want_win, want_lin):
         return f"name {values['name']!r} is not {want_win}"
     return None

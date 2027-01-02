@@ -81,7 +81,7 @@ SOURCES = (
     ("openblas", SP + r"numpy\.libs/libopenblas[^/]*\.dll", "numpy",
      (SP + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"), "numpy {version} (OpenBLAS)", "1.26.x"),
     ("unicorn", SP + r"unicorn/lib/unicorn\.(dll|lib)", "unicorn", None, "unicorn {version}", "2.x"),
-    ("cpython-linux", r"engine/_internal/python/bin/python3", None, None,
+    ("cpython-linux", r"engine/_internal/python/(bin/python3|lib/python3\.12/lib-dynload/_codecs_jp\.cpython-312-x86_64-linux-gnu\.so)", None, None,
      "CPython {version} (python-build-standalone Linux x86_64)", "3.12.16"),
     ("numpy-linux", SP_LINUX + r"numpy/" + _names(_NUMPY_PYD) + r"\.cpython-312-x86_64-linux-gnu\.so", "numpy",
      (SP_LINUX + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"), "numpy {version}", "1.26.3"),

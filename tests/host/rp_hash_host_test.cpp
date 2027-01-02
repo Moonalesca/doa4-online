@@ -1547,6 +1547,35 @@ void TestOnline() {
   CHECK(written.rfind("regions ", 0) == 0 && written.find("\nh 1 ") != std::string::npos);
   CHECK(written.find("stale") == std::string::npos);
   h::StopForTest();
+  // Online FileSink buffering: first h line flushes immediately; subsequent h lines batch in memory until
+  // kOnlineHashFlushLines or a non-h line (end / match-end) or FileFlush(), whereas DOA4_NP_DIR flushes every line.
+  {
+    const fs::path buf_file = ud / "online" / "rp_fight_hash_buf.txt";
+    fs::remove(buf_file);
+    h::FileSink sink("", log, buf_file);
+    sink.FileLine("regions side0=0x0\n");
+    sink.FileLine("h 1 1 a\n");
+    CHECK(ReadAll(buf_file) == "regions side0=0x0\nh 1 1 a\n");
+    sink.FileLine("h 1 2 b\n");
+    sink.FileLine("h 1 3 c\n");
+    // Steady-state h lines are held in memory until batch threshold or end/match-end/FileFlush.
+    CHECK(ReadAll(buf_file) == "regions side0=0x0\nh 1 1 a\n");
+    sink.FileLine("end 1 1\n");
+    CHECK(ReadAll(buf_file) == "regions side0=0x0\nh 1 1 a\nh 1 2 b\nh 1 3 c\nend 1 1\n");
+    for (uint32_t k = 4; k < 4 + h::kOnlineHashFlushLines - 1; ++k) {
+      sink.FileLine("h 1 " + std::to_string(k) + " x\n");
+    }
+    // 59 lines buffered -> not yet flushed; the 60th flushes the whole batch at once.
+    CHECK(ReadAll(buf_file).find("h 1 4 x\n") == std::string::npos);
+    sink.FileLine("h 1 " + std::to_string(4 + h::kOnlineHashFlushLines - 1) + " x\n");
+    const std::string after_batch = ReadAll(buf_file);
+    CHECK(after_batch.find("h 1 4 x\n") != std::string::npos &&
+          after_batch.find("h 1 " + std::to_string(4 + h::kOnlineHashFlushLines - 1) + " x\n") != std::string::npos);
+    sink.FileLine("h 1 999 z\n");
+    CHECK(ReadAll(buf_file).find("h 1 999 z\n") == std::string::npos);
+    sink.FileFlush();
+    CHECK(ReadAll(buf_file).find("h 1 999 z\n") != std::string::npos);
+  }
   // kOnline with DOA4_NP_DIR (a harness run): the np_dir file, truncated at Start too
   fs::create_directories(np);
   {

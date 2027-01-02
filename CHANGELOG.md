@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## Unreleased (Fork)
 
 ### Added
 - **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U and DOA3 outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's added costumes (the extra colours and the Christmas costumes) are earned the same way, from Time Attack, since those two have no Story Mode. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
 - **PC SETTINGS in OPTIONS and QUIT GAME on the main menu:** The game's OPTIONS screen gets a **PC SETTINGS** row
-  between WARNING and EXIT, labelled in the game's own lettering. It opens a native settings page (Display, Graphics,
+  between JUKEBOX and EXIT, labelled in the game's own lettering. It opens a native settings page (Display, Graphics,
   Audio, Game and Controls, plus a More Settings row that opens the Esc menu for everything else). MODE SELECT gets a
   **QUIT GAME** item between DOA ONLINE and STORY, with its own label, picture and help line in every game language; it
   asks with the game's own Yes / No prompt before it closes the game, and does nothing during an online match or a
@@ -33,6 +33,114 @@
 ### Fixed
 - **Alpha-152's preview in 21:9 and 32:9:** She was squashed on the character select screen (three quarters of her width in 21:9, half in 32:9). She now has the same proportions as the other fighters.
 - **Alpha-152's aura on the character select screen:** It spread over the whole screen. It now stays inside her own box.
+
+## 0.4.53 (2027-01-01)
+
+### Added
+- **Native SDL3 GPU renderer (`doa4_native`, new default):** Lightweight native renderer targeting D3D12/Vulkan on Windows, Vulkan on Linux/SteamOS, and native Metal (via vendored SPIRV-Cross MSL 2.2) on macOS Apple Silicon, with lower input latency, iGPU/low-spec compatibility, native-aspect 21:9/32:9 ultrawide with live reflection and shadow scaling, unlocked FPS (>60 FPS) with live **Esc -> Video** switching, and boot-time background Tier 2 shader pipeline prewarm. Legacy Xenos backends remain selectable in **Esc -> Game -> Video**.
+- **Xbox 360 crossplay (DOA ONLINE):** Toggle **Xbox 360 Crossplay** in **Create Lobby** (or join a crossplay lobby from the lobby list) to play DOA ONLINE matches against modded Xbox 360 consoles (`d4ro_360`). Crossplay rooms automatically switch FPU/SIMD math to bit-exact Xbox 360 mode while in the room (leaving fast PC math and 8-frame rollback untouched for PC-to-PC lobbies), run delay-based lockstep with retail characters/costumes and all 17 retail stages, and settle matches unranked while awarding Zack Cash.
+- **Streamer Mode (`Esc -> Extras`):** Filters licensed Aerosmith tracks across menus, fights, and the Jukebox.
+- **Sub-frame rollback input suggestions (`0xFFB5`) & online scene pacing:** Reduces rollback corrections in PC-to-PC rollback matches with advisory mid-frame input suggestions and adds smoother online frame/scene pacing (`PaceLeadTracker`).
+- **Outdated costume import notice:** Checks at startup for outdated DOA2U/DOAX2 costume imports and shows a title notice (toggleable in **Esc -> Extras**).
+- **Software renderer warning:** Detects CPU/software graphics adapters at startup and displays a visible warning.
+- **External mod signal (`doa4mods` compatibility):** Exposes an online-state signal so external plugins stay inactive during DOA ONLINE sessions.
+
+### Fixed
+- **DOA2U stages & costumes:** Fixed Aquarium jellyfish tentacles (re-import DOA2U stages to apply), eliminated the Frame-1 gull flash on The Island and the stage-confirm camera snap on The Aquarium, and added pulsing Xbox logo material glow on DOA2U Xbox costumes.
+- **DOA3 & DOAX2 costumes:** Fixed Zack's DOA3 alien taunt light, DOAX2 neck Z seam and panty poke-through on skirted/cloth swimsuits, DOAX2 mirror portrait previews inheriting the already-taken variant, and startup UI hangs during DOAX2 auto-pack and costume loading.
+- **Linux filesystem compatibility:** Added a fallback when `renameat2(RENAME_NOREPLACE)` is unsupported by the host filesystem.
+
+### Improved
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.53`.
+
+## 0.4.52 (2026-12-31)
+
+> **Note:** Please re-import your **DOA2U** and **DOAX2** costumes (**Esc -> Extras -> Import again...**) for the most up-to-date costumes and fixes.
+
+### Added
+- **Custom Xbox 360 profile motto (offline & DOA ONLINE):** Set a custom motto in **Esc -> Extras** to display in-game on **Gambler's Paradise** and **D.W.A. Coliseum** (restoring the Xbox 360 retail dashboard motto feature). In DOA ONLINE lobbies, the lobby host's motto is displayed; leave the field blank to keep the default Xbox 360 launch motto.
+- **Per-game costume sets in DOA ONLINE:** Separate costumes by game (**ALL**, **DOA2U**, **DOA3**, **DOA4**, **DOAX2**, **CUSTOM**) in DOA ONLINE shared character select and the in-room Quick Picker, matching offline costume selection.
+- **Random hairstyles & accessories on RANDOM select:** New option in **Esc -> Extras** (**Random hairstyles & accessories**) that lets **RANDOM** fighter/costume rolls pick from available hairstyles and accessories (offline and online; DOAX2 swimsuit accessories remain offline-only). Leave it off to keep retail-default hats/glasses behavior on random select.
+- **Online ready-up ping volume slider:** Adjust the challenger ready-up chime volume from 0% to 200% in **Esc -> Online**.
+
+### Changed
+- **Balanced swimwear randomizer odds:** Capped the DOAX2 swimsuit pool's share on **RANDOM** costume rolls for Christie, Kokoro, and Lisa so swimwear rolls are in line with the other fighters while keeping legacy P2P and replays deterministic.
+
+### Fixed
+- **Alpha-152 disappearing near walls:** Fixed Alpha-152's character model vanishing when walking between a stage wall and the camera (such as on Ninja Hideout), for both offline and online play.
+- **DOAX2 accessories not falling off in Tag mode:** Fixed tag-mode DOAX2 swimsuit accessories failing to knock off on heavy hits and kept knocked-off accessories off across tag-outs without restoring a costume's own knocked-off parts.
+- **DOA4 BGM looping gaps and clipped endings:** Fixed audio tracks that failed to loop cleanly by decoding split-header XMA1 packets, preserving trailing continuation frames, draining decoder EOF samples, and trimming to each wave's exact duration.
+- **Crash after leaving Character Select (`#86`):** Fixed D3D12 and Vulkan readback-resolve resource lifetime, SRV bounds, and submission fence synchronization hazards that could crash or hang after exiting Character Select, and guarded stage probe reads across transitions.
+- **Online spectator sync on DOA2U stages:** Synchronized DOA2U stage tiers (including The White Storm), cameras, Lobby TV rendering, and KO replays for online spectators.
+- **Imported costume visual fixes:** Fixed Zack's DOA2U C6 mohawk hair physics, Zack's C5 blue fire taunt blending, Kasumi's DOA2U C13 Santa hat (`library_version` 6 -- re-import DOA2U costumes to apply), and Ayane's DOAX2 halter neck seam.
+- **Online clock-phase convergence:** Added live vblank catch-up for tighter online frame-phase alignment across peers.
+- **Lower D3D12 windowed input lag:** Enabled waitable max-latency-1 D3D12 swap chains to reduce windowed presentation latency.
+
+### Improved
+- **Unlocked FPS smoothness:** Reduced frame-pacing hitching in unlocked FPS mode during online rollback churn and CPU recording load.
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.52`.
+
+## 0.4.51 (2026-12-30)
+
+### Fixed
+- **DOA2U stages freezing during online rollback:** Fixed a vertex-buffer ring desync when online rollback rewinds a stage's vertex buffer header to an older ring slot. Animated stage models -- including shattered icicle shards on The White Storm, seagulls on The Island, and fish/sharks/dolphins on The Aquarium -- now keep moving smoothly after rollbacks instead of freezing in place for the rest of the match.
+
+### Improved
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.51`.
+
+## 0.4.50 (2026-12-30)
+
+### Added
+- **DOA2U Imported Stages (offline & DOA ONLINE):** Import **The Aquarium**, **The Island**, and **The White Storm** from your own copy of Dead or Alive 2 Ultimate.
+  - Press **Up** or **Down** on the DOA4 **RANDOM** stage tile in stage select to switch to the **DOA2U** stage row (with its own **DOA2U RANDOM** tile, custom stage thumbnails, and live stage previews).
+  - **Create Lobby** includes a **DOA2U Stages** option: set it to **Required** so only players with the imported stages can join, or leave it **Optional** so DOA2U stages unlock automatically whenever everyone in the lobby has them imported.
+  - Online matches on DOA2U stages run with full rollback and award Zack Cash while staying unranked.
+  - Choose between **Upscaled** (Real-ESRGAN) or **Original** stage textures in **Esc -> Extras** or during first-run setup.
+- **DOA4 Jukebox (Custom BGM):** Replace or mix music across stages, menus, Character Select, and DOA ONLINE lobbies using tracks from DOA4, DOA2U, DOA3, and DOAX2.
+  - Open **Jukebox** from DOA4's in-game **Settings** menu with game presets, per-stage rules, 3 custom playlists, and live previews.
+  - Imported music is encoded to compact 96 kbps VBR Ogg Opus, with an in-place optimizer for existing imports.
+- **Modular Importers:** **Esc -> Extras** and First-Run Setup now let you pick any combination of **Costumes**, **Stages**, and **Music** when importing from DOA2U -- and **Costumes** and/or **Music** when importing from DOA3 or DOAX2 -- with live disk-space estimates and independent stage updates.
+- **Set Camera & Play in Free Camera (`#59`):** Position a camera in offline Free Camera, lock it in place (`Back` on controller / `L` on keyboard, remappable in **Esc -> Controls**), and return control to keep playing from that angle. Press the Free Camera toggle (`L3+R3` / `F1`) to readjust or clear back to DOA4's default camera.
+- **Camera-only Free Camera while spectating DOA ONLINE:** Free Camera (including **Set Camera & Watch**) now works during fullscreen online spectating, with pause, frame-step, and speed controls disabled online.
+- **macOS first-launch setup prompt (`#83`):** Opening `Play DOA4 macOS.command` now verifies bundled signatures and offers a one-time approval prompt to clear download quarantine on only the game binary, its dylibs, and the launch script, avoiding repeated Gatekeeper popups. Thanks to [CubicRt](https://github.com/CubicRt)!
+
+### Changed
+- **Lossless costume storage compaction (`D4SPACK2`):** Imported costumes and DOA4 colour costumes are now stored in lossless zstd-compressed packs, cutting disk usage by roughly 75% on both Windows and Linux.
+- **Easy Mode Time Attack and Survival leaderboards:** Easy Mode runs are now kept local-only and no longer trigger medal achievements.
+- **macOS native 2x MSAA default (`#83`):** Fresh macOS installations now default to native 2x MSAA again following recent Metal renderer optimizations (still toggleable via **Disable 2x MSAA** in **Esc -> Game -> Video**; saved settings are unchanged). Thanks to [CubicRt](https://github.com/CubicRt)!
+
+### Fixed
+- **First human avatar purchase in DOA ONLINE:** Buying your first human avatar in Zack's Shop no longer fails on the server due to the 41 starter appearance items unlocked in one purchase.
+- **Zack imported DOA2U/DOA3 Alien suits:** Replaced the baked stage placeholder textures on Silver and Gold Alien suits with proper metallic chrome reflections while keeping DOA3 Zack's belly TV screen intact.
+- **Kasumi imported DOA2U high ponytail:** Fixed inverted hair shell shading on Kasumi's DOA2U high-ponytail costume.
+- **Ayane DOAX2 skirted outfit lighting:** Toned down blown-out specular highlights on Ayane's imported DOAX2 `vay_sk_d` outfit under stage lighting.
+- **Savannah Safari dust clouds:** Buffalo stampede dust clouds now fade in and out smoothly instead of popping.
+
+### Improved
+- **Online rollback & Linux performance:** Reduced rollback overhead and frame pacing jitter (batched Linux committed-page checks, faster unlocked-FPS scene recovery, improved RTT routing and log flushing).
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.50`.
+
+## 0.4.49 (2026-12-29)
+
+### Added
+- **120 / 240 / Unlocked FPS in DOA ONLINE:** High frame rate modes now work during online matches and fullscreen spectating, not just offline.
+- **Experimental macOS (Apple Silicon) release:** Releases now include a native Metal macOS build (`DOA4-alpha-v0.4.49-macOS-arm64.tar.gz`) ported by [CubicRt](https://github.com/CubicRt) ([doa4-online-mac](https://github.com/CubicRt/doa4-online-mac)), with online play and rollback support. Extract and open `Play DOA4 macOS.command` to play (not notarized; manual updates only).
+- **Disable Guide / PlayStation touchpad button:** New option in **Esc -> Controls** to stop the controller Guide button or PlayStation touchpad from opening the menu, and fixed it leaking into the game or chat.
+- **Online ready-up turn ping:** Plays a chime and flashes the game window when it is your turn to ready up as a challenger. You can turn this off anytime in **Esc -> Online** (**Ping when it's your turn to ready up**).
+- **Menu shortcuts:** Added **Read release notes** next to **Check for Updates** (**Esc -> Game -> General**) and **Join Discord** beside **Star on GitHub** at the bottom of the menu.
+
+### Changed
+- **Longer ready-up timer:** Raised the DOA ONLINE challenger ready-up timer to 20 seconds.
+
+### Fixed
+- **Water reflections:** Fixed warped water reflections, edge smear, and flickering trees on water stages and cutscenes (including the Jann Lee cutscene in Hitomi's Story Mode).
+- **Joining an online lobby mid-match:** Joining a room while a match is already underway now puts you into spectating reliably instead of getting stuck.
+- **Online rematch smoothness:** Reduced lag spikes and stuttering during online rematches and multi-player rooms.
+- **Online ready-up & connection icons:** Pressing **Back** on the ready-up screen no longer backs you out when opening chat, and Wired / Wi-Fi icons now hide cleanly with the rest of the fight HUD.
+- **Free Camera in Sparring:** Pressing `L3+R3` to open Free Camera no longer resets fighter positions first, and pausing right after a reset or teleport no longer makes fighters' clothing vibrate while paused.
+
+### Improved
+- **Performance:** Refreshed Windows and Linux performance optimization profiles (PGO) for `0.4.49`.
 
 ## 0.4.48 (2026-12-26)
 

@@ -1,5 +1,5 @@
 // The rollback exe's flows (rollback savestate core, Stage 3, T13; design 6.7; plan R-14; ledger R166); see
-// rb_fiber.h. Rollback target only, Windows x64 only. Pure of the SDK (host-tested by tests/host/rb_fiber_host_test.cpp).
+// rb_fiber.h. Rollback target only. Pure of the SDK (host-tested by tests/host/rb_fiber_host_test.cpp).
 //
 // The stack blocks, the guard before a switch, the TIB writes, the first run through FlowStart and the save / load of
 // suspended stacks are after tarball/doa4-recomp runtime/game/fibers.cpp :161-241, :614-755 (GPL-3.0, commit
@@ -22,7 +22,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
-#include <xmmintrin.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +80,10 @@ thread_local FlowStack* t_initial = nullptr;
 uint32_t CurrentOsThreadId() {
 #if defined(_WIN32)
   return static_cast<uint32_t>(GetCurrentThreadId());
+#elif defined(__APPLE__)
+  uint64_t tid = 0;
+  pthread_threadid_np(nullptr, &tid);
+  return static_cast<uint32_t>(tid);
 #elif defined(__linux__)
   return static_cast<uint32_t>(syscall(SYS_gettid));
 #else
@@ -129,8 +132,10 @@ void RunEntry(FlowStack* flow) {
 void MakeInitialFrame(FlowStack* flow, FlowEntry entry, void* arg) {
   const uintptr_t frame = flow->base - kStartRspBelowBase - kSavedSize;
   std::memset(reinterpret_cast<void*>(frame), 0, flow->base - frame);
+#if !defined(__APPLE__) || !defined(__aarch64__)
   *reinterpret_cast<uint32_t*>(frame + kSavedMxcsr) = kInitialMxcsr;
   *reinterpret_cast<uint16_t*>(frame + kSavedControlWord) = kInitialControlWord;
+#endif
   *reinterpret_cast<uint64_t*>(frame + kSavedReturn) = reinterpret_cast<uint64_t>(&FlowStart);
   flow->rsp = frame;
   flow->entry = entry;
@@ -288,6 +293,11 @@ void SwitchTo(FlowStack* to) {
   }
   tib->StackBase = reinterpret_cast<PVOID>(to->base);
   tib->StackLimit = reinterpret_cast<PVOID>(to->limit);
+#elif defined(__APPLE__)
+  if (from->is_initial && !from->base) {
+    from->base = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
+    from->limit = from->base - pthread_get_stacksize_np(pthread_self());
+  }
 #else
   if (from->is_initial && from->base == 0) {
     pthread_attr_t attr;

@@ -2248,6 +2248,59 @@ class SplitPlanTests(TempCase):
         self.assertEqual(split.morph_pattern(blobs[own["cat"]]), "..XX.")              # the own head: face records
         self.assertEqual(split.morph_pattern(blobs[o["bodies"][0]["cat"]]), "XX..X")   # the body: hands + bust
 
+    def test_shipped_kasumi_c13_santa_hat(self):
+        """Kasumi DOA2U COS 13 (Santa outfit): the bone-1 Santa hat pom-pom belongs to OWN HEAD (not OUTFIT, so it
+        never floats behind hatless hairstyles on kas12-body), and her two ribbon hairstyles (h2 LOW_PONYTAIL = kas52,
+        h3 BRAIDED_PONYTAIL = kas72) are shipped as COS 13 fitted variants keeping the Santa hat and pom-pom."""
+        with open(os.path.join(PACKAGE_DIR, "data", "head_sets.json"), encoding="utf-8") as f:
+            shipped = json.load(f)
+        heads.check_table(shipped)
+        # 1. OUTFIT keeps only obj 15 (neck fur collar); pom-pom objects/rows are in OWN HEAD on all 3 COS 13 recipes.
+        for asset, pom_objs, pom_rows in (("kas12", (31, 32), (17, 18)),
+                                          ("kas52", (32, 33), (11, 12)),
+                                          ("kas72", (32, 33), (10, 11))):
+            cl = shipped["recipes"][asset]["classes"]
+            self.assertEqual(cl["OUTFIT"], {"objects": [15], "rows": []})
+            for o in pom_objs:
+                self.assertIn(o, cl["OWN HEAD"]["objects"])
+            for r in pom_rows:
+                self.assertIn(r, cl["OWN HEAD"]["rows"])
+        # 2. kas52 (h2v1) and kas72 (h3v2) are shipped fitted hairstyle variants for COS 13 and editor_sources.
+        hs5 = {e["source"]: e for e in shipped["hairstyles"]["5"]}
+        self.assertEqual((hs5["kas52"]["h"], hs5["kas52"]["variant"], hs5["kas52"]["outfits"]), (2, 1, [13]))
+        self.assertEqual((hs5["kas72"]["h"], hs5["kas72"]["variant"], hs5["kas72"]["outfits"]), (3, 2, [13]))
+        self.assertEqual(hs5["kas52"]["objects"], shipped["recipes"]["kas52"]["classes"]["OWN HEAD"]["objects"])
+        self.assertEqual(hs5["kas52"]["rows"], shipped["recipes"]["kas52"]["classes"]["OWN HEAD"]["rows"])
+        self.assertEqual(hs5["kas72"]["objects"], shipped["recipes"]["kas72"]["classes"]["OWN HEAD"]["objects"])
+        self.assertEqual(hs5["kas72"]["rows"], shipped["recipes"]["kas72"]["classes"]["OWN HEAD"]["rows"])
+        ed_srcs = split.editor_sources(shipped)
+        self.assertIn("kas52", ed_srcs)
+        self.assertIn("kas72", ed_srcs)
+        # 3. Planning a COS 13 mismatch outfit with fitted h2v1/h3v2 emits ORIGINAL + h0 + h1 + h2v1 + h3v2,
+        #    keeps only the collar (obj 15) on the body, and does not report kas52/kas72 as "own head not offered".
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        cat12 = w.add("kas12", 64, cos=13, verdict="MISMATCH",
+                      classes={"OWN HEAD": {"objects": [0, 1, 2, 64], "rows": [0]},
+                               "OUTFIT": {"objects": [w.n + 1], "rows": [1]}})
+        w.add("kas52", 65, cos=13, verdict="MISMATCH",
+              classes={"OWN HEAD": {"objects": [0, 1, 2, 65], "rows": [0]},
+                       "OUTFIT": {"objects": [w.n + 1], "rows": [1]}})
+        w.add("kas72", 66, cos=13, verdict="MISMATCH",
+              classes={"OWN HEAD": {"objects": [0, 1, 2, 66], "rows": [0]},
+                       "OUTFIT": {"objects": [w.n + 1], "rows": [1]}})
+        w.table["hairstyles"]["5"].append({"h": 2, "variant": 1, "source": "kas52", "outfits": [13],
+                                           "objects": [0, 1, 2, 65], "rows": [0]})
+        w.outfit(13, {0: "kas12", 1: "kas12", 2: "kas52", 3: "kas72"}, [("kas12", ["kas12", "kas52", "kas72"])],
+                 verdict="MISMATCH")
+        plan, _ = w.plan()
+        self.assertEqual(rows_of(plan, 13), [("original", "kas12", None), ("hair", "k00", None),
+                                             ("hair", "k20", None), ("hair", "kas52", 1)])
+        self.assertEqual(outfit_of(plan, 13)["bodies"][0]["cat_sha1"],
+                         sha1(split.body_cat(cat12, [0, 1, 2, 64], [0], keep_records=split.BODY_RECORDS)))
+        self.assertFalse(report_has(plan, 13, "kas52", "own head not offered"), plan["report"])
+        self.assertTrue(report_has(plan, 13, "kas72", "own head not offered"), plan["report"])
+
     def underwear_world(self):
         w = PlanWorld(self.tmp, 5)
         w.standard()
@@ -4164,7 +4217,7 @@ class LayerCensusTests(TempCase):
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("ade52acede584d6998783330ad89238823401df4706d9f3325ccb4487af1bb71", 5)   # fix 4 Task 1 (neck)
+    LAYER_CUTS_PIN = ("ade52acede584d6998783330ad89238823401df4706d9f3325ccb4487af1bb71", 6)   # Kasumi C13 Santa hat fix
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:

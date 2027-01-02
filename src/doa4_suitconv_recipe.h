@@ -16,7 +16,7 @@
 
 namespace doa4::suitconv {
 
-// The importer's version word, written into the manifest ("converter proto-4e"). A build marker, not converter output: an
+// The importer's version word, written into the manifest ("converter proto-4h"). A build marker, not converter output: an
 // installed manifest with another word gets the re-import line (suits_import::ReimportNote). proto-1e (Task 6c) marked the
 // Helena type-2 map fix of Task 6b; proto-2a (X040 Task 2) marks the 0.4.0 fixes level (Level::kX040); proto-2b (X040 Task
 // 10c) the 24 extra suits; proto-3a (X041 Task 2) the Stage 1 fixes level (Level::kX041); proto-3b (X042 Task 6) the Stage 2
@@ -36,10 +36,20 @@ namespace doa4::suitconv {
 // edge of DOA4's head part (core::WeldToRetailNeck). It also adds the Chinese dress and sailor uniform files DOAX2 shares
 // between the girls of one body type to the girls who had none (367 swimsuits); the 339 older ones keep their bytes; proto-4e joins the 0.4.46 line and takes
 // over its proto-2c: rule H2 head_fit on Kokoro's fur bikini (vco_cs_i), so her ears sit flush on her head instead of
-// following the torso map (that one suit changes, the other 366 keep their bytes).
+// following the torso map (that one suit changes, the other 366 keep their bytes); proto-4f fixes neck::Cover TopSnap to
+// exclude suit accessories attached to neck_oid (Ayane's vay_sk_d c0/c2/c4 halter neck-tie ribbon stole TopSnap's highest
+// open loop from her skin neck ring, leaving 31 mismatched aya00 head-piece copy triangles on her throat; those 3 .tpr
+// files change, all other 364 suits and all .cat files keep their bytes); proto-4g adds TorsoFit neck_z_clamp at kX046 so
+// Z smoothly blends from the shoulder shift (zs4 - zs2) to the retail-vs-DOAX2 neck top-ring Z offset (dz_neck) across the
+// neck column, closing the ~1.0-1.6 mm neck Z seam gap on Lisa, Helena, Christie, Tina, and Lei Fang so WeldToRetailNeck
+// seals 100% of their neck top rings cleanly; proto-4h scopes kX046 HangMaps in DecodePart to per-vertex cloth-written
+// (obj_id, decl_index, vertex_index) entries (Context::hang_verts) instead of whole pelvis objects so rigid non-cloth
+// panties sharing a pelvis object (Ayane's vay_sk_d, Kasumi's vks_on_o, and the 5 Chinese dresses vks_on_p/vhe_on_r/
+// vcr_on_u/vle_on_i/vtn_on_s) stay on base_maps with the pelvis skin instead of being lifted 7-13 mm into crotch
+// poke-through.
 // The oracles' manifests carry their own word (oracle_042's says "converter x042-oracle"), so the gated oracle comparisons
 // treat the converter line as their one exception. The online checksum (suits::ImportChecksum) never reads it.
-inline constexpr std::string_view kConverterWord = "proto-4e";
+inline constexpr std::string_view kConverterWord = "proto-4h";
 
 // A cooperative cancel flag, shared by the caller and the converter's worker threads.
 class CancelToken {

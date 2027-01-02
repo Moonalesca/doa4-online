@@ -33,6 +33,11 @@ void SendCap::Record(uint32_t now_ms) {
   while (sent_.size() > limit_) sent_.pop_front();
 }
 
+bool ShouldPreferDirectOverRelay(std::optional<uint32_t> direct_rtt_ms, std::optional<uint32_t> relay_rtt_ms) {
+  if (!direct_rtt_ms.has_value() || !relay_rtt_ms.has_value()) return true;
+  return *direct_rtt_ms < *relay_rtt_ms + kDirectWorseThanRelayMarginMs;
+}
+
 void PathState::Anchor(uint32_t now_ms) {
   anchored_ = true;
   anchor_ = now_ms;
@@ -66,7 +71,7 @@ void PathState::OnIntroduced(const np::rules::Endpoint& ep, bool usable, uint32_
   }
 }
 
-void PathState::OnDirectAnswer(uint32_t now_ms) {
+void PathState::OnDirectAnswer(uint32_t now_ms, bool allow_switch) {
   if (!anchored_) return;  // no anchor: not fresh
   answers_.push_back(now_ms);
   while (answers_.size() > kSwitchAnswers) answers_.pop_front();
@@ -74,7 +79,8 @@ void PathState::OnDirectAnswer(uint32_t now_ms) {
     last_direct_ = now_ms;
     return;
   }
-  if (answers_.size() == kSwitchAnswers && uint32_t(answers_.back() - answers_.front()) < kSwitchWithinMs) {
+  if (allow_switch && answers_.size() == kSwitchAnswers &&
+      uint32_t(answers_.back() - answers_.front()) < kSwitchWithinMs) {
     path_ = Path::kDirect;
     ++switches_;
     last_direct_ = now_ms;

@@ -15,6 +15,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <sys/spawn.h>
+#endif
 
 #include <cerrno>
 #include <cstring>
@@ -44,6 +48,7 @@ extern char** environ;
 
 #include "doa4_durable.h"
 #include "doa4_launcher.h"
+#include "doa4_rename_noreplace.h"
 #include "doa4_utf8.h"
 #include "net/np_rules.h"
 
@@ -64,6 +69,23 @@ namespace fs = std::filesystem;
 namespace doa4::updater {
 
 namespace {
+
+#if defined(__APPLE__)
+int MakeCloseOnExecPipe(int fds[2]) {
+  if (pipe(fds) != 0) return -1;
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
+      fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1) {
+    const int error = errno;
+    close(fds[0]);
+    close(fds[1]);
+    errno = error;
+    return -1;
+  }
+  return 0;
+}
+#elif !defined(_WIN32)
+int MakeCloseOnExecPipe(int fds[2]) { return pipe2(fds, O_CLOEXEC); }
+#endif
 
 std::mutex g_mu;  // the four strings, g_busy and g_old_files
 bool g_busy = false;
@@ -95,11 +117,7 @@ void SetLast(uint32_t e) { errno = int(e); }
 
 // Renames that never replace (false when `to` exists) and that replace in one step; LastError() says why one failed.
 bool RenameNoReplace(const fs::path& from, const fs::path& to) {
-#if defined(_WIN32)
-  const bool ok = MoveFileExW(from.c_str(), to.c_str(), 0) != 0;
-#else
-  const bool ok = renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
-#endif
+  const bool ok = doa4::rename_noreplace::RenameNoReplace(from, to);
   if (ok) durable::Step("rename", to);
   return ok;
 }
@@ -279,11 +297,11 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
     }
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (pipe2(out_pipe, O_CLOEXEC) != 0) {
+    if (MakeCloseOnExecPipe(out_pipe) != 0) {
       *error = "pipe2 failed (" + ErrorText(errno) + ")";
       return false;
     }
-    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+    if (MakeCloseOnExecPipe(err_pipe) != 0) {
       close(out_pipe[0]);
       close(out_pipe[1]);
       *error = "pipe2 failed (" + ErrorText(errno) + ")";
@@ -311,10 +329,21 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    #if defined(__APPLE__)
+    posix_spawnattr_t attrs;
+    int spawn_err = posix_spawnattr_init(&attrs);
+    pid_t pid = -1;
+    if (spawn_err == 0) {
+      spawn_err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+      if (spawn_err == 0) spawn_err = posix_spawnp(&pid, "curl", &actions, &attrs, argv.data(), environ);
+      posix_spawnattr_destroy(&attrs);
+    }
+#else
     posix_spawn_file_actions_addclosefrom_np(&actions, 3);
 
     pid_t pid = -1;
     const int spawn_err = posix_spawnp(&pid, "curl", &actions, nullptr, argv.data(), environ);
+    #endif
     posix_spawn_file_actions_destroy(&actions);
     close(out_pipe[1]);
     close(err_pipe[1]);
@@ -498,7 +527,7 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
 
 bool LinuxExtractTar(const fs::path& archive, const fs::path& dest_dir, std::string* error) {
   int err_pipe[2] = {-1, -1};
-  if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+  if (MakeCloseOnExecPipe(err_pipe) != 0) {
     if (error) *error = "pipe2 failed (" + ErrorText(errno) + ")";
     return false;
   }
@@ -522,10 +551,21 @@ bool LinuxExtractTar(const fs::path& archive, const fs::path& dest_dir, std::str
   posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+  #if defined(__APPLE__)
+  posix_spawnattr_t attrs;
+  int spawn_err = posix_spawnattr_init(&attrs);
+  pid_t pid = -1;
+  if (spawn_err == 0) {
+    spawn_err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (spawn_err == 0) spawn_err = posix_spawnp(&pid, "tar", &actions, &attrs, argv.data(), environ);
+    posix_spawnattr_destroy(&attrs);
+  }
+#else
   posix_spawn_file_actions_addclosefrom_np(&actions, 3);
 
   pid_t pid = -1;
   const int spawn_err = posix_spawnp(&pid, "tar", &actions, nullptr, argv.data(), environ);
+  #endif
   posix_spawn_file_actions_destroy(&actions);
   close(err_pipe[1]);
   if (spawn_err != 0) {
@@ -1621,9 +1661,20 @@ void SetReadPatienceForTest(uint32_t ms) { g_read_patience_ms.store(ms); }
 
 #if !defined(_WIN32)
 fs::path ExeDir() {
+#if defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (!size) return {};
+  std::vector<char> path(size);
+  if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+  std::error_code ec;
+  const auto exe = fs::weakly_canonical(path.data(), ec);
+  return ec ? fs::path(path.data()).parent_path() : exe.parent_path();
+#else
   std::error_code ec;
   const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
   return ec ? fs::path() : exe.parent_path();
+#endif
 }
 #else
 fs::path ExeDir() {
@@ -1645,7 +1696,10 @@ fs::path ExeDir() {
 
 Env GameEnv() {
   Env e;
-#if defined(_WIN32)
+#if defined(__APPLE__)
+  // Upstream publishes Windows and Linux archives only.
+  e.may_install = false;
+#elif defined(_WIN32)
   e.get = WinHttpGet;
 #if !defined(DOA4_UPDATER_HOST_TEST) || defined(DOA4_UPDATER_WITH_ZIP)
   e.extract_zip = ExtractWindowsZip;

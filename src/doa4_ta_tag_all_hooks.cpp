@@ -17,12 +17,13 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "doa4_cpu_costumes_hooks.h"
+#include "doa4_easy_leaderboard.h"
 #include "doa4_sdk.h"
 #include "doa4_ta_tag_all.h"
 #include "net/np_session.h"
 
 #if defined(_MSC_VER) || defined(__SSE__)
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 #endif
 
 extern "C" {
@@ -119,6 +120,7 @@ thread_local bool t_intercept_ta_tag = false;
 thread_local bool t_in_ta_tag_stage_pick = false;
 thread_local bool t_in_offline_ta_tag_records = false;
 thread_local bool t_in_offline_records_clear = false;
+thread_local bool t_in_ranking_list_draw = false;
 
 // Dedicated offline All Stages Time Attack (Tag) PB block (0x1108 bytes = 10 Overall + 69 Per-Char + 30 Pair).
 std::mutex g_local_mu;
@@ -177,14 +179,14 @@ struct SavedContext {
         saved(c)
 #if defined(_MSC_VER) || defined(__SSE__)
         ,
-        csr(_mm_getcsr())
+        csr(::rex::ppc::FPSCRPlatform::GetCSR())
 #endif
   {
   }
   ~SavedContext() {
     ctx = saved;
 #if defined(_MSC_VER) || defined(__SSE__)
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 #endif
   }
   SavedContext(const SavedContext&) = delete;
@@ -300,6 +302,30 @@ uint32_t AllStagesPillGuestAddr(uint32_t subtab) {
     return out;
   }();
   return addrs[subtab];
+}
+
+// Persistent UTF-16BE guest strings for local-only Easy Mode ranking pills ("Easy (Local)" / "Easy (All / Local)").
+uint32_t EasyLocalPillGuestAddr(bool all_stages) {
+  static const std::array<uint32_t, 2> addrs = [] {
+    std::array<uint32_t, 2> out{};
+    auto* space = doa4::sdk::GuestSpace();
+    if (!space) return out;
+    for (uint32_t i = 0; i < 2u; ++i) {
+      const char16_t* s = doa4::easy_lb::EasyPillLabel(i == 1u);
+      if (!s) continue;
+      size_t len = 0;
+      while (s[len] != u'\0') ++len;
+      const uint32_t b = space->SystemHeapAlloc(uint32_t((len + 1) * 2));
+      if (!b) continue;
+      uint8_t* host = space->TranslateVirtual<uint8_t*>(b);
+      for (size_t c = 0; c <= len; ++c) {
+        rex::memory::store_and_swap<uint16_t>(host + c * 2, uint16_t(s[c]));
+      }
+      out[i] = b;
+    }
+    return out;
+  }();
+  return addrs[all_stages ? 1u : 0u];
 }
 
 // Persistent UTF-16BE guest strings for offline Records Time Attack (Tag) "(All)" pills.
@@ -887,11 +913,19 @@ REX_HOOK_RAW(sub_823C52F8) {
       if (const uint32_t label_addr = OfflineRecordsPillGuestAddr(view); label_addr != 0u) {
         ctx.r3.u64 = label_addr;
       }
-    } else if (Be32(base, kRankDisplayKindAddr) == 2u && Be32(base, kRankCategoryAddr) == 4u &&
-               ta::ShouldShowAllStagesLabel()) {
+    } else if (t_in_ranking_list_draw) {
+      const uint32_t kind = Be32(base, kRankDisplayKindAddr);
+      const uint32_t cat = Be32(base, kRankCategoryAddr);
       const uint32_t subtab = Be32(base, kRankSubtabAddr);
-      if (const uint32_t label_addr = AllStagesPillGuestAddr(subtab); label_addr != 0u) {
-        ctx.r3.u64 = label_addr;
+      const bool is_all_stages = (kind == 2u && cat == 4u && ta::ShouldShowAllStagesLabel());
+      if (!ta::InWorldRanking() && (kind == 2u || kind == 3u) && subtab == 3u) {
+        if (const uint32_t label_addr = EasyLocalPillGuestAddr(is_all_stages); label_addr != 0u) {
+          ctx.r3.u64 = label_addr;
+        }
+      } else if (is_all_stages) {
+        if (const uint32_t label_addr = AllStagesPillGuestAddr(subtab); label_addr != 0u) {
+          ctx.r3.u64 = label_addr;
+        }
       }
     }
   }
@@ -899,7 +933,10 @@ REX_HOOK_RAW(sub_823C52F8) {
 }
 
 REX_HOOK_RAW(sub_823C2EA8) {
+  const bool prev_in_rank_draw = t_in_ranking_list_draw;
+  t_in_ranking_list_draw = true;
   __imp__sub_823C2EA8(ctx, base);
+  t_in_ranking_list_draw = prev_in_rank_draw;
   if (doa4::np::Active() || !ta::InWorldRanking()) return;
   if (Be32(base, kRankDisplayKindAddr) != 2u || Be32(base, kRankCategoryAddr) != 4u) return;
 

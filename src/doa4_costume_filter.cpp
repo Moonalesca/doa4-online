@@ -5,15 +5,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <mutex>
 
 namespace doa4::costume_filter {
 
 namespace {
 
-Catalog g_catalog{};
+std::mutex g_catalog_mu;
+std::shared_ptr<const Catalog> g_catalog = std::make_shared<const Catalog>();
+std::atomic<bool> g_any_multi_category{false};
 Players g_players{};
 std::array<std::array<std::atomic<uint8_t>, kTeamMaxSlots>, kTeamCount> g_committed_random_cat{};
+std::mutex g_provider_mu;
+SlotCatalogProvider g_slot_catalog_provider;
+std::function<bool()> g_any_remote_filtered;
 
 std::mutex g_overlay_mu;
 std::array<OverlayBadge, kPlayers> g_overlay_badges{};
@@ -42,28 +48,41 @@ void NotifyOverlayVisibilityLocked(std::function<void(bool)>& cb_out, bool& want
 
 }  // namespace
 
-const char* CategoryLabel(Category category) {
-  switch (category) {
-    case Category::kAll:
-      return "ALL";
-    case Category::kDoa4:
-      return "DOA4";
-    case Category::kDoa2u:
-      return "DOA2U";
-    case Category::kDoa3:
-      return "DOA3";
-    case Category::kDoax2:
-      return "DOAX2";
-    case Category::kCustom:
-      return "CUSTOM";
-  }
-  return "ALL";
-}
-
 Category CategoryForEntry(const library::Entry& entry) {
   if (library::IsDoa2uSource(entry.costume.source)) return Category::kDoa2u;
   if (library::IsDoa3Source(entry.costume.source)) return Category::kDoa3;
   if (library::IsDoax2SuitsSource(entry.costume.source)) return Category::kDoax2;
+  return Category::kCustom;
+}
+
+rpo::catalog::EntryCategory ToRpoEntryCategory(Category category) {
+  switch (category) {
+    case Category::kDoa2u:
+      return rpo::catalog::EntryCategory::kDoa2u;
+    case Category::kDoa3:
+      return rpo::catalog::EntryCategory::kDoa3;
+    case Category::kDoax2:
+      return rpo::catalog::EntryCategory::kDoax2;
+    case Category::kAll:
+    case Category::kDoa4:
+    case Category::kCustom:
+      return rpo::catalog::EntryCategory::kCustom;
+  }
+  return rpo::catalog::EntryCategory::kCustom;
+}
+
+Category CategoryFromRpoEntry(rpo::catalog::EntryKind kind, rpo::catalog::EntryCategory category) {
+  if (kind == rpo::catalog::EntryKind::kRetailAddition) return Category::kDoa4;
+  switch (category) {
+    case rpo::catalog::EntryCategory::kDoa2u:
+      return Category::kDoa2u;
+    case rpo::catalog::EntryCategory::kDoa3:
+      return Category::kDoa3;
+    case rpo::catalog::EntryCategory::kDoax2:
+      return Category::kDoax2;
+    case rpo::catalog::EntryCategory::kCustom:
+      return Category::kCustom;
+  }
   return Category::kCustom;
 }
 
@@ -345,18 +364,99 @@ Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& 
   return out;
 }
 
-void SetCatalog(Catalog catalog) { g_catalog = std::move(catalog); }
+Catalog BuildCatalogFromRpo(const rpo::catalog::Catalog* cat, std::span<const uint8_t> retail_max) {
+  Catalog out;
+  for (int c = 0; c < kCharCount; ++c) {
+    const uint32_t rm = size_t(c) < retail_max.size() ? uint32_t(retail_max[size_t(c)]) : 0u;
+    out.owners[size_t(c)].assign(rm, Category::kDoa4);
+    out.accessories[size_t(c)].assign(rm, false);
+  }
+  if (cat != nullptr) {
+    for (const rpo::catalog::CatalogEntry& e : cat->entries) {
+      if (e.character >= kCharCount) continue;
+      auto& vec = out.owners[size_t(e.character)];
+      auto& acc = out.accessories[size_t(e.character)];
+      if (e.costume_index >= vec.size()) {
+        vec.resize(size_t(e.costume_index) + 1u, Category::kDoa4);
+        acc.resize(size_t(e.costume_index) + 1u, false);
+      }
+      vec[size_t(e.costume_index)] = CategoryFromRpoEntry(e.kind, e.category);
+      acc[size_t(e.costume_index)] = false;
+    }
+  }
+  out.any_multi_category = false;
+  for (int c = 0; c < kCharCount; ++c) {
+    if (out.HasMultipleCategories(c, uint32_t(out.owners[size_t(c)].size()))) {
+      out.any_multi_category = true;
+      break;
+    }
+  }
+  return out;
+}
+
+void SetCatalog(Catalog catalog) {
+  auto next = std::make_shared<const Catalog>(std::move(catalog));
+  const bool any_multi = next->any_multi_category;
+  {
+    std::lock_guard<std::mutex> lk(g_catalog_mu);
+    g_catalog = std::move(next);
+  }
+  g_any_multi_category.store(any_multi, std::memory_order_release);
+}
 
 void ClearCatalog() {
-  g_catalog = Catalog{};
+  {
+    std::lock_guard<std::mutex> lk(g_catalog_mu);
+    g_catalog = std::make_shared<const Catalog>();
+  }
+  g_any_multi_category.store(false, std::memory_order_release);
   ResetAllPlayers(g_players);
   ClearCommittedRandomCategories();
   HideAllOverlayBadges();
 }
 
-const Catalog& LiveCatalog() { return g_catalog; }
+std::shared_ptr<const Catalog> LiveCatalogSnapshot() {
+  std::lock_guard<std::mutex> lk(g_catalog_mu);
+  return g_catalog;
+}
 
-bool AnyFilteredCharacters() { return g_catalog.any_multi_category; }
+bool AnyFilteredCharacters() { return g_any_multi_category.load(std::memory_order_acquire); }
+
+void SetSlotCatalogProvider(SlotCatalogProvider provider, std::function<bool()> any_remote) {
+  std::lock_guard<std::mutex> lk(g_provider_mu);
+  g_slot_catalog_provider = std::move(provider);
+  g_any_remote_filtered = std::move(any_remote);
+}
+
+void ClearSlotCatalogProvider() {
+  std::lock_guard<std::mutex> lk(g_provider_mu);
+  g_slot_catalog_provider = {};
+  g_any_remote_filtered = {};
+}
+
+bool AnyFilteredCharactersOrRemote() {
+  if (g_any_multi_category.load(std::memory_order_acquire)) return true;
+  std::function<bool()> any_remote;
+  {
+    std::lock_guard<std::mutex> lk(g_provider_mu);
+    any_remote = g_any_remote_filtered;
+  }
+  return any_remote ? any_remote() : false;
+}
+
+std::shared_ptr<const Catalog> CatalogForPlayer(int player) {
+  SlotCatalogProvider provider;
+  {
+    std::lock_guard<std::mutex> lk(g_provider_mu);
+    provider = g_slot_catalog_provider;
+  }
+  if (provider) {
+    if (std::shared_ptr<const Catalog> cat = provider(player)) {
+      return cat;
+    }
+  }
+  return LiveCatalogSnapshot();
+}
 
 Players& LivePlayers() { return g_players; }
 

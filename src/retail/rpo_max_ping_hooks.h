@@ -26,4 +26,7 @@ std::optional<uint16_t> TakePendingMaxPingSave();
 // Consumed by dead_or_alive_4_app.h UiTick() to persist online_alpha152_notice_seen to dead_or_alive_4.toml.
 bool TakePendingAlphaNoticeSave();
 
+// Consumed by dead_or_alive_4_app.h UiTick() to persist online_doa2u_stages_notice_seen to dead_or_alive_4.toml.
+bool TakePendingDoa2uNoticeSave();
+
 }  // namespace doa4::rpo::max_ping_hooks

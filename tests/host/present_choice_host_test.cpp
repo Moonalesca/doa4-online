@@ -25,11 +25,15 @@ static int g_failures = 0;
     }                                                             \
   } while (0)
 
+using rex::gpu::ChooseFrameLatencyWaitMs;
 using rex::gpu::ChoosePresentSync;
+using rex::gpu::ChooseSwapChainLatencyFlags;
 using rex::gpu::ChooseVulkanPresentMode;
 using rex::gpu::IsPaintConnectionVsyncStale;
 using rex::gpu::IsVsyncImplicit;
+using rex::gpu::kWaitableSwapChainMaxLatency;
 using rex::gpu::PresentSync;
+using rex::gpu::SwapChainLatencyFlags;
 using rex::gpu::VulkanPresentMode;
 using rex::gpu::VulkanPresentModeSupport;
 
@@ -76,11 +80,41 @@ static void TestVulkanPresentModeChoice() {
   CHECK(ChooseVulkanPresentMode(false, relaxed_only) == VulkanPresentMode::kFifoRelaxed);
 }
 
+static void TestFrameLatencyPolicy() {
+  // Waitable DXGI swap chain always targets 1-frame max latency to prevent DWM/flip-queue buildup in windowed mode.
+  CHECK(kWaitableSwapChainMaxLatency == 1u);
+
+  // At 60 Hz (VSync on or off), wait with a bounded timeout so windowed DWM cannot accumulate 2-3 queued frames.
+  CHECK(ChooseFrameLatencyWaitMs(false, 60) > 0u);
+  CHECK(ChooseFrameLatencyWaitMs(false, 60) <= 200u);
+  CHECK(ChooseFrameLatencyWaitMs(true, 60) > 0u);
+  CHECK(ChooseFrameLatencyWaitMs(true, 60) <= 200u);
+
+  // At unlocked rates (120 / 240 / 0 = unlocked) without display VSync, use 0 ms non-blocking drain so predicted
+  // sub-frames never stall the GPU command thread on a 60 Hz windowed desktop.
+  for (int rate : {120, 240, 0}) {
+    CHECK(ChooseFrameLatencyWaitMs(false, rate) == 0u);
+    // If display VSync is somehow requested alongside an unlocked rate, VSync still wins.
+    CHECK(ChooseFrameLatencyWaitMs(true, rate) > 0u);
+  }
+
+  // Swap-chain creation/resize flag pairing preserves tearing + waitable independently.
+  const SwapChainLatencyFlags both = ChooseSwapChainLatencyFlags(true, true);
+  CHECK(both.allow_tearing && both.waitable_object);
+  const SwapChainLatencyFlags wait_only = ChooseSwapChainLatencyFlags(false, true);
+  CHECK(!wait_only.allow_tearing && wait_only.waitable_object);
+  const SwapChainLatencyFlags tear_only = ChooseSwapChainLatencyFlags(true, false);
+  CHECK(tear_only.allow_tearing && !tear_only.waitable_object);
+  const SwapChainLatencyFlags neither = ChooseSwapChainLatencyFlags(false, false);
+  CHECK(!neither.allow_tearing && !neither.waitable_object);
+}
+
 int main() {
   TestVsyncOffIsTodaysCall();
   TestVsyncOnWaitsWithoutTheFlag();
   TestTheSwitchMovesOnlyTheInterval();
   TestVulkanPresentModeChoice();
+  TestFrameLatencyPolicy();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

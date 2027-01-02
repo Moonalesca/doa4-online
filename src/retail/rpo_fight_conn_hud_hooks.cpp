@@ -41,6 +41,7 @@ static_assert(doa4::rpo::fight_conn_hud::kConnWired == static_cast<uint8_t>(doa4
 static_assert(doa4::rpo::fight_conn_hud::kConnWifi == static_cast<uint8_t>(doa4::rpo::ConnType::kWifi));
 
 extern "C" {
+REX_EXTERN(__imp__sub_823C6078);
 REX_EXTERN(__imp__sub_823CC5B8);
 REX_EXTERN(__imp__sub_823A8278);
 REX_EXTERN(__imp__sub_823BB568);
@@ -57,6 +58,7 @@ constexpr float kFightGamertagHeightVirt = 27.0f;  // bottom-aligned text box he
 constexpr float kFightIconGapLeftVirt = 14.0f;     // extra breathing room past left player's tight grade suffix ("C-")
 constexpr float kFightIconGapRightVirt = 8.0f;     // clean symmetric gap before right player's gamertag
 
+thread_local bool t_hud_pass_called_nameplates = false;
 thread_local bool t_in_fight_nameplates = false;
 thread_local bool t_capture_gamertag = false;
 thread_local uint32_t t_call_index = 0;
@@ -88,6 +90,24 @@ float LoadFloat(uint8_t* base, uint32_t addr) {
 
 }  // namespace
 
+// Fight HUD pass (lifebars + online gamertags, recomp.162.cpp:2882): exits early without calling
+// sub_823CC5B8 whenever DOA4 hides lifebars/gamertags (intros, KO/victory scenes, HUD off, etc.).
+REX_HOOK_RAW(sub_823C6078) {
+  namespace hud = doa4::rpo::fight_conn_hud;
+#if defined(DOA4_ROLLBACK)
+  if (rex::savestate::IsGpuDiscardActive()) {
+    hud::Touch(NowMs());
+    __imp__sub_823C6078(ctx, base);
+    return;
+  }
+#endif
+  t_hud_pass_called_nameplates = false;
+  __imp__sub_823C6078(ctx, base);
+  if (!t_hud_pass_called_nameplates) {
+    hud::Clear();
+  }
+}
+
 REX_HOOK_RAW(sub_823CC5B8) {
   namespace hud = doa4::rpo::fight_conn_hud;
   namespace uf = doa4::unlocked_fps;
@@ -102,6 +122,7 @@ REX_HOOK_RAW(sub_823CC5B8) {
     return;
   }
 #endif
+  t_hud_pass_called_nameplates = true;
   const bool online = doa4::rpo::live::Online() && LoadU32(base, uf::kRetailOnlineFlagAddr) != 0u;
   const bool in_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
   // Gate only on the online pause menu byte (0x83033A7B), NOT uf::kPauseFlagAddr (0x82FCCC3F):
@@ -130,7 +151,11 @@ REX_HOOK_RAW(sub_823CC5B8) {
   in.is_tag = base[kIsTagAddr] != 0u;
   in.plates = t_plates;
   in.plate_count = t_plate_count;
-  hud::Publish(hud::ComputeFightConnSlots(in), now);
+  const hud::Snapshot snap = hud::ComputeFightConnSlots(in);
+  hud::Publish(snap, now);
+  if (snap.HasVisible()) {
+    hud::NoteLiveNameplatesDrawn();
+  }
 }
 
 REX_HOOK_RAW(sub_823A8278) {

@@ -6,5 +6,6 @@
 namespace doa4::stage_tiers::hooks {
 
 void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr);
+void ClearStageSelectPreviewCamera();
 
 }  // namespace doa4::stage_tiers::hooks

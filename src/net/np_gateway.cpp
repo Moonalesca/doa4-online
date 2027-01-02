@@ -34,7 +34,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#if defined(__APPLE__)
+#include <SystemConfiguration/SystemConfiguration.h>
+#include <cstdlib>
+#else
 #include <sys/random.h>
+#endif
 #include <sys/types.h>
 
 #include <fstream>
@@ -117,6 +122,22 @@ bool NextHop(const std::string& lan_hint, portmap::Ipv4* gw) {
   if (hop == 0 || hop == dest) return false;  // no next hop, or the destination is on-link
   std::memcpy(gw->data(), &hop, 4);
   return true;
+}
+#elif defined(__APPLE__)
+bool NextHop(const std::string&, portmap::Ipv4* gw) {
+  auto state = SCDynamicStoreCopyValue(nullptr, CFSTR("State:/Network/Global/IPv4"));
+  if (!state) return false;
+  bool valid = false;
+  if (CFGetTypeID(state) == CFDictionaryGetTypeID()) {
+    auto router = CFDictionaryGetValue(static_cast<CFDictionaryRef>(state), kSCPropNetIPv4Router);
+    char address[INET_ADDRSTRLEN]{};
+    valid = router && CFGetTypeID(router) == CFStringGetTypeID() &&
+            CFStringGetCString(static_cast<CFStringRef>(router), address, sizeof(address),
+                               kCFStringEncodingASCII) &&
+            inet_pton(AF_INET, address, gw->data()) == 1;
+  }
+  CFRelease(state);
+  return valid;
 }
 #else
 bool NextHop(const std::string& lan_hint, portmap::Ipv4* gw) {
@@ -222,7 +243,12 @@ class RealGatewayImpl final : public Gateway {
     if (BCryptGenRandom(nullptr, n.data(), ULONG(n.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0 && !IsZeroNonce(n))
       return n;
 #else
+#if defined(__APPLE__)
+    arc4random_buf(n.data(), n.size());
+    if (!IsZeroNonce(n)) return n;
+#else
     if (getrandom(n.data(), n.size(), 0) == ssize_t(n.size()) && !IsZeroNonce(n)) return n;
+#endif
 #endif
     // fallback: the steady clock, the process id and a call counter, mixed (splitmix64)
     static std::atomic<uint64_t> calls{0};

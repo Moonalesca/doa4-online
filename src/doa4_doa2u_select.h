@@ -207,13 +207,14 @@ void ResetPlayer(Players& players, int player);
 // The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else Fold(DefaultRow(dims), 0, U).
 int PreviewVariant(const Player& player, const Dims& dims);
 // The sub_82526B78 hook decision, when lr is one of the select-screen preview lookup sites, player is non-null and dims
-// is non-null: open with costume == `costume`: PreviewVariant; closed with committed_character == `character` and
-// committed_costume == `costume`: committed_variant (the box after a confirm, looks ruling LK9; the character too, since
-// a tag partner's box is drawn by sub_82525848 before the state-1 reset, review fix 1 Minor 1); closed and uncommitted:
-// for mirror_variants with taken_rows != 0, Fold(FirstUntakenRow, 0, U), so hovering a partially-taken DOAX2 swimsuit
-// previews the first available colour; else with DefaultRow(*dims) > 0, Fold(DefaultRow(*dims), 0, U); else nullopt
-// (pass through).
+// is non-null: open with costume == `costume`: PreviewVariant; closed with confirmed_preview == true and
+// committed_character == `character` and committed_costume == `costume`: committed_variant (the confirmed fight pose
+// drawn by sub_82525848 -> sub_82526CF0(struct, 1), looks ruling LK9; gating on confirmed_preview keeps uncommitted
+// hover/team previews — including Sparring/Tag advancing the same select struct to COM./partner before sub_82524D78 —
+// from inheriting the previous fighter's committed variant); closed and uncommitted: for mirror_variants with
+// taken_rows != 0, Fold(FirstUntakenRow, 0, U), so hovering a partially-taken DOAX2 swimsuit previews the first
+// available colour; else with DefaultRow(*dims) > 0, Fold(DefaultRow(*dims), 0, U); else nullopt (pass through).
 std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims,
-                                     uint32_t taken_rows = 0u);
+                                     uint32_t taken_rows = 0u, bool confirmed_preview = true);
 
 }  // namespace doa4::doa2u_select

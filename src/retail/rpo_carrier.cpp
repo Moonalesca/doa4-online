@@ -105,6 +105,7 @@ struct Carrier::Impl {
     bool blocked_logged = false;       // "path <n> relay (blocked)" written in this room
     bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
     bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
+    bool relay_faster_logged = false;  // "path <n> keeping relay (...)" written while direct is slower than relay
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
     uint32_t last_rx_ms = 0;       // carrier clock when last authenticated datagram arrived from this member
     bool rx_ever = false;
@@ -309,9 +310,13 @@ struct Carrier::Impl {
     const timespec t{time_t(us / 1000000), long(us % 1000000) * 1000};
     if (arrived >= 0) {
       pollfd w{arrived, POLLIN, 0};
-      if (ppoll(&w, 1, &t, nullptr) > 0) np::posix::Consume(arrived);  // auto-reset, as the Windows wait
+      if (np::posix::Poll(&w, 1, &t) > 0) np::posix::Consume(arrived);  // auto-reset, as the Windows wait
     } else {
+      #if defined(__APPLE__)
+      nanosleep(&t, nullptr);
+#else
       clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+#endif
     }
 #endif
   }
@@ -352,6 +357,11 @@ struct Carrier::Impl {
     // The in-match desync check's digest (0xFFB4, rpo_desync.h): never enters DOA4's inbound ring.
     if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB4u) {
       if (cfg.on_desync) cfg.on_desync(from, payload);
+      return false;
+    }
+    // Mid-frame input suggestion peer signal (0xFFB5, rpo_rollback.h): never enters DOA4's inbound ring.
+    if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB5u) {
+      if (cfg.on_rb_sug) cfg.on_rb_sug(from, payload);
       return false;
     }
     bool primary_in = false, raised = false;
@@ -714,11 +724,20 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
       ++c.direct_answers;
       ++m.answers;
       MemberNow(m, now);
+      const auto direct_med = m.direct_rtt.Median(PingTable::kMinAnswers);
+      const auto relay_med = m.relay_rtt.Median(PingTable::kMinAnswers);
+      const bool prefer_direct = ShouldPreferDirectOverRelay(direct_med, relay_med);
       const uint32_t switches = m.path.Switches();
-      m.path.OnDirectAnswer(now);
+      m.path.OnDirectAnswer(now, prefer_direct);
       if (m.path.Switches() != switches) {
         ++c.switches;
+        m.relay_faster_logged = false;
         lines->push_back("path " + std::to_string(x->from) + " direct (3 answers)");
+      } else if (!prefer_direct && m.path.Current() == Path::kRelay && !m.relay_faster_logged) {
+        m.relay_faster_logged = true;
+        lines->push_back("path " + std::to_string(x->from) + " keeping relay (direct " + std::to_string(*direct_med) +
+                         "ms >= relay " + std::to_string(*relay_med) + "ms + " +
+                         std::to_string(kDirectWorseThanRelayMarginMs) + "ms)");
       }
       return;
     }
@@ -1581,6 +1600,14 @@ std::optional<uint32_t> Carrier::PingMs(uint32_t number, Path path) const {
   if (it == impl_->members.end()) return std::nullopt;
   const Impl::Member& m = it->second;
   return (path == Path::kDirect ? m.direct_rtt : m.relay_rtt).Median(PingTable::kMinAnswers);
+}
+
+std::optional<Path> Carrier::PeerPath(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  if (!impl_->room) return std::nullopt;
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end()) return std::nullopt;
+  return it->second.path.Current();
 }
 
 std::optional<uint32_t> Carrier::DelayRttMs(uint32_t number) const {

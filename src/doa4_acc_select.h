@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -91,5 +92,13 @@ int ResolvePreviewSlotFromTable(const uint8_t* preview_table_4x8, uint32_t panel
 
 /// Resolves the committed match fighter slot (0..3) from select panel (0..3) and team fighter index (0..1).
 int ResolveMatchFighterSlot(uint32_t panel, uint32_t idx);
+
+/// True iff `character` is one of the 9 DOAX2 girls with calibrated accessory fits (Tina, Kasumi, Helena,
+/// Kokoro, Lei Fang, Ayane, Lisa, Christie, Hitomi).
+bool IsAccessoryGirl(uint8_t character);
+
+/// Rolls a random DOAX2 accessory combination (independent 40% chance per category HEAD/EYES/FEET, uniform
+/// over selectable designs and color variants within each chosen design) using a 31-bit RNG callback.
+acc::AccessorySelection RollRandomAccessories(const std::function<uint32_t()>& draw31);
 
 }  // namespace doa4::acc_select

@@ -458,6 +458,12 @@
    "source": "CPython 3.12.16 (python-build-standalone Linux x86_64)"
   },
   {
+   "path": "engine/_internal/python/lib/python3.12/lib-dynload/_codecs_jp.cpython-312-x86_64-linux-gnu.so",
+   "size": 288368,
+   "sha256": "ce2e57171aed1b02982a0967335718c300692a37bc6e7645b4b1026efe8114e6",
+   "source": "CPython 3.12.16 (python-build-standalone Linux x86_64)"
+  },
+  {
    "path": "engine/_internal/python/lib/python3.12/site-packages/numpy/core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
    "size": 7463673,
    "sha256": "2deea97103b0554a93ab78588f14c2c5dfb1a5b7288148eee7fd914a95d4bb9d",

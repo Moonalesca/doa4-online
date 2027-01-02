@@ -25,9 +25,11 @@ set "OUT=%TEMP%\doa4_colourgen_test"
 if defined DOA4_COLOURGEN_OUT set "OUT=%DOA4_COLOURGEN_OUT%"
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 if not exist "%OUT%\testobj" mkdir "%OUT%\testobj"
+call "%~dp0build_zstd_host.bat" MT
+if errorlevel 1 exit /b 1
 set "SRC=%~dp0..\..\src"
 set FPFLAGS=/clang:-march=x86-64-v2 /clang:-mno-fma /clang:-ffp-contract=off /clang:-fno-fast-math /clang:-fno-math-errno
-set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 %FPFLAGS%
+set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 %FPFLAGS% /I"%~dp0..\..\third_party\zstd"
 set "MINIZ=%~dp0..\..\third_party\miniz"
 set MINIZFLAGS=/DMINIZ_NO_STDIO /DMINIZ_NO_ARCHIVE_WRITING_APIS /DMINIZ_NO_TIME /I"%MINIZ%"
 set "LOG=%OUT%\colourgen_build.log"
@@ -56,7 +58,7 @@ if errorlevel 1 goto failed
 rem every generator object in obj\ (all of them were compiled above), linked and scanned by name
 set "CGOBJS="
 for %%o in ("%OUT%\obj\doa4_colourgen_*.obj") do call :addobj "%%~fo"
-clang-cl /nologo "%OUT%\testobj\colourgen_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" %CGOBJS% "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_colour_costumes.obj" "%OUT%\testobj\doa4_colour_make.obj" "%OUT%\testobj\doa4_library.obj" "%OUT%\testobj\doa4_suit_pack.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_tweaks.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_costumes.obj" "%OUT%\testobj\doa4_file_rows.obj" "%OUT%\testobj\doa4_costume_art.obj" "%OUT%\testobj\doa4_costume_art_data.obj" "%OUT%\testobj\doa4_costume_art_texture.obj" "%OUT%\testobj\doa4_achievements.obj" "%OUT%\testobj\miniz.obj" bcrypt.lib /Fe"%OUT%\colourgen_host_test.exe" >> "%LOG%" 2>&1
+clang-cl /nologo "%OUT%\testobj\colourgen_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" %CGOBJS% "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_colour_costumes.obj" "%OUT%\testobj\doa4_colour_make.obj" "%OUT%\testobj\doa4_library.obj" "%OUT%\testobj\doa4_suit_pack.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_tweaks.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_costumes.obj" "%OUT%\testobj\doa4_file_rows.obj" "%OUT%\testobj\doa4_costume_art.obj" "%OUT%\testobj\doa4_costume_art_data.obj" "%OUT%\testobj\doa4_costume_art_texture.obj" "%OUT%\testobj\doa4_achievements.obj" "%OUT%\testobj\miniz.obj" "%TEMP%\doa4_zstd_host_MT\doa4_zstd.lib" bcrypt.lib /Fe"%OUT%\colourgen_host_test.exe" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
 rem The FP scan of every generator and converter object comes first: any FMA instruction or C runtime math call (or a
 rem scan that cannot run) fails the runner with the default summary shape, as one failed check, and the test does not run.

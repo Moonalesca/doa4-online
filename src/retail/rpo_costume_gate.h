@@ -85,6 +85,34 @@ bool InRoom();
 // Legacy alias for InRoom() kept for existing callers/tests.
 bool RetailOnly();
 
+// Crossplay select-parity gates:
+// - PC-PC rooms use fixed all-unlock select parity (grids, counts, stage rules, Tag all-stages, quick picker,
+//   custom catalogs, and +1 RANDOM costume row).
+// - Xbox 360 crossplay rooms bypass PC character/costume select-parity overrides and the +1 RANDOM costume row so PC
+//   matches retail Xbox 360 Rev 1 lockstep grids and costume counts, while keeping all 17 retail stages open online.
+constexpr bool UseRoomSelectParity(bool in_room, bool crossplay) { return in_room && !crossplay; }
+constexpr bool UseRoomAllStages(bool in_room) noexcept { return in_room; }
+constexpr bool AllowRandomCostumeSlot(bool np_online, bool select_window, bool random_slot, bool crossplay) {
+  return !np_online && select_window && random_slot && !crossplay;
+}
+
+// Pristine retail Tag stage list bytes captured before Extras tweaks (0x82C32AF7 default cursor + 17 bytes at
+// 0x82C32AF9 stride 16); default_cursor shields crossplay Tag default cursor (0x82C32AF7) when doa4_tag_all_stages
+// is enabled offline, while all 17 retail stages remain open online via OpenTagWindow/CloseTagWindow.
+inline constexpr size_t kTagStageCount = 17;
+struct RetailTagStages {
+  uint8_t default_cursor = 0;
+  std::array<uint8_t, kTagStageCount> allowed{};
+};
+std::optional<RetailTagStages> CaptureRetailTagStages(uint8_t default_cursor, std::span<const uint8_t> allowed17);
+void SetRetailTagStages(std::optional<RetailTagStages> stages);
+const RetailTagStages* CapturedRetailTagStages();
+// Returns the retail Tag default cursor byte (0x82C32AF7) in crossplay rooms when captured, else current_cursor.
+constexpr uint8_t CrossplayTagDefaultCursor(bool crossplay, uint8_t current_cursor,
+                                            const RetailTagStages* retail) noexcept {
+  return (crossplay && retail != nullptr) ? retail->default_cursor : current_cursor;
+}
+
 // True when the active match has at least one fighter wearing a non-retail costume (set at match start in
 // sub_825237A8 for Mode 3 and sub_82523120 for shared select; cleared on OnRoomLeft() and ResetForTest()).
 void SetMatchCustomSync(bool on);
@@ -167,6 +195,12 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 // [2 + i] = FixedCount(profile_char[i]) when open, else 0; [25] = [26] = 1; every other byte untouched. False
 // (untouched) unless kSnapshotBytes.
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
+// Clamps PC's outgoing unlock snapshot (sub_82523A38, 36 bytes) down to retail maxima for crossplay rooms:
+// locked entries (0) and partial unlocks stay untouched (never raised), entries above RetailMax clamp down to
+// RetailMax, Alpha-152 clamps to 0, header/tail bytes stay untouched, and stage unlock flags snap[25] (Tatami)
+// and snap[26] (Biolab Core) are set to 1 so all 17 retail stages are always open online in crossplay.
+// False unless kSnapshotBytes.
+bool ClampCrossplaySnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 
 // ---- Room select parity with per-player custom costume catalogs (Task 5) ----
 // Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]), Alpha-152 among them when include_alpha152 is
@@ -206,11 +240,13 @@ struct LocalAppliedItem {
   uint8_t rows = 1;
   std::array<uint8_t, 20> identity{};
   uint8_t default_row = 0;
+  catalog::EntryCategory category = catalog::EntryCategory::kCustom;
 };
 struct LocalExtrasFlags {
   bool helena_opera = false;
   bool kokoro_kimonos = false;
   bool christie_costume = false;
+  bool random_select_accessories = false;
 };
 catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
                                    std::span<const LocalAppliedItem> applied);

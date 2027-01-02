@@ -445,14 +445,26 @@ void TestDefaultOverrideTables() {
 }
 
 void TestPreviewCameraOrbit() {
-  // Preview camera stays active only while Stage Select is in active states {0, 1} with no exit reason.
+  // Preview camera stays active throughout Stage Select's live 3D preview lifecycle:
+  //   state 0 (opening) / state 1 (active): no exit reason (0xFFFFFFFF)
+  //   state 2 (confirm 30-frame fade-out): exit 0x20 (confirm) or 0xFFFFFFFF (sub-page transition)
+  //   state 3 (cancel 30-frame fade-out): exit 0xFFFFFFFF (offline B-cancel) or 0x10 (online abort/cancel)
+  // Stage Select exit callbacks (sub_825381A0 / sub_82538178) and match load clear g_preview_ttl once fade completes.
   CHECK(st::ShouldKeepPreviewCameraActive(0u, st::kSelectExitNone));
   CHECK(st::ShouldKeepPreviewCameraActive(1u, st::kSelectExitNone));
-  CHECK(!st::ShouldKeepPreviewCameraActive(2u, st::kSelectExitNone));  // exiting state 2
-  CHECK(!st::ShouldKeepPreviewCameraActive(3u, st::kSelectExitNone));  // offline B-cancel sets state=3, exit=0xFFFFFFFF
-  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0x20u));                // confirm exit
-  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0x10u));                // cancel exit
-  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0u));                   // non-active exit sentinel
+  CHECK(st::ShouldKeepPreviewCameraActive(2u, st::kSelectExitConfirm));  // confirm fade-out keeps custom preview cam
+  CHECK(st::ShouldKeepPreviewCameraActive(2u, st::kSelectExitNone));     // page transition fade-out
+  CHECK(st::ShouldKeepPreviewCameraActive(3u, st::kSelectExitNone));     // offline B-cancel fade-out
+  CHECK(st::ShouldKeepPreviewCameraActive(3u, st::kSelectExitCancel));   // online abort/cancel fade-out
+
+  CHECK(!st::ShouldKeepPreviewCameraActive(4u, st::kSelectExitNone));    // out-of-range menu phase
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, st::kSelectExitConfirm)); // mismatched state/exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, st::kSelectExitCancel));  // mismatched state/exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(2u, st::kSelectExitCancel));  // mismatched state/exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(3u, st::kSelectExitConfirm)); // mismatched state/exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0u));                     // non-active exit sentinel
+  CHECK(!st::ShouldKeepPreviewCameraActive(2u, 0u));                     // invalid exit sentinel during confirm
+  CHECK(!st::ShouldKeepPreviewCameraActive(3u, 0u));                     // invalid exit sentinel during cancel
 
   // Only active Stage Select (ttl > 0) in camera preview mode (2) on the 3 lower tiers gets the override.
   CHECK(st::ShouldApplyLowerTierPreviewCamera(1u, 2u, 0x16u));

@@ -170,6 +170,32 @@ static void TestLowLatencyOverrunStanddown() {
   CHECK(!g.Allowed(60, false));
 }
 
+// With native valid GPU timing, an overrun standdown must not blindly
+// retry a proven hot GPU at the fallback cooldown boundary.
+static void TestLowLatencyOverrunPromotedByGpu() {
+  LowLatencySyncGuard g;
+  for(uint32_t i=0;i+1<kLlsOverrunLimit;++i)
+    CHECK(g.RecordSwap(60,true,21000,15000)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordSwap(60,true,21000,15000)==LowLatencySyncGuard::Transition::kStoodDownOverrun);
+  CHECK(g.reason()==LowLatencySyncGuard::StanddownReason::kFrameOverrun);
+  CHECK(g.RecordGpuStats(60,false,1,128,15.0,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordGpuStats(60,true,2,128,15.0,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordGpuStats(60,true,2,128,15.0,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.reason()==LowLatencySyncGuard::StanddownReason::kFrameOverrun);
+  CHECK(g.RecordGpuStats(60,true,3,128,15.0,0.0)==LowLatencySyncGuard::Transition::kStoodDownGpu);
+  CHECK(g.reason()==LowLatencySyncGuard::StanddownReason::kGpuLoad);
+  for(uint32_t i=0;i<kLlsOverrunCooldownSwaps*2;++i)
+    CHECK(g.RecordSwap(60,false,16667,14000)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(!g.Allowed(60,false));
+  CHECK(g.RecordGpuStats(60,true,4,128,14.0,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordGpuStats(60,true,5,128,10.0,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordGpuStats(60,true,6,128,8.8,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(g.RecordGpuStats(60,true,6,128,8.8,0.0)==LowLatencySyncGuard::Transition::kNone);
+  CHECK(!g.Allowed(60,false));
+  CHECK(g.RecordGpuStats(60,true,7,128,8.2,0.0)==LowLatencySyncGuard::Transition::kRearmed);
+  CHECK(g.Allowed(60,false));
+}
+
 // The SDK's GetGpuTimingStats as D3D12CommandProcessor answers it (sdk command_processor_gpu_timing.cpp, "Always refresh
 // live monotonic counters"): the last harvested window, with the running totals overwritten by live ones on every read.
 struct FakeGpuTiming {
@@ -349,6 +375,7 @@ int main() {
   TestLowLatencyRatesAndDiscard();
   TestLowLatencyGpuStanddown();
   TestLowLatencyOverrunStanddown();
+  TestLowLatencyOverrunPromotedByGpu();
   TestLowLatencyRepeatedReadsAreOneWindow();
   TestLowLatencySustainedSlowRate();
   TestLowLatencySlowRateFalseAlarms();

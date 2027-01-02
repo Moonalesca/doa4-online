@@ -741,31 +741,43 @@ bool RecoverSpectatorRing(SpectatorRingView* ring) {
   return false;
 }
 
+bool SpectatorPacketJumped(uint32_t state_before, uint32_t key_before, uint32_t chunk_before, uint32_t sub_before,
+                           uint32_t state_after, uint32_t key_after, uint32_t chunk_after, uint32_t sub_after) {
+  return state_before == 5u && state_after == 5u && key_before == key_after &&
+         (chunk_after != chunk_before || sub_after != sub_before);
+}
+
 void SpectatorPlayTracker::Reset() {
   active_ = false;
   has_played_ = false;
   stream_key_ = 0;
   max_played_ = 0;
+  last_chunk_ = 0;
 }
 
-void SpectatorPlayTracker::ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
+bool SpectatorPlayTracker::ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
                                        uint32_t cur_slot_state) {
   if (state != 5u) {
     Reset();
-    return;
+    return false;
   }
   if (!active_ || stream_key_ != stream_key) {
     active_ = true;
     has_played_ = false;
     stream_key_ = stream_key;
     max_played_ = 0;
+    last_chunk_ = 0;
   }
   if (cur_slot_state == 2u) {
+    const bool jumped = has_played_ && (cur_chunk != last_chunk_) && (cur_chunk != last_chunk_ + 1u);
     if (!has_played_ || static_cast<int32_t>(cur_chunk - max_played_) > 0) {
       max_played_ = cur_chunk;
-      has_played_ = true;
     }
+    last_chunk_ = cur_chunk;
+    has_played_ = true;
+    return jumped;
   }
+  return false;
 }
 
 bool SpectatorPlayTracker::ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
@@ -965,6 +977,62 @@ bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay) {
 
 bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms) {
   return cls == StepClass::kTable && v.end_armed == 0 && cap_ms > 0;
+}
+
+bool RoomPhaseQueryRetry::Eligible(bool menu_transition, bool in_roster, bool leaving, uint32_t room_phase,
+                                   uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid) {
+  return !menu_transition && in_roster && !leaving && room_phase == 1u && room_prev_phase == 1u && local_xuid != 0u &&
+         leader_xuid != 0u && leader_xuid != local_xuid;
+}
+
+void RoomPhaseQueryRetry::Reset() {
+  waiting_ = false;
+  last_send_ms_ = 0;
+  retries_ = 0;
+}
+
+RoomPhaseQueryRetry::Act RoomPhaseQueryRetry::ShouldRetryBeforeStep(uint64_t now_ms, bool menu_transition,
+                                                                    bool in_roster, bool leaving, uint32_t room_phase,
+                                                                    uint32_t room_prev_phase, uint64_t local_xuid,
+                                                                    uint64_t leader_xuid) {
+  if (!waiting_) return Act::kNone;
+  if (!Eligible(menu_transition, in_roster, leaving, room_phase, room_prev_phase, local_xuid, leader_xuid)) {
+    Reset();
+    return Act::kNone;
+  }
+  if (now_ms < last_send_ms_ || (now_ms - last_send_ms_) < kPhaseQueryRetryMs) {
+    return Act::kNone;
+  }
+  if (retries_ >= kPhaseQueryMaxRetries) {
+    Reset();
+    return Act::kGaveUp;
+  }
+  ++retries_;
+  last_send_ms_ = now_ms;
+  return Act::kRetry;
+}
+
+void RoomPhaseQueryRetry::ObserveAfterStep(uint64_t now_ms, bool menu_transition, bool prev_in_roster,
+                                           bool after_in_roster, bool leaving, uint32_t room_phase,
+                                           uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid) {
+  if (!Eligible(menu_transition, after_in_roster, leaving, room_phase, room_prev_phase, local_xuid, leader_xuid)) {
+    Reset();
+    return;
+  }
+  if (!prev_in_roster) {
+    waiting_ = true;
+    last_send_ms_ = now_ms;
+    retries_ = 0;
+  }
+}
+
+std::optional<uint32_t> RoomPhaseQueryRetry::OnPhaseReply(uint64_t sender_xuid, uint64_t expected_leader_xuid) {
+  if (!waiting_ || sender_xuid == 0u || sender_xuid != expected_leader_xuid) {
+    return std::nullopt;
+  }
+  const uint32_t used = retries_;
+  Reset();
+  return used;
 }
 
 }  // namespace doa4::rpo::match

@@ -316,13 +316,13 @@ int PreviewVariant(const Player& player, const Dims& dims) {
 }
 
 std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims,
-                                     uint32_t taken_rows) {
+                                     uint32_t taken_rows, bool confirmed_preview) {
   if (!IsPreviewSite(lr) || player == nullptr || dims == nullptr) return std::nullopt;
   if (player->open) {
     if (player->costume != costume) return std::nullopt;
     return PreviewVariant(*player, *dims);
   }
-  if (player->committed_costume >= 0 && player->committed_character == character &&
+  if (confirmed_preview && player->committed_costume >= 0 && player->committed_character == character &&
       player->committed_costume == costume && player->committed_variant >= 0) {
     return player->committed_variant;
   }

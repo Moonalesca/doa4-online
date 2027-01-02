@@ -137,16 +137,21 @@ inline void StoreBe32(uint8_t* base, uint32_t addr, uint32_t val) noexcept {
 
 }  // namespace detail
 
+// Translate and validate each guest range before following a voice-bank pointer.
+template <typename Map>
+inline std::optional<uint32_t> ResolveVoiceBankMapped(uint32_t engine_addr, Map map) noexcept {
+  const auto* engine = map(engine_addr, kSndEngineVoiceBankOff + 4u, false);
+  if (!engine) return std::nullopt;
+  const uint32_t voice_bank = detail::LoadBe32(engine, kSndEngineVoiceBankOff);
+  if (!map(voice_bank, kVoiceBankCsOff + 4u, true)) return std::nullopt;
+  return voice_bank;
+}
+
 inline std::optional<uint32_t> ResolveVoiceBank(const uint8_t* base, uint32_t engine_addr,
                                                 uint64_t guest_limit = kGuestFlatEnd) noexcept {
-  if (!base || !detail::ValidRange(engine_addr, kSndEngineVoiceBankOff + 4u, guest_limit)) {
-    return std::nullopt;
-  }
-  const uint32_t voice_bank = detail::LoadBe32(base, engine_addr + kSndEngineVoiceBankOff);
-  if (!detail::ValidRange(voice_bank, kVoiceBankCsOff + 4u, guest_limit)) {
-    return std::nullopt;
-  }
-  return voice_bank;
+  return ResolveVoiceBankMapped(engine_addr, [=](uint32_t addr, uint32_t size, bool) {
+    return base && detail::ValidRange(addr, size, guest_limit) ? base + addr : nullptr;
+  });
 }
 
 class FireVoiceAttenuator {
@@ -157,47 +162,58 @@ class FireVoiceAttenuator {
   };
 
   size_t Apply(uint8_t* base, uint32_t voice_bank, uint64_t guest_limit = kGuestFlatEnd) noexcept {
-    count_ = 0u;
-    if (!base || !detail::ValidRange(voice_bank, kVoiceBankListHeadOff + 4u, guest_limit)) {
-      return 0u;
-    }
-    const uint32_t head = detail::LoadBe32(base, voice_bank + kVoiceBankListHeadOff);
-    if (!detail::ValidRange(head, kVoiceNodeSize, guest_limit)) {
-      return 0u;
-    }
+    return ApplyMapped(voice_bank, [=](uint32_t addr, uint32_t size, bool) {
+      return base && detail::ValidRange(addr, size, guest_limit) ? base + addr : nullptr;
+    });
+  }
 
-    uint32_t cur = detail::LoadBe32(base, head + kVoiceNodeNextOff);
+  template <typename Map>
+  size_t ApplyMapped(uint32_t voice_bank, Map map) noexcept {
+    count_ = 0u;
+    const auto* bank = map(voice_bank, kVoiceBankListHeadOff + 4u, false);
+    if (!bank) return 0u;
+    const uint32_t head = detail::LoadBe32(bank, kVoiceBankListHeadOff);
+    const auto* head_ptr = map(head, kVoiceNodeSize, false);
+    if (!head_ptr) return 0u;
+
+    uint32_t cur = detail::LoadBe32(head_ptr, kVoiceNodeNextOff);
     uint32_t guard = 0u;
-    while (detail::ValidRange(cur, kVoiceNodeSize, guest_limit) && guard++ < kMaxWalkNodes) {
-      const uint32_t state = detail::LoadBe32(base, cur + kVoiceNodeStateOff);
-      const uint32_t handle = detail::LoadBe32(base, cur + kVoiceNodeHandleOff);
-      const uint32_t cue_id = detail::LoadBe32(base, cur + kVoiceNodeCueIdOff);
+    while (guard++ < kMaxWalkNodes) {
+      auto* node = map(cur, kVoiceNodeSize, true);
+      if (!node) break;
+      const uint32_t state = detail::LoadBe32(node, kVoiceNodeStateOff);
+      const uint32_t handle = detail::LoadBe32(node, kVoiceNodeHandleOff);
+      const uint32_t cue_id = detail::LoadBe32(node, kVoiceNodeCueIdOff);
       const float gain_scale = FireStageNoiseGainScale(cue_id);
       if (state != kVoiceStateSkipped && handle != kVoiceHandleInvalid && gain_scale != 1.0f &&
           std::isfinite(gain_scale) && gain_scale >= 0.0f && !AlreadySaved(cur) && count_ < saved_.size()) {
-        const uint32_t orig_bits = detail::LoadBe32(base, cur + kVoiceNodeVolumeOff);
+        const uint32_t orig_bits = detail::LoadBe32(node, kVoiceNodeVolumeOff);
         const float orig_vol = std::bit_cast<float>(orig_bits);
         if (std::isfinite(orig_vol) && orig_vol != 0.0f) {
           const float scaled_vol = orig_vol * gain_scale;
           if (std::isfinite(scaled_vol)) {
             saved_[count_++] = SavedVolume{cur, orig_bits};
-            detail::StoreBe32(base, cur + kVoiceNodeVolumeOff, std::bit_cast<uint32_t>(scaled_vol));
+            detail::StoreBe32(node, kVoiceNodeVolumeOff, std::bit_cast<uint32_t>(scaled_vol));
           }
         }
       }
-      cur = detail::LoadBe32(base, cur + kVoiceNodeNextOff);
+      cur = detail::LoadBe32(node, kVoiceNodeNextOff);
     }
     return count_;
   }
 
   void Restore(uint8_t* base) noexcept {
-    if (!base) {
-      count_ = 0u;
-      return;
-    }
+    RestoreMapped([=](uint32_t addr, uint32_t, bool) {
+      return base ? base + addr : nullptr;
+    });
+  }
+
+  template <typename Map>
+  void RestoreMapped(Map map) noexcept {
     for (size_t i = count_; i > 0u; --i) {
       const SavedVolume& s = saved_[i - 1u];
-      detail::StoreBe32(base, s.node_addr + kVoiceNodeVolumeOff, s.orig_be_bits);
+      auto* node = map(s.node_addr, kVoiceNodeSize, true);
+      if (node) detail::StoreBe32(node, kVoiceNodeVolumeOff, s.orig_be_bits);
     }
     count_ = 0u;
   }

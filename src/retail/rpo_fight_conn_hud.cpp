@@ -2,6 +2,7 @@
 #include "rpo_fight_conn_hud.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 
@@ -14,6 +15,7 @@ Snapshot g_snap;
 std::array<uint8_t, 4> g_slot_misses{};
 uint64_t g_snap_ms = 0;
 bool g_valid = false;
+std::atomic<bool> g_live_nameplates_drawn{false};
 
 bool IsKnownConnType(uint8_t conn_type) {
   return conn_type == kConnWired || conn_type == kConnWifi;
@@ -92,6 +94,21 @@ void Publish(const Snapshot& snap, uint64_t now_ms) {
   g_valid = true;
 }
 
+void NoteLiveNameplatesDrawn() { g_live_nameplates_drawn.store(true, std::memory_order_release); }
+
+void OnLiveFrameTop(bool hud_eligible, uint64_t now_ms) {
+  const bool drew_prev = g_live_nameplates_drawn.exchange(false, std::memory_order_acq_rel);
+  if (!hud_eligible) {
+    Clear();
+    return;
+  }
+  if (drew_prev) {
+    Touch(now_ms);
+  } else {
+    Publish(Snapshot{}, now_ms);
+  }
+}
+
 void Touch(uint64_t now_ms) {
   std::lock_guard<std::mutex> lock(g_mu);
   if (g_valid) {
@@ -108,6 +125,7 @@ Snapshot Published(uint64_t now_ms) {
 }
 
 void Clear() {
+  g_live_nameplates_drawn.store(false, std::memory_order_release);
   std::lock_guard<std::mutex> lock(g_mu);
   g_snap = Snapshot{};
   g_slot_misses = {};

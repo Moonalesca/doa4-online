@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <fstream>
 #include <signal.h>
+#include <sstream>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -208,7 +210,7 @@ HANDLE CreateLog(const std::filesystem::path& log, std::filesystem::path* create
 
 std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                           const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                          std::string* error, bool reject_cfg) {
+                                          std::string* error, bool reject_cfg, bool low_priority) {
   std::string scratch;
   std::string& err = error != nullptr ? *error : scratch;
   std::vector<std::wstring> argv;
@@ -278,7 +280,8 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   const std::wstring dir = cwd.wstring();
   const BOOL started =
       CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-                     CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                     CREATE_NO_WINDOW | (low_priority ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS) | CREATE_SUSPENDED |
+                         EXTENDED_STARTUPINFO_PRESENT,
                      nullptr, dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
   const DWORD start_error = GetLastError();
   DeleteProcThreadAttributeList(attrs);
@@ -399,11 +402,67 @@ std::string WideToUtf8(const std::wstring& w) {
   return out;
 }
 
+// Whether a process of the group still has anything. One that has ended and was not reaped by who adopted it has not, but it can stay
+// for ever in a container whose first process reaps nobody. It is a zombie with one thread: with more, only its first one has ended.
+// What cannot be looked at counts as still there.
+bool GroupLeft(pid_t group) {
+  if (::kill(-group, 0) != 0) return errno != ESRCH;
+  std::error_code ec;
+  std::filesystem::directory_iterator it("/proc", ec);
+  if (ec) return true;
+  for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (name.find_first_not_of("0123456789") != name.npos) continue;
+    std::string text(1024, 0);
+    ssize_t got = -1;
+    const int in = ::open((it->path() / "stat").c_str(), O_RDONLY | O_CLOEXEC);
+    if (in >= 0) got = ::read(in, text.data(), text.size());  // the system writes it in one piece
+    const int error = errno;
+    if (in >= 0) ::close(in);
+    if (got < 0 && (error == ENOENT || error == ESRCH)) continue;  // it has just ended
+    text.resize(got < 0 ? 0 : size_t(got));
+    // "<pid> (<name>) <state> <parent> <group> ...", the number of threads is the 20th field; the name can hold anything
+    const size_t close = text.rfind(')');
+    if (close == text.npos) return true;
+    std::istringstream fields(text.substr(close + 1));
+    std::string state, skipped;
+    long parent = 0, of_group = 0, threads = 0;
+    fields >> state >> parent >> of_group;
+    for (int i = 6; i < 20; ++i) fields >> skipped;
+    if (fields >> threads && of_group == group && !((state == "Z" && threads <= 1) || state == "X")) return true;
+  }
+  return bool(ec);  // the list broke off: not known, so not gone
+}
+
+void HearChildrenEnd() {
+  struct sigaction now {};
+  if (::sigaction(SIGCHLD, nullptr, &now) != 0) return;
+  const bool ignored = !(now.sa_flags & SA_SIGINFO) && now.sa_handler == SIG_IGN;
+  if (!ignored && !(now.sa_flags & SA_NOCLDWAIT)) return;
+  if (ignored) now.sa_handler = SIG_DFL;
+  now.sa_flags &= ~SA_NOCLDWAIT;
+  (void)::sigaction(SIGCHLD, &now, nullptr);
+}
+
+// In the forked child, after it has its group: a process of that group which ends the whole group when `lifeline` does, and so when the
+// game is gone. PR_SET_PDEATHSIG would follow the thread that started the child, and would not reach what the child starts. Without
+// /bin/sh nothing ends with the game, as before. vfork, since the pages of the game are many; only calls on numbers follow it.
+void StartWatcher(int lifeline) {
+  static char name[] = "sh", option[] = "-c", script[] = "read x; kill -KILL 0";
+  static char* const argv[] = {name, option, script, nullptr};
+  if (::vfork() != 0) return;
+  const int nul = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (nul >= 0 && ::dup2(lifeline, STDIN_FILENO) >= 0 && ::dup2(nul, STDOUT_FILENO) >= 0 && ::dup2(nul, STDERR_FILENO) >= 0) {
+    ::execv("/bin/sh", argv);
+  }
+  ::_exit(127);
+}
+
 }  // namespace
 
 std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                           const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                          std::string* error, bool) {
+                                          std::string* error, bool, bool low_priority) {
   std::string scratch;
   std::string& err = error != nullptr ? *error : scratch;
 
@@ -440,9 +499,15 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   ::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
   ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
 
+  int lifeline[2] = {-1, -1};  // nobody writes to it. The game alone keeps the end for writing, so no exec may take it along
+  if (::pipe2(lifeline, O_CLOEXEC) != 0) lifeline[0] = lifeline[1] = -1;
+  job->lifeline_ = lifeline[1];
+  HearChildrenEnd();
+
   const pid_t pid = ::fork();
   if (pid < 0) {
     err = "cannot fork for " + exe_utf8 + " (" + std::strerror(errno) + ")";
+    if (lifeline[0] >= 0) ::close(lifeline[0]);
     ::close(err_pipe[0]);
     ::close(err_pipe[1]);
     ::close(nul_fd);
@@ -452,9 +517,11 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   if (pid == 0) {
     ::close(err_pipe[0]);
     (void)::setpgid(0, 0);
+    if (lifeline[0] >= 0) StartWatcher(lifeline[0]);
     // Signal Python worker_pool/probe_client to keep descendants in this process group
     // so Kill() tears down the entire importer + worker + probe tree atomically.
     (void)::setenv("DOA4_CHILD_JOB", "1", 1);
+    if (low_priority) (void)::setpriority(PRIO_PROCESS, 0, ::getpriority(PRIO_PROCESS, 0) + 10);
     if (!cwd_utf8.empty() && ::chdir(cwd_utf8.c_str()) != 0) {
       const int e = errno;
       (void)::write(err_pipe[1], &e, sizeof(e));
@@ -470,6 +537,7 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   }
 
   (void)::setpgid(pid, pid);
+  if (lifeline[0] >= 0) ::close(lifeline[0]);
   ::close(nul_fd);
   ::close(log_fd);
   ::close(err_pipe[1]);
@@ -486,33 +554,46 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
     return nullptr;
   }
   job->pid_ = static_cast<int>(pid);
-  job->reaped_ = false;
-  job->exit_code_ = -1;
   return job;
 }
 
 ChildJob::~ChildJob() {
-  if (pid_ > 0 && !reaped_) {
+  if (running()) {
     Kill();
     int status = 0;
     while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
-    reaped_ = true;
   }
+  if (lifeline_ >= 0) ::close(lifeline_);
 }
 
 bool ChildJob::running() const {
+  std::lock_guard<std::mutex> lock(m_);
+  return Look();
+}
+
+bool ChildJob::Look() const {
   if (pid_ <= 0 || reaped_) return false;
-  int status = 0;
-  pid_t r = 0;
+  siginfo_t info{};
+  int r = 0;
   do {
-    r = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+    r = ::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
   } while (r < 0 && errno == EINTR);
-  if (r == 0) return true;
+  if (r == 0 && info.si_pid == 0) return true;
   if (r < 0 && errno != ECHILD) return true;
-  // Kill any remaining grandchildren in our process group BEFORE reaping allows pid reuse.
-  (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  // It has ended. Until it is reaped the number is its own, so what it left in its group is ended first. None of them can start
+  // another process any more once the signal is sent.
+  // ECHILD: somebody has SIGCHLD ignored since Start, the system has reaped it, and the number can be another program's. The
+  // watcher is in the right group, and ends it.
+  if (r == 0) {
+    (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  } else if (lifeline_ >= 0) {
+    ::close(lifeline_);
+    lifeline_ = -1;
+  }
+  int status = 0;
+  const pid_t reaped = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
   reaped_ = true;
-  if (r > 0) {
+  if (reaped > 0) {
     if (WIFEXITED(status)) {
       exit_code_ = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
@@ -525,20 +606,26 @@ bool ChildJob::running() const {
 }
 
 int ChildJob::exit_code() const {
-  if (running()) return -1;
-  return exit_code_;
+  std::lock_guard<std::mutex> lock(m_);
+  return Look() ? -1 : exit_code_;
 }
 
 void ChildJob::Kill() {
-  if (pid_ > 0 && !reaped_) {
-    (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
-    (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
-  }
+  std::lock_guard<std::mutex> lock(m_);
+  if (!Look()) return;  // the signal was sent to all of them when its end was seen
+  (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
 }
 
 int ChildJob::active_processes() const {
-  if (pid_ <= 0 || reaped_) return 0;
-  if (running()) return 1;
+  {
+    std::lock_guard<std::mutex> lock(m_);
+    if (Look()) return 1;
+    if (pid_ <= 0 || empty_) return 0;
+  }
+  if (GroupLeft(static_cast<pid_t>(pid_))) return 1;  // without the lock: it looks at every process of the PC
+  std::lock_guard<std::mutex> lock(m_);
+  empty_ = true;  // for good: another program's group can get the number
   return 0;
 }
 

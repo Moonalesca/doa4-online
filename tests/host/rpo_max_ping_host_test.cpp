@@ -29,6 +29,7 @@ using doa4::rpo::CreateLobbyMaxPingMenuState;
 using doa4::rpo::CreateLobbyMaxPingStepResult;
 using doa4::rpo::EncodeUtf16BeNullTerminated;
 using doa4::rpo::FormatAlpha152Label;
+using doa4::rpo::FormatCrossplayLabel;
 using doa4::rpo::FormatMaxPingLabel;
 using doa4::rpo::FormatJoinRefusalUtf16Be;
 using doa4::rpo::FormatPingRefusalMessage;
@@ -39,25 +40,38 @@ using doa4::rpo::kCreateAlpha152FirstTimeNotice;
 using doa4::rpo::kCreateAlpha152HelpText;
 using doa4::rpo::kCreateAlpha152Label;
 using doa4::rpo::kCreateAlpha152RowIndex;
+using doa4::rpo::kCreateCrossplayHelpText;
+using doa4::rpo::kCreateCrossplayLabel;
+using doa4::rpo::kCreateCrossplayRowIndex;
 using doa4::rpo::kCreateFocusMoveSfxId;
 using doa4::rpo::kCreateLobbyPageAddr;
 using doa4::rpo::kCreateMaxPingHelpText;
 using doa4::rpo::kCreateMaxPingLabel;
 using doa4::rpo::kCreateMaxPingRowIndex;
 using doa4::rpo::kCreateMaxPingSfxId;
+using doa4::rpo::kDoa2uStagesRefusalText;
 using doa4::rpo::kJoinNoticePageAddr;
 using doa4::rpo::kJoinSearchLostNoticePageAddr;
 using doa4::rpo::kLrApplyMessageToWidgets;
+using doa4::rpo::kQuickMatchNoticePageAddr;
 using doa4::rpo::kRecordKeyAlpha152;
+using doa4::rpo::kRecordKeyCrossplay;
+using doa4::rpo::kRecordKeyDoa2uCompat;
+using doa4::rpo::kRecordKeyDoa2uStages;
 using doa4::rpo::kRecordKeyMaxPing;
 using doa4::rpo::PreJoinProbePlanner;
 using doa4::rpo::PreJoinProbeResult;
 using doa4::rpo::ReadRecordAlpha152;
+using doa4::rpo::ReadRecordCrossplay;
+using doa4::rpo::ReadRecordDoa2uCompat;
+using doa4::rpo::ReadRecordDoa2uStages;
 using doa4::rpo::ReadRecordMaxPing;
 using doa4::rpo::SanitizeMaxPing;
 using doa4::rpo::ShouldSwapJoinRefusalDialog;
 using doa4::rpo::StepMaxPing;
 using doa4::rpo::WriteRecordAlpha152;
+using doa4::rpo::WriteRecordCrossplay;
+using doa4::rpo::WriteRecordDoa2uStages;
 using doa4::rpo::WriteRecordMaxPing;
 
 void TestAllowedAndSanitize() {
@@ -179,6 +193,52 @@ void TestRecordCodec() {
     CHECK(!ReadRecordAlpha152(arec));
   }
   WriteRecordAlpha152(nullptr, true);
+
+  // DOA2U stages & compat record codecs.
+  CHECK(std::string(kRecordKeyDoa2uStages) == "rpo_doa2u_stages");
+  CHECK(std::string(kRecordKeyDoa2uCompat) == "rpo_doa2u_compat");
+  CHECK(std::string(kDoa2uStagesRefusalText) ==
+        "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.");
+  Record srec;
+  CHECK(!ReadRecordDoa2uStages(srec));
+  CHECK(ReadRecordDoa2uCompat(srec));
+  WriteRecordDoa2uStages(&srec, true);
+  CHECK(srec.count(kRecordKeyDoa2uStages) == 1 && srec[kRecordKeyDoa2uStages] == "1");
+  CHECK(ReadRecordDoa2uStages(srec));
+  WriteRecordDoa2uStages(&srec, false);
+  CHECK(srec.find(kRecordKeyDoa2uStages) == srec.end());
+  CHECK(!ReadRecordDoa2uStages(srec));
+  for (const char* bad : {"", "0", "2", "true", "yes", "01", "1 ", " 1"}) {
+    srec[kRecordKeyDoa2uStages] = bad;
+    CHECK(!ReadRecordDoa2uStages(srec));
+  }
+  WriteRecordDoa2uStages(nullptr, true);
+  srec[kRecordKeyDoa2uCompat] = "0";
+  CHECK(!ReadRecordDoa2uCompat(srec));
+  for (const char* compat : {"", "1", "2", "00", "false", "0 "}) {
+    srec[kRecordKeyDoa2uCompat] = compat;
+    CHECK(ReadRecordDoa2uCompat(srec));
+  }
+  srec.erase(kRecordKeyDoa2uCompat);
+  CHECK(ReadRecordDoa2uCompat(srec));
+
+  // Crossplay record codec & formatting.
+  CHECK(std::string(kRecordKeyCrossplay) == "rpo_crossplay");
+  CHECK(FormatCrossplayLabel(false) == "Off");
+  CHECK(FormatCrossplayLabel(true) == "On");
+  Record crec;
+  CHECK(!ReadRecordCrossplay(crec));
+  WriteRecordCrossplay(&crec, true);
+  CHECK(crec.count(kRecordKeyCrossplay) == 1 && crec[kRecordKeyCrossplay] == "1");
+  CHECK(ReadRecordCrossplay(crec));
+  WriteRecordCrossplay(&crec, false);
+  CHECK(crec.find(kRecordKeyCrossplay) == crec.end());
+  CHECK(!ReadRecordCrossplay(crec));
+  for (const char* bad : {"", "0", "2", "true", "yes", "01", "1 ", " 1"}) {
+    crec[kRecordKeyCrossplay] = bad;
+    CHECK(!ReadRecordCrossplay(crec));
+  }
+  WriteRecordCrossplay(nullptr, true);
 }
 
 void TestPreJoinProbeScheduleAndEarlyDirect() {
@@ -385,9 +445,25 @@ std::string DecodeUtf16BeAscii(const std::vector<uint8_t>& bytes) {
 }
 
 void TestCreateLobbyMaxPingMenuState() {
+  using doa4::rpo::CustomFocus;
+  using doa4::rpo::FormatDoa2uStagesLabel;
+  using doa4::rpo::kCreateDoa2uStagesFirstTimeNotice;
+  using doa4::rpo::kCreateDoa2uStagesHelpText;
+  using doa4::rpo::kCreateDoa2uStagesLabel;
+  using doa4::rpo::kCreateDoa2uStagesNoStagesHelpText;
+  using doa4::rpo::kCreateDoa2uStagesRowIndex;
+  using doa4::rpo::kCreateEditCancelSfxId;
+  using doa4::rpo::kCreateEditEnterSfxId;
+  using doa4::rpo::kCreateFlagRowIndex;
+  using doa4::rpo::kCreateLanguageRowIndex;
+
+  CHECK(kCreateLanguageRowIndex == 14);
+  CHECK(kCreateFlagRowIndex == 15);
   CHECK(kCreateMaxPingRowIndex == 16);
   CHECK(kCreateAlpha152RowIndex == 17);
-  CHECK(kCreateMaxPingSfxId == 0xBCu);
+  CHECK(kCreateDoa2uStagesRowIndex == 18);
+  CHECK(kCreateEditEnterSfxId == 0x3Cu);
+  CHECK(kCreateEditCancelSfxId == 5u);
   CHECK(kCreateFocusMoveSfxId == 9u);
   CHECK(std::string(kCreateMaxPingLabel) == "Max Ping");
   CHECK(std::string(kCreateMaxPingHelpText) == "Set the maximum ping allowed to join this lobby.");
@@ -397,142 +473,274 @@ void TestCreateLobbyMaxPingMenuState() {
   CHECK(std::string(kCreateAlpha152FirstTimeNotice) ==
         "Matches in this lobby where Alpha-152 is picked are unranked and will not count for grade points or "
         "leaderboard stats.\nYou will still earn Zack Cash as normal.");
+  CHECK(std::string(kCreateDoa2uStagesLabel) == "DOA2U Stages");
+  CHECK(std::string(kCreateDoa2uStagesHelpText) ==
+        "Require players to have DOA2U stages imported to join (matches on DOA2U stages are unranked).");
+  CHECK(std::string(kCreateDoa2uStagesNoStagesHelpText) ==
+        "Import DOA2U stages in Extras to require them for this lobby.");
+  CHECK(std::string(kCreateDoa2uStagesFirstTimeNotice) ==
+        "Matches on DOA2U stages are unranked and will not count for grade points or leaderboard stats.\nYou will "
+        "still earn Zack Cash as normal.");
+  CHECK(FormatDoa2uStagesLabel(false, false) == "Off");
+  CHECK(FormatDoa2uStagesLabel(true, false) == "Off");
+  CHECK(FormatDoa2uStagesLabel(false, true) == "Off");
+  CHECK(FormatDoa2uStagesLabel(true, true) == "Required");
 
   CreateLobbyMaxPingMenuState menu;
   CHECK(!menu.open());
-  CHECK(!menu.row_16_focused());
-  CHECK(!menu.row_17_focused());
+  CHECK(menu.focus() == CustomFocus::kNone);
+  CHECK(!menu.editing());
   CHECK(!menu.alpha152_enabled());
   CHECK(!menu.confirmed_alpha152());
+  CHECK(!menu.doa2u_stages_required());
+  CHECK(!menu.confirmed_doa2u_stages());
   CHECK(menu.alpha152_label() == "No");
   CHECK(!menu.HandleInput(15, false, true, false, false, false, false).handled);
 
-  // Open sanitizes invalid initial value to 0 ("Off") and always resets Alpha-152 to No (false).
-  menu.Open(75);
+  // Open sanitizes invalid initial value to 0 ("Off") and resets Alpha-152 / DOA2U Stages / focus / editing.
+  menu.Open(75, true);
   CHECK(menu.open());
-  CHECK(!menu.row_16_focused());
-  CHECK(!menu.row_17_focused());
+  CHECK(menu.focus() == CustomFocus::kNone);
+  CHECK(!menu.editing());
+  CHECK(menu.has_local_doa2u_stages());
   CHECK(menu.value_ms() == 0);
   CHECK(menu.confirmed_ms() == 0);
   CHECK(menu.value_label() == "Off");
   CHECK(!menu.alpha152_enabled());
   CHECK(!menu.confirmed_alpha152());
   CHECK(menu.alpha152_label() == "No");
+  CHECK(!menu.doa2u_stages_required());
+  CHECK(!menu.confirmed_doa2u_stages());
+  CHECK(menu.doa2u_stages_label() == "Off");
 
-  // Unrelated native rows & directions pass through untouched.
+  // Native passthroughs: unrelated rows, Flag Up/Left/A/B, Language Up/Left/Right/A/B, Create Down/Left/Right.
   CHECK(!menu.HandleInput(7, false, true, false, false, false, false).handled);
+  CHECK(!menu.HandleInput(14, true, false, false, false, false, false).handled);
+  CHECK(!menu.HandleInput(14, false, false, true, false, false, false).handled);
+  CHECK(!menu.HandleInput(14, false, false, false, true, false, false).handled);
+  CHECK(!menu.HandleInput(14, false, false, false, false, true, false).handled);
+  CHECK(!menu.HandleInput(14, false, false, false, false, false, true).handled);
   CHECK(!menu.HandleInput(15, true, false, false, false, false, false).handled);
   CHECK(!menu.HandleInput(15, false, false, true, false, false, false).handled);
-  CHECK(!menu.HandleInput(15, false, false, false, true, false, false).handled);
+  CHECK(!menu.HandleInput(15, false, false, false, false, true, false).handled);
+  CHECK(!menu.HandleInput(15, false, false, false, false, false, true).handled);
   CHECK(!menu.HandleInput(0, false, true, false, false, false, false).handled);
   CHECK(!menu.HandleInput(0, false, false, true, false, false, false).handled);
-  CHECK(!menu.row_16_focused());
+  CHECK(!menu.HandleInput(0, false, false, false, true, false, false).handled);
+  CHECK(menu.focus() == CustomFocus::kNone);
 
-  // 15 (Flag) + Down -> 16 (Max Ping).
-  CreateLobbyMaxPingStepResult r = menu.HandleInput(15, false, true, false, false, false, false);
-  CHECK(r.handled && r.entered_row_16 && !r.exited_to_flag && !r.exited_to_create && !r.value_changed);
-  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(menu.row_16_focused());
+  // Language (14) + Down -> kMaxPing (16), kMaxPing + Up -> Language (14).
+  CreateLobbyMaxPingStepResult r = menu.HandleInput(14, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && !r.editing && !r.exited_to_native_row.has_value());
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId && menu.focus() == CustomFocus::kMaxPing);
+  r = menu.HandleInput(14, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{14});
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId && menu.focus() == CustomFocus::kNone);
 
-  // Idle frame stays on row 16 without SFX.
-  r = menu.HandleInput(15, false, false, false, false, false, false);
-  CHECK(r.handled && !r.entered_row_16 && !r.exited_to_flag && !r.exited_to_create && !r.value_changed);
-  CHECK(r.sfx_id == 0);
-  CHECK(menu.row_16_focused());
-
-  // Right steps 0 -> 50 -> 100 -> 150 -> 200 -> 0 with SFX 0xBC.
-  for (uint16_t expected : {uint16_t{50}, uint16_t{100}, uint16_t{150}, uint16_t{200}, uint16_t{0}}) {
-    r = menu.HandleInput(15, false, false, false, true, false, false);
-    CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == expected);
-    CHECK(menu.value_ms() == expected);
-  }
-
-  // Left steps 0 -> 200 -> 150 -> 100 -> 50 -> 0 with SFX 0xBC.
-  for (uint16_t expected : {uint16_t{200}, uint16_t{150}, uint16_t{100}, uint16_t{50}, uint16_t{0}}) {
-    r = menu.HandleInput(15, false, false, true, false, false, false);
-    CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == expected);
-    CHECK(menu.value_ms() == expected);
-  }
-
-  // Confirm (A) on row 16 steps +1 with SFX 0xBC.
-  r = menu.HandleInput(15, false, false, false, false, true, false);
-  CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == 50);
-  CHECK(menu.value_label() == "50 ms");
-
-  // 16 + Up -> 15 (Flag).
-  r = menu.HandleInput(15, true, false, false, false, false, false);
-  CHECK(r.handled && r.exited_to_flag && !r.exited_to_create && r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(!menu.row_16_focused());
-
-  // 15 + Down -> 16, then 16 + Down -> 17 (Alpha-152), then 17 + Down -> 0 (Create).
-  r = menu.HandleInput(15, false, true, false, false, false, false);
-  CHECK(r.handled && r.entered_row_16 && !r.entered_row_17 && menu.row_16_focused() && !menu.row_17_focused());
-  r = menu.HandleInput(15, false, true, false, false, false, false);
-  CHECK(r.handled && r.entered_row_17 && !r.exited_to_create && !r.exited_to_flag && r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(!menu.row_16_focused() && menu.row_17_focused());
-
-  // Idle frame stays on row 17 without SFX.
-  r = menu.HandleInput(15, false, false, false, false, false, false);
-  CHECK(r.handled && !r.entered_row_17 && !r.alpha152_changed && r.sfx_id == 0 && menu.row_17_focused());
-
-  // Left, Right, and A toggle Alpha-152 No <-> Yes with SFX 0xBC.
+  // Flag (15) + Right -> kMaxPing (16); kMaxPing + Left -> Flag (15); kMaxPing + Right -> Flag (15).
   r = menu.HandleInput(15, false, false, false, true, false, false);
-  CHECK(r.handled && r.alpha152_changed && r.alpha152_enabled && r.sfx_id == 0xBCu);
-  CHECK(menu.alpha152_enabled() && menu.alpha152_label() == "Yes");
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && r.sfx_id == kCreateFocusMoveSfxId);
   r = menu.HandleInput(15, false, false, true, false, false, false);
-  CHECK(r.handled && r.alpha152_changed && !r.alpha152_enabled && r.sfx_id == 0xBCu);
-  CHECK(!menu.alpha152_enabled() && menu.alpha152_label() == "No");
-  r = menu.HandleInput(15, false, false, false, false, true, false);
-  CHECK(r.handled && r.alpha152_changed && r.alpha152_enabled && r.sfx_id == 0xBCu);
-  CHECK(menu.alpha152_enabled() && menu.alpha152_label() == "Yes");
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{15});
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, false, false, true, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing);
+  r = menu.HandleInput(15, false, false, false, true, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{15});
 
-  // 17 + Up -> 16 (Max Ping), then 16 + Down -> 17 (Alpha-152), then 17 + Down -> 0 (Create).
+  // Flag (15) + Down -> kAlpha152 (17); kAlpha152 + Up -> Flag (15).
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
   r = menu.HandleInput(15, true, false, false, false, false, false);
-  CHECK(r.handled && r.entered_row_16 && !r.entered_row_17 && r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(menu.row_16_focused() && !menu.row_17_focused());
-  r = menu.HandleInput(15, false, true, false, false, false, false);
-  CHECK(r.handled && r.entered_row_17 && menu.row_17_focused());
-  r = menu.HandleInput(15, false, true, false, false, false, false);
-  CHECK(r.handled && r.exited_to_create && !r.exited_to_flag && r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(!menu.row_16_focused() && !menu.row_17_focused());
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{15});
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
 
-  // 0 (Create) + Up -> 17 (Alpha-152).
+  // Full bottom grid traversal:
+  // Flag -> Down -> Alpha-152 -> Right -> DOA2U Stages -> Left -> Alpha-152 -> Left -> DOA2U Stages
+  // -> Up -> Max Ping -> Down -> DOA2U Stages -> Down -> Crossplay -> Down -> Create (0)
+  // -> Up -> Crossplay -> Up -> DOA2U Stages (remembers right col).
+  CHECK(menu.HandleInput(15, false, true, false, false, false, false).focus == CustomFocus::kAlpha152);
+  r = menu.HandleInput(15, false, false, false, true, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && !r.doa2u_stages_changed && !r.alpha152_changed);
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, false, true, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, false, true, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kCrossplay && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{0});
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
+  // Create (0) + Up -> Crossplay (19), Crossplay + Up -> DOA2U Stages (18) (remembered right col).
   r = menu.HandleInput(0, true, false, false, false, false, false);
-  CHECK(r.handled && r.entered_row_17 && !r.entered_row_16 && r.sfx_id == kCreateFocusMoveSfxId);
-  CHECK(menu.row_17_focused() && !menu.row_16_focused());
+  CHECK(r.handled && r.focus == CustomFocus::kCrossplay && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == kCreateFocusMoveSfxId);
+  // Move back to Alpha-152, exit Down -> Crossplay -> Down -> Create (0) -> Up -> Crossplay -> Up -> Alpha-152.
+  CHECK(menu.HandleInput(0, false, false, true, false, false, false).focus == CustomFocus::kAlpha152);
+  CHECK(menu.HandleInput(0, false, true, false, false, false, false).focus == CustomFocus::kCrossplay);
+  r = menu.HandleInput(0, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{0});
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
+  // Fresh open defaults Create (0) + Up -> Crossplay -> Up -> Alpha-152 (left col).
+  menu.Open(0, true);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
 
-  // Confirm commits both Max Ping and Alpha-152; reopening keeps Max Ping but ALWAYS resets Alpha-152 to No!
-  CHECK(menu.Confirm() == 50);
-  CHECK(!menu.open());
-  CHECK(!menu.row_16_focused() && !menu.row_17_focused());
-  CHECK(menu.confirmed_ms() == 50);
-  CHECK(menu.confirmed_alpha152());
-
-  menu.Open(50);
-  CHECK(!menu.alpha152_enabled());
-  CHECK(!menu.confirmed_alpha152());
-  CHECK(menu.alpha152_label() == "No");
-  CHECK(menu.HandleInput(0, true, false, false, false, false, false).entered_row_17);
-  CHECK(menu.HandleInput(0, false, false, false, true, false, false).alpha152_enabled);
-  CHECK(menu.HandleInput(0, true, false, false, false, false, false).entered_row_16);
+  // Max Ping (16) edit mode: A enters (0x3C), Right steps with SFX 9, Up/Down ignored,
+  // B reverts to 0 and stays browsing on kMaxPing (cancelled_page == false, sfx_id == 5).
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.focus == CustomFocus::kDoa2uStages);
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.focus == CustomFocus::kMaxPing && !menu.editing());
+  // Idle frame while browsing does nothing.
+  r = menu.HandleInput(0, false, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && !r.editing && r.sfx_id == 0);
+  // A enters edit mode.
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && r.editing && menu.editing() && r.sfx_id == 0x3Cu);
+  // Right steps 0 -> 50 -> 100 with SFX 9.
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.value_changed && r.value_ms == 50 && r.sfx_id == 9u);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.value_changed && r.value_ms == 100 && r.sfx_id == 9u);
+  // Up/Down ignored while editing.
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && r.editing && !r.value_changed &&
+        !r.exited_to_native_row.has_value() && r.sfx_id == 0);
+  r = menu.HandleInput(0, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && r.editing && !r.value_changed &&
+        !r.exited_to_native_row.has_value() && r.sfx_id == 0);
+  // B reverts to 0, exits edit, DOES NOT cancel page, stays on kMaxPing, SFX 5.
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && !r.editing && !menu.editing() && !r.cancelled_page &&
+        r.value_ms == 0 && menu.value_ms() == 0 && r.sfx_id == 5u && menu.open());
+  // Re-enter edit, step 0 -> 50 -> 100 -> 150, A confirms 150 and exits edit (SFX 0x3C).
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).value_ms == 50);
   CHECK(menu.HandleInput(0, false, false, false, true, false, false).value_ms == 100);
-  // Cancel via B reverts uncommitted Max Ping (back to 50 ms) and Alpha-152 (back to false).
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).value_ms == 150);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && r.focus == CustomFocus::kMaxPing && !r.editing && !menu.editing() && r.value_ms == 150 &&
+        menu.value_ms() == 150 && r.sfx_id == 0x3Cu);
+  // Step Left wraps cleanly while editing: 150 -> 100 -> 50 -> 0 -> 200.
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  for (uint16_t expected : {uint16_t{100}, uint16_t{50}, uint16_t{0}, uint16_t{200}}) {
+    r = menu.HandleInput(0, false, false, true, false, false, false);
+    CHECK(r.handled && r.editing && r.value_changed && r.value_ms == expected && r.sfx_id == 9u);
+  }
+  // Confirm 200 -> wait, revert with B back to 150!
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(!r.editing && menu.value_ms() == 200);
+  // B while browsing cancels the Create Lobby page and reverts uncommitted Max Ping (back to 0).
   r = menu.HandleInput(0, false, false, false, false, false, true);
-  CHECK(r.handled && r.cancelled && r.value_ms == 50 && !r.alpha152_enabled);
-  CHECK(!menu.open());
-  CHECK(!menu.row_16_focused() && !menu.row_17_focused());
-  CHECK(menu.value_ms() == 50);
-  CHECK(menu.confirmed_ms() == 50);
-  CHECK(!menu.alpha152_enabled());
-  CHECK(!menu.confirmed_alpha152());
+  CHECK(r.handled && r.cancelled_page && !r.editing && r.focus == CustomFocus::kNone && r.value_ms == 0 &&
+        !menu.open());
 
-  // Cancel via B directly from Row 17 also reverts uncommitted Alpha-152.
-  menu.Open(50);
-  CHECK(menu.HandleInput(0, true, false, false, false, false, false).entered_row_17);
-  CHECK(menu.HandleInput(0, false, false, false, false, true, false).alpha152_enabled);
+  // Alpha-152 (17) edit flow: A enters, Left/Right toggles, B reverts / A confirms.
+  menu.Open(50, true);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && r.editing && r.sfx_id == 0x3Cu);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.alpha152_changed && r.alpha152_enabled && r.sfx_id == 9u);
+  CHECK(menu.alpha152_label() == "Yes");
   r = menu.HandleInput(0, false, false, false, false, false, true);
-  CHECK(r.handled && r.cancelled && !r.alpha152_enabled);
-  CHECK(!menu.open() && !menu.row_17_focused() && !menu.alpha152_enabled());
+  CHECK(r.handled && !r.editing && !r.cancelled_page && r.focus == CustomFocus::kAlpha152 && !r.alpha152_enabled &&
+        r.alpha152_changed && r.sfx_id == 5u);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, true, false, false, false).alpha152_enabled);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && !r.editing && menu.alpha152_enabled() && r.sfx_id == 0x3Cu);
+
+  // DOA2U Stages (18) with has_local_doa2u_stages == true: A enters, Left/Right toggles Off <-> Required, B reverts / A confirms.
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && !r.editing);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && r.editing && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == 0x3Cu);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.doa2u_stages_changed && r.doa2u_stages_required && r.sfx_id == 9u);
+  CHECK(menu.doa2u_stages_label() == "Required");
+  r = menu.HandleInput(0, false, false, true, false, false, false);
+  CHECK(r.handled && r.editing && r.doa2u_stages_changed && !r.doa2u_stages_required && r.sfx_id == 9u);
+  CHECK(menu.doa2u_stages_label() == "Off");
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).doa2u_stages_required);
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && !r.editing && !r.cancelled_page && r.focus == CustomFocus::kDoa2uStages &&
+        !r.doa2u_stages_required && r.doa2u_stages_changed && r.sfx_id == 5u);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).doa2u_stages_required);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && !r.editing && menu.doa2u_stages_required() && r.sfx_id == 0x3Cu);
+
+  // Confirm commits all three; reopening keeps Max Ping but ALWAYS resets Alpha-152, DOA2U Stages, & Crossplay to false.
+  CHECK(menu.Confirm() == 50);
+  CHECK(!menu.open() && menu.focus() == CustomFocus::kNone && !menu.editing());
+  CHECK(menu.confirmed_ms() == 50 && menu.confirmed_alpha152() && menu.confirmed_doa2u_stages() &&
+        !menu.confirmed_crossplay());
+
+  // Crossplay (19) mutual exclusivity with Alpha-152 & DOA2U Stages, plus B-revert restoration.
+  menu.Open(50, true);
+  CHECK(kCreateCrossplayRowIndex == 19u);
+  CHECK(std::string(kCreateCrossplayLabel) == "Xbox 360 Crossplay");
+  CHECK(!std::string(kCreateCrossplayHelpText).empty());
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).alpha152_enabled);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).focus == CustomFocus::kDoa2uStages);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).doa2u_stages_required);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  // Move down to Crossplay, toggle ON -> automatically clears Alpha-152 and DOA2U Stages!
+  CHECK(menu.HandleInput(0, false, true, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.crossplay_changed && r.crossplay_enabled && r.alpha152_changed &&
+        !r.alpha152_enabled && r.doa2u_stages_changed && !r.doa2u_stages_required);
+  CHECK(menu.crossplay_label() == "On");
+  // B while editing Crossplay reverts Crossplay OFF and restores Alpha-152 & DOA2U Stages!
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && !r.editing && !r.cancelled_page && !menu.crossplay_enabled() && menu.alpha152_enabled() &&
+        menu.doa2u_stages_required());
+  // Toggle Crossplay ON again and confirm with A, then Confirm() commits Crossplay=true and clears alpha/doa2u.
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).crossplay_enabled);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.Confirm() == 50);
+  CHECK(menu.confirmed_crossplay() && !menu.confirmed_alpha152() && !menu.confirmed_doa2u_stages());
+
+  // DOA2U Stages (18) with has_local_doa2u_stages == false: A rejects without entering edit; Left/Right still browse.
+  menu.Open(50, false);
+  CHECK(!menu.has_local_doa2u_stages());
+  CHECK(!menu.alpha152_enabled() && !menu.confirmed_alpha152());
+  CHECK(!menu.doa2u_stages_required() && !menu.confirmed_doa2u_stages());
+  CHECK(!menu.crossplay_enabled() && !menu.confirmed_crossplay());
+  CHECK(menu.doa2u_stages_label() == "Off");
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).focus == CustomFocus::kDoa2uStages);
+  r = menu.HandleInput(0, false, false, false, false, true, false);
+  CHECK(r.handled && r.rejected && !r.editing && !menu.editing() && !r.doa2u_stages_required &&
+        !menu.doa2u_stages_required() && r.focus == CustomFocus::kDoa2uStages);
+  r = menu.HandleInput(0, false, false, true, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && !r.doa2u_stages_changed && !r.alpha152_changed);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).focus == CustomFocus::kDoa2uStages);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && !r.doa2u_stages_changed && !r.alpha152_changed);
+  // Cancel via B while browsing kAlpha152 cancels the page.
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && r.cancelled_page && !menu.open() && menu.focus() == CustomFocus::kNone);
 }
 
 void TestUtf16BeEncoderAndRefusalDialog() {
@@ -572,6 +780,8 @@ void TestUtf16BeEncoderAndRefusalDialog() {
   CHECK(FormatJoinRefusalUtf16Be({185, 150}) == detail);
   CHECK(FormatJoinRefusalUtf16Be({0xFFFF, 150}) == plain);
   CHECK(DecodeUtf16BeAscii(FormatJoinRefusalUtf16Be({.no_public_slot = true}, 9)) == "No public");
+  CHECK(DecodeUtf16BeAscii(FormatJoinRefusalUtf16Be({.doa2u_stages_required = true})) ==
+        "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.");
 
   // Dialog interception gate: only online join-failure pages via sub_824A43D8 (r3=1, r4=20).
   CHECK(ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, kJoinNoticePageAddr));
@@ -665,6 +875,52 @@ void TestQuickMatchResults() {
   CHECK(kept_alpha({full, full3}, kNone, {1}) == (Ids{3}));
   CHECK(kept_alpha({full, full3}, kNone, {1, 3}) == (Ids{1, 3}));
   CHECK(kept_alpha({full, full3}, kNone, {}) == (Ids{1, 3}));
+
+  // DOA2U stage compatibility & required-room bucketing.
+  const auto kept_doa2u = [](const std::vector<std::vector<uint8_t>>& in, uint64_t invited_to,
+                             std::initializer_list<uint8_t> alpha_lows,
+                             std::initializer_list<uint8_t> incompat_lows,
+                             std::initializer_list<uint8_t> required_lows) {
+    auto has_low = [](uint64_t sid, std::initializer_list<uint8_t> lows) {
+      for (uint8_t low : lows) {
+        if ((sid & 0xFFu) == low) return true;
+      }
+      return false;
+    };
+    std::vector<uint8_t> all;
+    for (const auto& e : in) all.insert(all.end(), e.begin(), e.end());
+    const std::vector<uint8_t> out = doa4::rpo::QuickMatchResults(
+        all, [&](uint64_t sid) { return sid == invited_to; },
+        [&](uint64_t sid) { return has_low(sid, alpha_lows); },
+        [&](uint64_t sid) { return has_low(sid, incompat_lows); },
+        [&](uint64_t sid) { return has_low(sid, required_lows); });
+    std::vector<int> ids;
+    CHECK(out.size() % 0x88 == 0);
+    for (size_t at = 0; at + 0x88 <= out.size(); at += 0x88) ids.push_back(out[at + 7]);
+    return ids;
+  };
+  CHECK(kQuickMatchNoticePageAddr == 0x82E6FD40u);
+  // Incompatible room is hard-excluded even when it is the ONLY room.
+  CHECK(kept_doa2u({free2}, kNone, {}, {2}, {}).empty());
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {1, 3}, {}).empty());
+  CHECK(kept_doa2u({free2, free4}, kNone, {}, {2}, {}) == (Ids{4}));
+  // Compatible required room sits in the special-rule bucket alongside Alpha-152.
+  CHECK(kept_doa2u({free2, free4}, kNone, {}, {}, {2}) == (Ids{4}));
+  CHECK(kept_doa2u({free2, free4}, kNone, {4}, {}, {2}) == (Ids{2, 4}));
+  CHECK(kept_doa2u({full, free2}, kNone, {}, {}, {2}) == (Ids{2}));
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {}, {1}) == (Ids{3}));
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {}, {1, 3}) == (Ids{1, 3}));
+  // Incompatible overrides required / alpha.
+  CHECK(kept_doa2u({free2, free4}, kNone, {2}, {2}, {2, 4}) == (Ids{4}));
+
+  // Crossplay lobbies bucket with special-rule lobbies so Quick Match prefers normal PC rollback rooms first.
+  {
+    std::vector<uint8_t> all;
+    for (const auto& e : {free2, free4}) all.insert(all.end(), e.begin(), e.end());
+    const std::vector<uint8_t> out = doa4::rpo::QuickMatchResults(
+        all, [&](uint64_t) { return false; }, {}, {}, {}, [&](uint64_t sid) { return (sid & 0xFFu) == 2u; });
+    CHECK(out.size() == 0x88 && out[7] == 4);
+  }
 }
 
 }  // namespace

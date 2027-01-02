@@ -6,7 +6,11 @@ namespace doa4::pad_menu {
 // HK42. armed_ is true exactly when the previous Step had Guide up (it starts false: the first Step counts as
 // following a "down"). A down Step while armed is a press edge; it is used up whether or not it toggles, so a press
 // that began without focus stays spent while held, and only a release (with focus or without) re-arms.
-bool GuideWatch::Step(bool guide_down, bool has_focus) {
+bool GuideWatch::Step(bool guide_down, bool has_focus, bool enabled) {
+  if (!enabled) {
+    armed_ = false;
+    return false;
+  }
   if (!guide_down) armed_ = true;  // a release re-arms, focus or not
   if (!guide_down || !armed_) return false;
   armed_ = false;

@@ -81,7 +81,7 @@ import sys
 import threading
 import time
 
-from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
+from . import (DATA_DIR, LOCKED, NO_LOCK, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
                sources, split, templates)
 
 _DEFAULT_CONVERT = convert.convert
@@ -265,9 +265,12 @@ class _Lock:
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as e:
             os.close(fd)
-            raise ImportRefused(self.path, "another DOA2U import is running for this user data", code=LOCKED)
+            if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):      # EACCES: what msvcrt.locking gives for a held lock
+                raise ImportRefused(self.path, "another DOA2U import is running for this user data", code=LOCKED)
+            raise ImportRefused(self.path, "this file cannot be locked (%s), so a second import could not be kept out" % (e.strerror or e),
+                                code=NO_LOCK)
         self.fd = fd
         return self
 

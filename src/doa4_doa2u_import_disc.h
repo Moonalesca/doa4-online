@@ -11,10 +11,14 @@
 // - Each file is copied in chunks (kDiscChunk, 8 MiB) into <name>.part, then renamed to <name>. cancelled() is asked
 //   before each chunk: a cancel leaves no final name for that file (its .part file may stay). progress(done, total) is
 //   called at least once per chunk and once per kept file; total is the bytes of the four files.
-// - The source stamp <target_dir>/DOA2/source.txt is one line: the image's absolute path, its size in bytes and its
+// - Of each afs file only the entries an import uses are copied: the costumes', and the 13 of the three stages. The
+//   others keep their place in the archive's table with size 0.
+// - The source stamp <target_dir>/DOA2/source.txt is two lines: the image's absolute path, its size in bytes and its
 //   last-write time (file_time ticks), tab separated, then LF (ExtractDoa2uFilesFrom: image_name, the source's size,
-//   0). When the stamp there is missing or differs, every name the extract writes (the three afs files, DOA2.xbe,
-//   default.xbe and their .part files) is removed first, and the stamp is written (temp + rename) before any copy.
+//   0); then "extract 2" and LF, the version of what is copied (version 1 had no such line, and no stages). The two are
+//   compared as a whole. When the stamp there is missing or differs, every name the extract writes (the three afs
+//   files, DOA2.xbe, default.xbe and their .part files) is removed first, and the stamp is written (temp + rename)
+//   before any copy.
 //   A file already present under its final name at the disc file's size is kept only when the stamp matched: a retry of
 //   the same image (after a cancel or a failure) keeps the files it finished; another image never keeps a file. The
 //   importer reads only the four names (sources.resolve_doa2u_folder, find_xbe), so source.txt changes nothing there.
@@ -61,7 +65,7 @@ DiscResult ExtractDoa2uFilesFrom(xdvdfs::Source& source, const std::string& imag
                                  uint64_t chunk = kDiscChunk);
 
 // The bytes the extract of this image writes into an empty target (its progress total), for the free-space check: an
-// afs file that shrinks to its costume entries counts at that size, one that is copied whole at its full size. 0 for a
+// afs file that shrinks to the entries an import uses counts at that size, one that is copied whole at its full size. 0 for a
 // disc the extract refuses as kNotDoa2u (it writes nothing); nullopt when the image or its tables cannot be read.
 // Reads the disc's tables only.
 std::optional<uint64_t> Doa2uExtractBytes(const std::filesystem::path& image);

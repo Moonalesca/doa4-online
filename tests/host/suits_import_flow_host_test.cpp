@@ -810,7 +810,7 @@ static void TestFinalSnapshotDecidesCount() {
 }
 
 static void TestReimportNote() {
-  // proto-4e (all 367 suits at Level::kX046, plus the 0.4.46 line's ear fit on Kokoro's vco_cs_i) is current; proto-4d and
+  // proto-4h (all 367 suits at Level::kX046, plus per-vertex HangMaps scoping) is current; proto-4g and
   // older imports, proto-2c of the released 58-suit builds among them, are told to re-import.
   CHECK(!ReimportNote("proto-1e").empty());
   CHECK(ReimportNote("proto-2a") == std::string(kReimportLine));
@@ -825,7 +825,10 @@ static void TestReimportNote() {
   CHECK(ReimportNote("proto-4b") == std::string(kReimportLine));
   CHECK(ReimportNote("proto-4c") == std::string(kReimportLine));
   CHECK(ReimportNote("proto-4d") == std::string(kReimportLine));
-  CHECK(ReimportNote("proto-4e").empty());
+  CHECK(ReimportNote("proto-4e") == std::string(kReimportLine));
+  CHECK(ReimportNote("proto-4f") == std::string(kReimportLine));
+  CHECK(ReimportNote("proto-4g") == std::string(kReimportLine));
+  CHECK(ReimportNote("proto-4h").empty());
   CHECK(ReimportNote(sc::kConverterWord).empty());
   // Task 6c: imports made before the Helena map fix carry proto-1d and are told to re-import.
   CHECK(ReimportNote("proto-1d") == std::string(kReimportLine));

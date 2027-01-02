@@ -3,6 +3,9 @@
 # SDK boilerplate lives in generated/rexglue.cmake.
 
 cmake_minimum_required(VERSION 3.25)
+if (APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "Minimum macOS version to build for")
+endif ()
 project(dead_or_alive_4 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -38,15 +41,25 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_stage_tiers.cpp
     src/doa4_stage_tiers_copies.cpp
     src/doa4_stage_tiers_hooks.cpp
+    src/doa4_doa2u_stages.cpp
+    src/doa4_doa2u_stage_library.cpp
+    src/doa4_doa2u_stage_select.cpp
+    src/doa4_doa2u_stage_thumbs.cpp
+    src/doa4_doa2u_stage_motion.cpp
+    src/doa4_doa2u_stage_tables.cpp
+    src/doa4_host_sfx.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
     src/doa4_alpha_balance_hooks.cpp
     src/doa4_teleport_light_hooks.cpp
     src/doa4_kyoto_reflection_hooks.cpp
+    src/doa4_water_reflection_edge_hooks.cpp
     src/doa4_stage11_headlight_hooks.cpp
     src/doa4_heliport_danger_hooks.cpp
+    src/doa4_safari_stampede_shake_hooks.cpp
     src/doa4_stage_seam_weld.cpp
     src/doa4_stage_seam_weld_hooks.cpp
+    src/doa4_safari_dust_fade_hooks.cpp
     src/doa4_debug_hooks.cpp
     src/doa4_diag_overlay.cpp
     src/doa4_hitboxes.cpp
@@ -86,9 +99,13 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_lagtrace_live.cpp
     src/doa4_language.cpp
     src/doa4_language_hooks.cpp
+    src/doa4_mod_signal.cpp
+    src/doa4_motto.cpp
+    src/doa4_motto_hooks.cpp
     src/doa4_age_sync.cpp
     src/doa4_age_sync_hooks.cpp
     src/doa4_music_mute_hooks.cpp
+    src/doa4_streamer_mode_hooks.cpp
     src/doa4_audio_guard_hooks.cpp
     src/doa4_title_word.cpp
     src/doa4_mode_select.cpp
@@ -96,12 +113,12 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_mode_select_copies.cpp
     src/doa4_pc_settings.cpp
     src/doa4_pc_settings_hooks.cpp
-    src/doa4_pc_settings_copies.cpp
     src/doa4_button_prompts.cpp
     src/doa4_intro_skip.cpp
     src/doa4_discord.cpp
     src/doa4_discord_proto.cpp
     src/doa4_update_notice.cpp
+    src/doa4_import_notice.cpp
     src/doa4_suits_manifest.cpp
     src/doa4_acc_manifest.cpp
     src/doa4_acc_runtime.cpp
@@ -128,11 +145,13 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_costume_moves.cpp
     src/doa4_costume_moves_hooks.cpp
     src/doa4_suit_pack.cpp
+    src/doa4_storage_compact.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
     src/doa4_suits_labels.cpp
     src/doa4_unlocks.cpp
     src/doa4_tweaks.cpp
+    src/doa4_easy_leaderboard.cpp
     src/doa4_easy_mode.cpp
     src/doa4_easy_mode_hooks.cpp
     src/doa4_jannlee_taunt.cpp
@@ -141,6 +160,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_extras.cpp
     src/doa4_cvars.cpp
     src/doa4_graphics.cpp
+    src/doa4_software_renderer.cpp
     src/doa4_lowmem.cpp
     src/doa4_speakers.cpp
     src/doa4_photo.cpp
@@ -196,12 +216,30 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa2u_import_swap.cpp
     # Its screen logic and ImGui view (one-pick plan Task 5a, doa4_doa2u_import_flow.cpp, doa4_doa2u_import_view.cpp).
     src/doa4_doa2u_import_flow.cpp
+    # The background upscaling of the stages' textures (doa4_doa2u_upscale_job.h).
+    src/doa4_doa2u_upscale_job.cpp
+    src/doa4_doa2u_stage_choice.cpp
     src/doa4_doa2u_import_view.cpp
     # The DOA3 one-pick import: disc extract, swap at start, screen logic, and ImGui view.
     src/doa4_doa3_import_disc.cpp
     src/doa4_doa3_import_swap.cpp
     src/doa4_doa3_import_flow.cpp
     src/doa4_doa3_import_view.cpp
+    # Jukebox (Tasks 3-7): pure audio decoders, loudness meter, container parsers, catalog, config, rules, importer, player, runtime, and hooks.
+    src/doa4_jukebox_adx.cpp
+    src/doa4_jukebox_opus.cpp
+    src/doa4_jukebox_art.cpp
+    src/doa4_jukebox_loudness.cpp
+    src/doa4_jukebox_containers.cpp
+    src/doa4_jukebox_catalog.cpp
+    src/doa4_jukebox_config.cpp
+    src/doa4_jukebox_rules.cpp
+    src/doa4_jukebox_import.cpp
+    src/doa4_jukebox_player.cpp
+    src/doa4_jukebox_runtime.cpp
+    src/doa4_jukebox_ui_state.cpp
+    src/doa4_jukebox_overlay.cpp
+    src/doa4_jukebox_hooks.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
     src/doa4_doa2u_importer_get.cpp
@@ -285,18 +323,29 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_lobby_rules_hooks.cpp
     src/retail/rpo_max_ping.cpp
     src/retail/rpo_max_ping_hooks.cpp
+    src/render/doa4_native_driver.cpp
+    src/render/doa4_native_provider.cpp
+    src/render/doa4_native_hooks.cpp
+    src/render/doa4_native_texture.cpp
+    src/render/doa4_native_backend.cpp
+    src/render/doa4_native_capture.cpp
+    src/render/doa4_native_ucode_hlsl.cpp
+    src/render/doa4_native_ucode_glsl.cpp
+    src/render/doa4_native_msl.cpp
+    src/render/doa4_native_pso_manifest.cpp
+    src/render/doa4_native_shader_cache.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
 if(WIN32)
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp src/retail/rpo_conn_type_win.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp src/retail/rpo_conn_type_win.cpp src/retail/rpo_ready_notify_win.cpp)
 else()
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp src/retail/rpo_conn_type_posix.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp src/retail/rpo_conn_type_posix.cpp src/retail/rpo_ready_notify_posix.cpp)
 endif()
 
 # Unified rollback executable: on Windows x64 and Linux x86_64, dead_or_alive_4 includes rollback netcode directly
 # using a build-time patched copy of generated/default (Mode 2 stack-exempt store-map checks + inline GPR/FPR
-# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. Non-x86_64 targets (ARM64, macOS) stay plain.
+# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. The macOS ARM64 Metal preset also enables this.
 set(_doa4_rb_default OFF)
 if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
     set(_doa4_rb_default ON)
@@ -335,8 +384,8 @@ if(DOA4_UNIFIED_ROLLBACK)
         ${DOA4_RB_GEN_DIR}/dead_or_alive_4_funcs.h
         ${DOA4_RB_GEN_DIR}/sources.cmake)
     list(LENGTH DOA4_RB_GEN_INPUTS _rb_count)
-    if(NOT _rb_count EQUAL 342)
-        message(FATAL_ERROR "rollback target: ${_rb_count} generated files, the patch tool expects 342")
+    if(NOT _rb_count EQUAL 340)
+        message(FATAL_ERROR "rollback target: ${_rb_count} generated files, the patch tool expects 340")
     endif()
     set(_doa4_orig_host_sources ${DEADORALIVE4_HOST_SOURCES})
     add_custom_command(
@@ -417,6 +466,8 @@ if(DOA4_UNIFIED_ROLLBACK)
     endif()
     if(WIN32)
         set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch.cpp)
+    elseif(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+        set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch_macos.cpp)
     else()
         set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch_sysv.cpp)
     endif()
@@ -464,6 +515,130 @@ endif()
 add_library(dead_or_alive_4_common OBJECT ${DEADORALIVE4_HOST_SOURCES})
 rexglue_setup_host_library(dead_or_alive_4_common)
 
+set(DOA4_NATIVE_SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/generated_shaders)
+
+if(WIN32)
+    find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+    set(DOA4_NATIVE_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders)
+    set(DOA4_NATIVE_SHADER_TOOL ${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_native_shaders.py)
+    set(DOA4_NATIVE_SHADER_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_dxbc.h)
+    set(DOA4_NATIVE_SHADER_SOURCES
+        ${DOA4_NATIVE_SHADER_DIR}/blit_2d_vs.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_untextured_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_textured_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_paletted_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/yuv_video_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/dummy_depth_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/depth_resolve_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/clear_rect_vs.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/clear_rect_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/fxaa_present_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_postfx_common.hlsli
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_blur12_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_blur4_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_dof_composite_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_copy_rgba_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_brightpass_ps.hlsl)
+    add_custom_command(
+        OUTPUT ${DOA4_NATIVE_SHADER_HEADER}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_NATIVE_SHADER_TOOL}
+                --shader-dir ${DOA4_NATIVE_SHADER_DIR}
+                --out ${DOA4_NATIVE_SHADER_HEADER}
+        DEPENDS ${DOA4_NATIVE_SHADER_TOOL} ${DOA4_NATIVE_SHADER_SOURCES}
+        COMMENT "native render: compiling Tier 1 SM5_1 HLSL shaders into ${DOA4_NATIVE_SHADER_HEADER}"
+        VERBATIM)
+    add_custom_target(doa4_native_shaders DEPENDS ${DOA4_NATIVE_SHADER_HEADER})
+    add_dependencies(dead_or_alive_4_common doa4_native_shaders)
+endif()
+
+# Vendored minimal SPIRV-Cross (Apache 2.0, core + GLSL + MSL) for macOS Metal (ShaderFormatKind::kMsl)
+# build-time Tier 1 and runtime Tier 2 SPIR-V -> MSL 2.2 translation (zero external DXC / metal-shader-converter).
+set(DOA4_SPIRV_CROSS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/spirv-cross)
+add_library(spirv_cross_msl STATIC
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cross.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_parser.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cross_parsed_ir.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cfg.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_glsl.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_msl.cpp)
+set_target_properties(spirv_cross_msl PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(spirv_cross_msl PUBLIC ${DOA4_SPIRV_CROSS_DIR})
+if(MSVC AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    target_compile_options(spirv_cross_msl PRIVATE /w $<$<CONFIG:DEBUG>:/bigobj>)
+else()
+    target_compile_options(spirv_cross_msl PRIVATE -w)
+endif()
+
+if(NOT TARGET glslang OR NOT TARGET glslang::SPIRV)
+    message(FATAL_ERROR "vendored glslang and glslang::SPIRV targets are required to build Tier 1 SPIR-V shaders (pass -DREXSDK_DIR=...)")
+endif()
+add_executable(doa4_glsl_to_spv
+    tools/compile_spirv_shaders.cpp
+    src/render/doa4_native_msl.cpp)
+set_target_properties(doa4_glsl_to_spv PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_include_directories(doa4_glsl_to_spv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(doa4_glsl_to_spv PRIVATE DOA4_HAS_SPIRV_CROSS=1)
+target_link_libraries(doa4_glsl_to_spv PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
+set(DOA4_NATIVE_GLSL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/glsl)
+set(DOA4_NATIVE_SPIRV_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_spirv.h)
+set(DOA4_NATIVE_MSL_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_msl.h)
+set(DOA4_NATIVE_GLSL_SOURCES
+    ${DOA4_NATIVE_GLSL_DIR}/blit_2d.vert
+    ${DOA4_NATIVE_GLSL_DIR}/blit_untextured.frag
+    ${DOA4_NATIVE_GLSL_DIR}/blit_textured.frag
+    ${DOA4_NATIVE_GLSL_DIR}/blit_paletted.frag
+    ${DOA4_NATIVE_GLSL_DIR}/yuv_video.frag
+    ${DOA4_NATIVE_GLSL_DIR}/dummy_depth.frag
+    ${DOA4_NATIVE_GLSL_DIR}/depth_resolve.frag
+    ${DOA4_NATIVE_GLSL_DIR}/clear_rect.vert
+    ${DOA4_NATIVE_GLSL_DIR}/clear_rect.frag
+    ${DOA4_NATIVE_GLSL_DIR}/fxaa_present.frag
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_postfx_common.glsl
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_blur12.frag
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_blur4.frag
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_dof_composite.frag
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_copy_rgba.frag
+    ${DOA4_NATIVE_GLSL_DIR}/tier1_brightpass.frag)
+add_custom_command(
+    OUTPUT ${DOA4_NATIVE_SPIRV_HEADER} ${DOA4_NATIVE_MSL_HEADER}
+    COMMAND $<TARGET_FILE:doa4_glsl_to_spv>
+            --shader-dir ${DOA4_NATIVE_GLSL_DIR}
+            --out ${DOA4_NATIVE_SPIRV_HEADER}
+            --msl-out ${DOA4_NATIVE_MSL_HEADER}
+    DEPENDS doa4_glsl_to_spv ${DOA4_NATIVE_GLSL_SOURCES}
+    COMMENT "native render: compiling Tier 1 GLSL 450 shaders into SPIR-V and MSL headers"
+    VERBATIM)
+add_custom_target(doa4_native_shaders_spirv DEPENDS ${DOA4_NATIVE_SPIRV_HEADER} ${DOA4_NATIVE_MSL_HEADER})
+add_dependencies(dead_or_alive_4_common doa4_native_shaders_spirv)
+target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_NATIVE_SHADER_OUT_DIR})
+target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_HAS_NATIVE_SPIRV_SHADERS=1 DOA4_HAS_NATIVE_MSL_SHADERS=1 DOA4_HAS_GLSLANG=1 DOA4_HAS_SPIRV_CROSS=1)
+target_link_libraries(dead_or_alive_4_common PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
+
+add_executable(doa4_spirv_compiler_test
+    tests/host/native_spirv_compiler_test.cpp
+    src/render/doa4_native_shader_cache.cpp
+    src/render/doa4_native_ucode_hlsl.cpp
+    src/render/doa4_native_ucode_glsl.cpp
+    src/render/doa4_native_msl.cpp)
+set_target_properties(doa4_spirv_compiler_test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_include_directories(doa4_spirv_compiler_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${DOA4_NATIVE_SHADER_OUT_DIR})
+if(REXSDK_DIR)
+    target_include_directories(doa4_spirv_compiler_test PRIVATE ${REXSDK_DIR}/include)
+endif()
+target_compile_definitions(doa4_spirv_compiler_test PRIVATE
+    REX_PHYSICAL_OFFSET_IN_CODE=0
+    DOA4_HAS_GLSLANG=1
+    DOA4_HAS_SPIRV_CROSS=1
+    DOA4_HAS_NATIVE_SPIRV_SHADERS=1
+    DOA4_HAS_NATIVE_MSL_SHADERS=1)
+if(TARGET doa4_native_shaders)
+    add_dependencies(doa4_spirv_compiler_test doa4_native_shaders)
+endif()
+add_dependencies(doa4_spirv_compiler_test doa4_native_shaders_spirv)
+target_link_libraries(doa4_spirv_compiler_test PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
+
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
     enable_language(RC)
@@ -473,7 +648,42 @@ else()
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
-target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
+target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common rex::apu)
+target_link_libraries(dead_or_alive_4_common PRIVATE rex::apu)
+
+# Runtime-switchable FPU/VMX dispatch (Option 1: kFast by default for PC-PC rollback; bit-exact Xbox 360
+# helpers activated on Xbox 360 crossplay room entry). Keeps universal x86-64-v2 compatibility + tiny size.
+set(DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_dispatch.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "(^|;)arm64(;|$)"))
+    list(APPEND DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_v2.cpp src/doa4_fpu_v3.cpp)
+else()
+    list(APPEND DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_arm64.cpp)
+endif()
+add_library(doa4_fpu_dispatch STATIC ${DOA4_FPU_DISPATCH_SOURCES})
+target_link_libraries(doa4_fpu_dispatch PRIVATE rex::sdk)
+target_include_directories(doa4_fpu_dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(doa4_fpu_dispatch PRIVATE -ffp-contract=off -fno-math-errno)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(doa4_fpu_dispatch PRIVATE -fno-async-exceptions)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "(^|;)arm64(;|$)"))
+    set_source_files_properties(src/doa4_fpu_v3.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3")
+endif()
+foreach(_doa4_fpu_t dead_or_alive_4_recompiled dead_or_alive_4_common dead_or_alive_4)
+    target_include_directories(${_doa4_fpu_t} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/fpu_override)
+endforeach()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_fpu_dispatch)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_fpu_dispatch)
+
+if(APPLE)
+    target_link_libraries(dead_or_alive_4 PRIVATE "-framework SystemConfiguration" "-framework CoreFoundation")
+    if(TARGET rexgpu-xenos-metal)
+        add_custom_command(TARGET dead_or_alive_4 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXILCONV_LIBRARY}" "$<TARGET_FILE_DIR:dead_or_alive_4>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_IRCONVERTER_LIBRARY}" "$<TARGET_FILE_DIR:dead_or_alive_4>"
+            VERBATIM)
+    endif()
+endif()
 
 if(DOA4_UNIFIED_ROLLBACK)
     foreach(_doa4_rb_u dead_or_alive_4 dead_or_alive_4_common)
@@ -490,7 +700,7 @@ set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of 
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
-set(DOA4_NETPLAY_VERSION "0.4.48" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.53" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE
     DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
@@ -555,7 +765,10 @@ if(DOA4_RPO_RELEASE)
             "clear one here: -DDOA4_RPO_TEST_BUILD=OFF or -DDOA4_RPO_RELEASE=OFF")
     endif()
     get_filename_component(DOA4_RPO_RELEASE_FOLDER "${CMAKE_BINARY_DIR}" NAME)
-    if(NOT DOA4_RPO_RELEASE_FOLDER STREQUAL "win-amd64-rpo-release" AND DOA4_RELEASE_TAG STREQUAL "dev")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" AND
+       DOA4_RPO_RELEASE_FOLDER STREQUAL "mac-arm64-metal" AND DOA4_UNIFIED_ROLLBACK)
+        message(STATUS "Unified macOS Metal build")
+    elseif(NOT DOA4_RPO_RELEASE_FOLDER STREQUAL "win-amd64-rpo-release" AND DOA4_RELEASE_TAG STREQUAL "dev")
         message(FATAL_ERROR "DOA4_RPO_RELEASE=ON in a local build only in a build folder named win-amd64-rpo-release "
             "(cmake --preset win-amd64-rpo-release), never in ${CMAKE_BINARY_DIR}; to clear it here: "
             "-DDOA4_RPO_RELEASE=OFF")
@@ -623,45 +836,78 @@ if(DOA4_DOA2U_PORTRAIT_TEST)
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
     target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
 endif()
+# DOA4_STAGES_TEST_NP (DOA2U stages; test builds only): in this build the variable DOA4_STAGES_TEST_NP=1 lets a recording
+# without a session (DOA4_NP=record) use the player's own DOA2U stages, which no other recording, replay or online game
+# may (src/doa4_doa2u_stage_gate.h). Default OFF; every configure passes =ON or =OFF explicitly; refused with a release
+# tag and with DOA4_RPO_RELEASE.
+option(DOA4_STAGES_TEST_NP "DOA2U stages: a recording may use them (test builds only)" OFF)
+if(DOA4_STAGES_TEST_NP)
+    if(DOA4_RPO_RELEASE)
+        message(FATAL_ERROR "DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: a release build never carries "
+            "the DOA2U stages' record test build")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_STAGES_TEST_NP=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U stages' record test build")
+    endif()
+    message(STATUS "DOA4_STAGES_TEST_NP: test build (DOA4_STAGES_TEST_NP=1 lets a recording use the DOA2U stages)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_STAGES_TEST_NP)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_STAGES_TEST_NP)
+endif()
 # ---- doa2u fix 4 test-build options (end) ----
 
-# The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines
-# become DOA4_DOA2U_PIN_* definitions (doa4_doa2u_importer_game.cpp's BuiltInPin); without the file the exe has no pin
-# and never downloads. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
-# doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
+# The pins of the two packages the game downloads (importer download plan, P1): the DOA2U importer and the upscaling
+# program for its stages. When a pin file exists, its seven key=value lines become <prefix>_* definitions
+# (doa4_doa2u_importer_game.cpp's BuiltInPin and UpscalerPin); without the file the exe has no such pin and never
+# downloads that package. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
+# --check-pin's in tools/doa2u_asset.py and tools/doa2u_upscaler_asset.py, which the release workflow runs before
+# building. A pin change reconfigures.
+function(doa4_define_pin pin_file prefix)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pin_file}")
+    set(keys name sha256 content_id zip_bytes unpacked_bytes files library_version)
+    foreach(key IN LISTS keys)
+        unset(value_${key})
+    endforeach()
+    file(STRINGS "${pin_file}" lines)
+    foreach(line IN LISTS lines)
+        if(line MATCHES "^([a-z0-9_]+)=(.*)$")
+            set(value_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    foreach(key IN LISTS keys)
+        if(NOT DEFINED value_${key})
+            message(FATAL_ERROR "${pin_file}: ${key} missing")
+        endif()
+    endforeach()
+    foreach(target dead_or_alive_4 dead_or_alive_4_common)
+        target_compile_definitions(${target} PRIVATE
+            ${prefix}_NAME="${value_name}"
+            ${prefix}_SHA256="${value_sha256}"
+            ${prefix}_CONTENT_ID="${value_content_id}"
+            ${prefix}_ZIP_BYTES=${value_zip_bytes}ULL
+            ${prefix}_UNPACKED_BYTES=${value_unpacked_bytes}ULL
+            ${prefix}_FILES=${value_files}u
+            ${prefix}_LIBRARY_VERSION=${value_library_version})
+    endforeach()
+    message(STATUS "${prefix}: ${value_name}")
+endfunction()
 if(WIN32)
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
-else()
+    set(DOA4_UPSCALER_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_upscaler_pin.txt")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin_linux.txt")
+    set(DOA4_UPSCALER_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_upscaler_pin_linux.txt")
+else()
+    set(DOA4_DOA2U_PIN_FILE "")
+    set(DOA4_UPSCALER_PIN_FILE "")
+endif()
+if(EXISTS "${DOA4_UPSCALER_PIN_FILE}")
+    doa4_define_pin("${DOA4_UPSCALER_PIN_FILE}" DOA4_UPSCALER_PIN)
+else()
+    message(STATUS "DOA4_UPSCALER_PIN: none (this exe never downloads the upscaler)")
 endif()
 if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOA4_DOA2U_PIN_FILE}")
-    set(DOA4_DOA2U_PIN_KEYS name sha256 content_id zip_bytes unpacked_bytes files library_version)
-    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
-        unset(DOA4_DOA2U_PIN_VALUE_${key})
-    endforeach()
-    file(STRINGS "${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN_LINES)
-    foreach(line IN LISTS DOA4_DOA2U_PIN_LINES)
-        string(REGEX REPLACE "\r$" "" line "${line}")  # a no-op: file(STRINGS) already drops CR bytes (kept anyway)
-        if(line MATCHES "^([a-z0-9_]+)=(.*)$")
-            set(DOA4_DOA2U_PIN_VALUE_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
-        endif()
-    endforeach()
-    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
-        if(NOT DEFINED DOA4_DOA2U_PIN_VALUE_${key})
-            message(FATAL_ERROR "${DOA4_DOA2U_PIN_FILE}: ${key} missing")
-        endif()
-    endforeach()
-    foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
-        target_compile_definitions(${_doa4_t} PRIVATE
-            DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
-            DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
-            DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
-            DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
-            DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
-            DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
-            DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
-    endforeach()
+    doa4_define_pin("${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN)
     # The conversion_version of this tree's two importers, for the "import them again" notes (Pin in
     # doa4_doa2u_importer_get.h). The pin file has no line for them: doa2u_asset.py --check-pin takes its seven keys only.
     foreach(_doa4_game doa2u doa3)
@@ -678,10 +924,19 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
                 DOA4_${_doa4_game_upper}_CONVERSION_VERSION=${_doa4_version})
         endforeach()
     endforeach()
-    message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
+    # The stages_version of the DOA2U importer, for the same reason.
+    set(_doa4_version_file "${CMAKE_CURRENT_SOURCE_DIR}/tools/doa2u_importer/data/expected_stages.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_doa4_version_file}")
+    file(READ "${_doa4_version_file}" _doa4_version_text)
+    if(NOT _doa4_version_text MATCHES "\"stages_version\"[ \t]*:[ \t]*([0-9]+)")
+        message(FATAL_ERROR "${_doa4_version_file}: stages_version missing")
+    endif()
+    foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
+        target_compile_definitions(${_doa4_t} PRIVATE DOA4_DOA2U_STAGES_VERSION=${CMAKE_MATCH_1})
+    endforeach()
 else()
     # A pin added later is read only at the next configure (the file is a configure dependency only once it exists).
-    message(STATUS "DOA2U importer pin: none (this exe never downloads)")
+    message(STATUS "DOA4_DOA2U_PIN: none (this exe never downloads the importer)")
 endif()
 
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
@@ -717,8 +972,8 @@ target_link_libraries(dead_or_alive_4 PRIVATE doa4_miniz)
 target_link_libraries(dead_or_alive_4_common PRIVATE doa4_miniz)
 if(WIN32)
     target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
-    target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)
-    target_link_libraries(dead_or_alive_4_common PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+    target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt winmm)
+    target_link_libraries(dead_or_alive_4_common PRIVATE ws2_32 iphlpapi winhttp bcrypt winmm)
 endif()
 # Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
 # side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
@@ -726,28 +981,99 @@ endif()
 set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
 add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
 target_include_directories(monocypher PUBLIC ${DOA4_MONO})
-target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
+target_link_libraries(dead_or_alive_4 PRIVATE monocypher glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
 target_link_libraries(dead_or_alive_4_common PRIVATE monocypher)
+
+# Jukebox audio codec: libopus 1.5.2 (BSD 3-Clause, third_party/opus/VERSION.txt) for compact 96 kbps VBR Ogg Opus
+# encoding and sample-accurate streaming playback of imported music tracks.
+set(DOA4_OPUS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus)
+file(GLOB DOA4_OPUS_SRC_C   "${DOA4_OPUS}/src/*.c")
+file(GLOB DOA4_OPUS_CELT_C  "${DOA4_OPUS}/celt/*.c")
+file(GLOB DOA4_OPUS_SILK_C  "${DOA4_OPUS}/silk/*.c")
+file(GLOB DOA4_OPUS_FLOAT_C "${DOA4_OPUS}/silk/float/*.c")
+set(DOA4_OPUS_SOURCES ${DOA4_OPUS_SRC_C} ${DOA4_OPUS_CELT_C} ${DOA4_OPUS_SILK_C} ${DOA4_OPUS_FLOAT_C})
+set(DOA4_OPUS_DEFS OPUS_BUILD PACKAGE_VERSION="1.5.2" ENABLE_HARDENING DISABLE_DEBUG_FLOAT HAVE_LRINT HAVE_LRINTF)
+if(MSVC)
+    list(APPEND DOA4_OPUS_DEFS USE_ALLOCA _CRT_SECURE_NO_WARNINGS)
+else()
+    list(APPEND DOA4_OPUS_DEFS VAR_ARRAYS)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+    list(APPEND DOA4_OPUS_SOURCES
+        ${DOA4_OPUS}/celt/x86/pitch_sse.c
+        ${DOA4_OPUS}/celt/x86/pitch_sse2.c
+        ${DOA4_OPUS}/celt/x86/vq_sse2.c)
+    list(APPEND DOA4_OPUS_DEFS
+        OPUS_X86_MAY_HAVE_SSE OPUS_X86_PRESUME_SSE
+        OPUS_X86_MAY_HAVE_SSE2 OPUS_X86_PRESUME_SSE2)
+endif()
+add_library(doa4_opus STATIC ${DOA4_OPUS_SOURCES})
+target_include_directories(doa4_opus
+    PUBLIC  ${DOA4_OPUS}/include
+    PRIVATE ${DOA4_OPUS} ${DOA4_OPUS}/celt ${DOA4_OPUS}/silk ${DOA4_OPUS}/silk/float)
+target_compile_definitions(doa4_opus PRIVATE ${DOA4_OPUS_DEFS})
+if(MSVC)
+    target_compile_options(doa4_opus PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_opus PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(doa4_opus PUBLIC m)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_opus)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_opus)
+
+# Costume pack compression: libzstd 1.6.0 (BSD 3-Clause, third_party/zstd/VERSION.txt) for lossless per-character
+# deduplicated costume storage (D4SPACK2) with fast on-demand decompression.
+set(DOA4_ZSTD ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd)
+file(GLOB DOA4_ZSTD_COMMON_C     "${DOA4_ZSTD}/common/*.c")
+file(GLOB DOA4_ZSTD_COMPRESS_C   "${DOA4_ZSTD}/compress/*.c")
+file(GLOB DOA4_ZSTD_DECOMPRESS_C "${DOA4_ZSTD}/decompress/*.c")
+add_library(doa4_zstd STATIC ${DOA4_ZSTD_COMMON_C} ${DOA4_ZSTD_COMPRESS_C} ${DOA4_ZSTD_DECOMPRESS_C})
+target_include_directories(doa4_zstd
+    PUBLIC  ${DOA4_ZSTD}
+    PRIVATE ${DOA4_ZSTD}/common)
+target_compile_definitions(doa4_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+if(MSVC)
+    target_compile_options(doa4_zstd PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_zstd PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_zstd)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_zstd)
 
 # v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.
 if(TARGET imgui)
     target_include_directories(dead_or_alive_4 PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
     target_include_directories(dead_or_alive_4_common PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
-if(NOT WIN32 AND TARGET SDL3::SDL3)
+if(TARGET SDL3::SDL3)
     target_link_libraries(dead_or_alive_4 PRIVATE SDL3::SDL3)
     target_link_libraries(dead_or_alive_4_common PRIVATE SDL3::SDL3)
 endif()
+set(DOA4_IMGUI_DIR "")
 if(REXSDK_DIR)
-    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
-    target_include_directories(dead_or_alive_4_common PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+    set(DOA4_IMGUI_DIR "${REXSDK_DIR}/thirdparty/imgui")
+    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+    target_include_directories(dead_or_alive_4_common PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
 else()
-    set(DOA4_SDK_THIRDPARTY "" CACHE PATH "Path to rexglue-sdk thirdparty headers (tomlplusplus, xxHash)")
+    set(DOA4_SDK_THIRDPARTY "" CACHE PATH "Path to rexglue-sdk thirdparty headers (imgui, tomlplusplus, xxHash)")
     if(DOA4_SDK_THIRDPARTY)
+        set(DOA4_IMGUI_DIR "${DOA4_SDK_THIRDPARTY}/imgui")
         target_include_directories(dead_or_alive_4 PRIVATE ${DOA4_SDK_THIRDPARTY}/tomlplusplus/include ${DOA4_SDK_THIRDPARTY}/xxHash)
         target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_SDK_THIRDPARTY}/tomlplusplus/include ${DOA4_SDK_THIRDPARTY}/xxHash)
     endif()
 endif()
+set(DOA4_IMGUI_SDLGPU3_SRC "${DOA4_IMGUI_DIR}/backends/imgui_impl_sdlgpu3.cpp")
+if(NOT DOA4_IMGUI_DIR OR NOT EXISTS "${DOA4_IMGUI_SDLGPU3_SRC}")
+    message(FATAL_ERROR "imgui_impl_sdlgpu3.cpp not found (looked in '${DOA4_IMGUI_SDLGPU3_SRC}'). Set REXSDK_DIR or DOA4_SDK_THIRDPARTY to the rexglue-sdk thirdparty directory containing imgui/backends/imgui_impl_sdlgpu3.cpp.")
+endif()
+target_sources(dead_or_alive_4_common PRIVATE "${DOA4_IMGUI_SDLGPU3_SRC}")
+set_source_files_properties("${DOA4_IMGUI_SDLGPU3_SRC}" src/render/doa4_native_driver.cpp
+    PROPERTIES COMPILE_DEFINITIONS "IMGUI_IMPL_API=")
+set_source_files_properties("${DOA4_IMGUI_SDLGPU3_SRC}" PROPERTIES COMPILE_OPTIONS "-w")
+target_include_directories(dead_or_alive_4 PRIVATE "${DOA4_IMGUI_DIR}" "${DOA4_IMGUI_DIR}/backends")
+target_include_directories(dead_or_alive_4_common PRIVATE "${DOA4_IMGUI_DIR}" "${DOA4_IMGUI_DIR}/backends")
 # Netplay (spec section 4, FMA row): no floating-point contraction anywhere in the recompiled or host targets, and
 # disable math-errno so recompiled scalar fsqrt/fsqrts emit inline hardware sqrtsd.
 if(NOT TARGET dead_or_alive_4_recompiled)
@@ -821,7 +1147,7 @@ target_sources(dead_or_alive_4_common PRIVATE src/doa4_extras_copies.cpp)
 # -mno-fma exists only for x86 targets (clang refuses it for aarch64); arm64 has no implicit FMA once
 # contraction is off.
 set(DOA4_SUITCONV_COMPILE_OPTIONS -ffp-contract=off -fno-fast-math -fno-math-errno)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
     list(PREPEND DOA4_SUITCONV_COMPILE_OPTIONS -mno-fma)
 endif()
 set_source_files_properties(${DOA4_SUITCONV_SOURCES} PROPERTIES

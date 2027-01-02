@@ -1,0 +1,75 @@
+# One CPU Tag battle fixture. Controller sequence previously verified in
+# the Mac offline UI by hand; deterministic NP timing is NOT yet GPU-tested.
+# Retail Alpha unlocked, controller layout Type A, headless dialog default.
+# Capture IDs are physical Metal swap IDs, NOT these guest frame numbers.
+connect 0
+1500 -
+6 START
+120 -
+4 RIGHT
+30 -
+4 RIGHT
+30 -
+4 RIGHT
+30 -
+4 RIGHT
+40 -
+4 A
+90 -
+4 RIGHT
+30 -
+4 A
+420 -
+# Character select: P1 Alpha and arbitrary normal tag mate.
+4 UP
+40 -
+4 LEFT
+40 -
+4 LEFT
+240 -
+4 A
+90 -
+4 A
+90 -
+4 A
+90 -
+4 A
+90 -
+# CPU Alpha, alternative costume, next mate.
+4 UP
+40 -
+4 A
+90 -
+4 DOWN
+40 -
+4 A
+90 -
+4 A
+90 -
+4 A
+600 -
+# Stage carousel defaults to coliseum; one RIGHT chooses Crash Club on
+# tested build. Confirm by preview; slot can change with all-stages tweak.
+4 RIGHT
+90 -
+4 A
+600 -
+# Active fighting, neutral punches/kicks/guard, no voluntary A+B tags.
+8 Y
+40 -
+8 X
+40 -
+8 B
+40 -
+8 X
+40 -
+8 Y
+40 -
+8 X
+40 -
+8 B
+40 -
+8 X
+40 -
+300 -
+quit

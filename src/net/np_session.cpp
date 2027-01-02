@@ -35,7 +35,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <rex/chrono.h>
 #include <rex/hash.h>
@@ -55,6 +55,8 @@
 #include "../rx12_dot_product.h"
 
 #include "../doa4_sdk.h"
+#include "../render/doa4_native_capture.h"
+#include "../render/doa4_native_driver.h"
 #include "rollback/rb_announce.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/kernel/savestate_glue.h>
@@ -85,6 +87,7 @@
 #include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
 #include "../retail/rpo_chat_hooks.h"
+#include "../retail/rpo_match_hooks.h"
 #include "../retail/rpo_rollback_runtime.h"
 #include "np_core.h"
 #include "np_start_rules.h"
@@ -606,7 +609,7 @@ std::string LowerAscii(std::string text) {
 
 // The exe, then its runtime shared libraries sorted by file name without case: on Windows the exact 20 v0.13.0 DLLs
 // of doa4::updater::kFiles (so a stale rexruntime.dll or a third-party overlay DLL beside the exe never breaks the
-// online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
+// online handshake); on POSIX the adjacent ReXGlue, SDL3 and Tracy shared libraries (.so or .dylib). XXH3 of each file,
 // then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
 #if defined(DOA4_RPO_RELEASE) && defined(DOA4_RELEASE_TAG) && defined(DOA4_RELEASE_PORT_COMMIT) && \
@@ -647,7 +650,11 @@ uint64_t ComputeBuildId(std::string* unreadable) {
     std::error_code type_ec;
     if (it->is_directory(type_ec)) continue;
     const std::string fn = doa4::Utf8(it->path().filename());
+#if defined(__APPLE__)
+    if (!fn.ends_with(".dylib")) continue;
+#else
     if (fn.find(".so") == std::string::npos) continue;
+#endif
     if (fn.rfind("librex", 0) == 0 || fn.rfind("libSDL3", 0) == 0 || fn.rfind("libTracyClient", 0) == 0)
       files.push_back(it->path());
   }
@@ -1494,7 +1501,7 @@ void CancelPhantomSfx(PPCContext& ctx, uint8_t* base, const std::vector<int32_t>
   const uint32_t voice_pool = rex::memory::load_and_swap<uint32_t>(base + mgr + 96);
   if (voice_pool == 0) return;
   const PPCContext saved = ctx;
-  const uint32_t csr = _mm_getcsr();
+  const uint32_t csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const ThreadClock saved_clock = det::SaveCurrentThreadClock();
   uint8_t stack_below[4096];
   uint8_t stack_params[32];
@@ -1521,7 +1528,7 @@ void CancelPhantomSfx(PPCContext& ctx, uint8_t* base, const std::vector<int32_t>
   }
   det::RestoreCurrentThreadClock(saved_clock);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 void FinishRbSfxResim(State& s, PPCContext& ctx, uint8_t* base) {
@@ -1964,11 +1971,15 @@ bool CreateLive(State& s) {
     const timespec timeout{time_t(max_ms / 1000), long(max_ms % 1000) * 1000000};
     // The socket beside the event, as the Windows wait (gekko_readable: -1 = off, which ppoll skips).
     pollfd w[2] = {{arrived, POLLIN, 0}, {t->gekko_readable(), POLLIN, 0}};
-    if (ppoll(w, 2, &timeout, nullptr) > 0 && (w[0].revents & POLLIN)) posix::Consume(arrived);  // auto-reset
+    if (posix::Poll(w, 2, &timeout) > 0 && (w[0].revents & POLLIN)) posix::Consume(arrived);  // auto-reset
   };
   clock.sleep_precise = [](uint32_t us) {
     const timespec duration{time_t(us / 1000000), long(us % 1000000) * 1000};
-    clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr);
+    #if defined(__APPLE__)
+      nanosleep(&duration, nullptr);
+#else
+      clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr);
+#endif
   };
 #endif
   live::Hooks hooks;
@@ -2203,7 +2214,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     Log(line);
   }
   if (f == 0) {
-    s.mxcsr0 = _mm_getcsr() & 0xFFC0;
+    s.mxcsr0 = ::rex::ppc::FPSCRPlatform::GetCSR() & 0xFFC0;
     s.unix_offset_ms = double(UnixMs()) - t0 / 1000.0;
     Event(s, UnixMs(), std::string("session start ") + (s.slot == 0 ? "host" : "joiner"));
     if (!CreateLive(s)) {
@@ -2660,7 +2671,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     if (s.rb_online && s.rb_window > 0) LogRbStats(s, "at frame " + std::to_string(f));
 #endif
     // R10: the MXCSR control bits against the value at the session's start, logged once per change
-    const uint32_t now_csr = _mm_getcsr() & 0xFFC0;
+    const uint32_t now_csr = ::rex::ppc::FPSCRPlatform::GetCSR() & 0xFFC0;
     if (MxcsrControlDiffers(now_csr, s.mxcsr0) && s.mxcsr_logged != now_csr) {
       s.mxcsr_logged = now_csr;
       char m[112];
@@ -3368,7 +3379,7 @@ uint64_t FrameHookThread() { return g_frame_thread.load(std::memory_order_relaxe
 // This file reaches the simde_mm_dp_ps redirect through ../rx12_dot_product.h, the header every generated file gets
 // force-included, so the lambda below meets the same macro the recompiled code does.
 std::string DotProductSelfTest() {
-  return selftest::CanonicalNaN([](__m128 a, __m128 b) { return simde_mm_dp_ps(a, b, 0xFF); });
+  return selftest::CanonicalNaN([](simde__m128 a, simde__m128 b) { return simde_mm_dp_ps(a, b, 0xFF); });
 }
 
 void Start(Host host) {
@@ -3657,7 +3668,7 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
-  // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale/audio, restores on exit.
+  // Free Camera frame-head step: checks offline/online-spectator eligibility, applies pause/time-scale/audio offline, restores on exit.
   doa4::freecam::runtime::OnFrameHead(ctx, base);
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
 #if defined(DOA4_ROLLBACK)
@@ -3683,15 +3694,26 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];
     ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];
     ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
+    ss.received_phase = base[doa4::unlocked_fps::kReceivedPhaseAddr];
     ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];
+    ss.pause_menu = base[doa4::unlocked_fps::kPauseMenuStateAddr];
     ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];
     ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);
     ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
     ss.np_online = doa4::np::Online();
     ss.freecam_active = doa4::freecam::runtime::Active();
     bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
+    if (doa4::rpo::match::TakeSpectatorDiscontinuity() ||
+        doa4::freecam::runtime::TakeCameraDiscontinuity()) {
+      allows = false;
+    }
 #if defined(DOA4_ROLLBACK)
-    if (doa4::np::TakeRbSceneDiscontinuity() || doa4::rpo::rollback::TakeSceneDiscontinuity()) allows = false;
+    // Drain rollback discontinuity flags without forcing allows=false: rollback Load* -> DrainGpu() ->
+    // unlocked::OnDrainGpu() already clears s.caps[*], so the first post-rollback live tick T cleanly stands down
+    // via StandDown::kNoPrevTick (zero cross-rollback extrapolation) while still capturing T so T+1 resumes unlocked
+    // prediction immediately instead of losing 3 consecutive frames per rollback via the 2-frame scene gate.
+    (void)doa4::np::TakeRbSceneDiscontinuity();
+    (void)doa4::rpo::rollback::TakeSceneDiscontinuity();
 #endif
     if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;
@@ -3699,12 +3721,14 @@ REX_HOOK_RAW(sub_824F4498) {
                            (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
                            (uint64_t(ss.replay_flag) << 32) | (uint64_t(ss.retail_online != 0) << 40) |
                            (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42) |
-                           (uint64_t(allows) << 43);
+                           (uint64_t(allows) << 43) | (uint64_t(ss.pause_menu != 0) << 44) |
+                           (uint64_t(ss.received_phase) << 45);
       if (sig != prev_sig) {
         prev_sig = sig;
-        REXLOG_INFO("[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} replay={} ronline={} tscale={:.3f} nponline={}",
-                    uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.pause_flag,
-                    ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
+        REXLOG_INFO(
+            "[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} rphase={} pause={} pmenu={} replay={} ronline={} tscale={:.3f} nponline={}",
+            uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.received_phase, ss.pause_flag,
+            ss.pause_menu, ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
       }
     }
     rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
@@ -3817,7 +3841,8 @@ REX_HOOK_RAW(sub_82792040) {
     __imp__sub_82792040(ctx, base);
     if (ctx.r3.u32 == 0) {  // ERROR_SUCCESS
 #if defined(DOA4_ROLLBACK)
-      if (state && doa4::rpo::rollback::Active()) {
+      const bool rpo_rb_active = doa4::rpo::rollback::Active();
+      if (state && rpo_rb_active) {
         const bool fight_pad = doa4::np::rules::RollbackFightActive(
             base[doa4::np::kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
         uint8_t* gp = base + state + 4;
@@ -3836,8 +3861,13 @@ REX_HOOK_RAW(sub_82792040) {
         rex::memory::store_and_swap<int16_t>(gp + 8, rx);
         rex::memory::store_and_swap<int16_t>(gp + 10, ry);
       }
+#else
+      constexpr bool rpo_rb_active = false;
 #endif
       MaskOnlineChatBackButton(user, state, base);
+      if (state && !rpo_rb_active) {
+        doa4::freecam::runtime::FilterGuestPadInput(user, base + state + 4, doa4::intro_skip::Frames());
+      }
       DelayStartWithBack(user, state, base);
       BlockOnlineItem(user, state, base);
       NoteTitlePad(user, state, base);
@@ -3909,13 +3939,23 @@ REX_HOOK_RAW(sub_82792050) {
 REX_HOOK_RAW(sub_82751AF0) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_82751AF0(ctx, base);
-  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 1u);
+  if (ctx.r3.u32 != 0) {
+    doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 1u);
+    if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+      doa4::native_render::CaptureRegisterVertexShader(base, bc, ctx.r3.u32);
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_827517E8) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_827517E8(ctx, base);
-  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 2u);
+  if (ctx.r3.u32 != 0) {
+    doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 2u);
+    if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+      doa4::native_render::CaptureRegisterPixelShader(base, bc, ctx.r3.u32);
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_823074E0) {

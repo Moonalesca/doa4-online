@@ -1,7 +1,7 @@
-name=DOA2U-importer-7629a1322e7f.zip
-sha256=463e7af3b85bf3a88a693d7745fd47ab1a01da12b91bb17a412078e539b97885
-zip_bytes=31368702
-unpacked_bytes=94715285
-files=804
-content_id=7629a1322e7fd943664b0f08a28d29a53a33d160da2e89bcd4c7dad1d30696a8
-library_version=5
+name=DOA2U-importer-1ae0d66467f5.zip
+sha256=5515ea6d8a0c59554a1cad7900d02ba4dda8419e973ba0494f692b521bc9eb69
+zip_bytes=31499271
+unpacked_bytes=95144333
+files=821
+content_id=1ae0d66467f599b64d85b46d72db914e3255998e258ffa33481b2dccb1b28ad1
+library_version=6

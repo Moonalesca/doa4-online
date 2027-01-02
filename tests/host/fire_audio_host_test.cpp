@@ -293,6 +293,35 @@ void TestNullAndInvalidPointers() {
   atten.Restore(nullptr);
 }
 
+void TestPhysicalAliasMapping() {
+  // Simulate a virtual engine/bank and non-flat high physical voice arena.
+  constexpr uint32_t kEngine = 0x10000u, kBank = 0x20000u;
+  constexpr uint32_t kHead = 0xE0000000u, kNode = 0xE0000220u;
+  uint8_t engine[0x64]{}, bank[0x20]{}, head[fa::kVoiceNodeSize]{}, node[fa::kVoiceNodeSize]{};
+  WriteBe32(engine, fa::kSndEngineVoiceBankOff, kBank);
+  WriteBe32(bank, fa::kVoiceBankListHeadOff, kHead);
+  WriteBe32(head, fa::kVoiceNodeNextOff, kNode);
+  WriteBe32(node, fa::kVoiceNodeHandleOff, 42);
+  WriteBe32(node, fa::kVoiceNodeCueIdOff, fa::kCueGreatHallBurnFront);
+  WriteBeFloat(node, fa::kVoiceNodeVolumeOff, 1.0f);
+  // An invalid next link must stop traversal without dereferencing it.
+  WriteBe32(node, fa::kVoiceNodeNextOff, 0x00120013u);
+  auto map = [&](uint32_t addr, uint32_t size, bool) -> uint8_t* {
+    if (addr == kEngine && size <= sizeof(engine)) return engine;
+    if (addr == kBank && size <= sizeof(bank)) return bank;
+    if (addr == kHead && size <= sizeof(head)) return head;
+    if (addr == kNode && size <= sizeof(node)) return node;
+    return nullptr;
+  };
+  CHECK(fa::ResolveVoiceBankMapped(kEngine, map) == kBank);
+  fa::FireVoiceAttenuator atten;
+  CHECK(atten.ApplyMapped(kBank, map) == 1u);
+  CHECK(ReadBeFloat(node, fa::kVoiceNodeVolumeOff) == 0.87f);
+  atten.RestoreMapped(map);
+  CHECK(ReadBeFloat(node, fa::kVoiceNodeVolumeOff) == 1.0f);
+  CHECK(atten.active_count() == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -302,6 +331,7 @@ int main() {
   TestGreatHallAndHeliportAttenuationAndExactRestore();
   TestCyclicListDoesNotDoubleScale();
   TestNullAndInvalidPointers();
+  TestPhysicalAliasMapping();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

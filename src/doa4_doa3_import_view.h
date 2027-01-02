@@ -5,10 +5,12 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "doa4_doa3_import_flow.h"
+#include "doa4_jukebox_import.h"
 
 namespace doa4::doa3_import {
 
@@ -27,6 +29,17 @@ struct DrawHooks {
   std::string disabled_text;
   // Lines shown under the section in kChoose and kResult (the re-import note, a swap problem).
   std::vector<std::string> notes;
+  // Optional jukebox music importer checkbox state & runner status (defaulted so legacy callers compile unchanged).
+  bool* want_costumes = nullptr;
+  bool* want_music = nullptr;
+  bool costumes_enabled = true;
+  std::string costumes_disabled_text;
+  bool music_enabled = true;
+  std::string music_disabled_text;
+  bool music_busy = false;
+  std::optional<jukebox_import::MusicProgress> music_progress;
+  std::optional<jukebox_import::MusicResult> music_result;
+  std::function<void()> cancel_music;
 };
 
 // kChoose: the title, the two choose buttons, the chosen line (with Clear), the notes and, with hooks.start_import,

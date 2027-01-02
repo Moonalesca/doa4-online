@@ -5,8 +5,10 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 
+#include "doa4_jukebox_import.h"
 #include "doa4_suits_import_flow.h"
 
 namespace doa4::suits_import {
@@ -20,6 +22,17 @@ struct DrawHooks {
   std::function<void()> restart;      // kMenu only: "Restart now"; may be empty elsewhere
   std::function<void()> start_import; // when set, kChoose also shows "Import" (enabled once a source is chosen)
   std::string import_label;           // the Import button's text; empty: "Import"
+  // Optional jukebox music importer checkbox state & runner status (defaulted so legacy callers compile unchanged).
+  bool* want_costumes = nullptr;
+  bool* want_music = nullptr;
+  bool costumes_enabled = true;
+  std::string costumes_disabled_text;
+  bool music_enabled = true;
+  std::string music_disabled_text;
+  bool music_busy = false;
+  std::optional<jukebox_import::MusicProgress> music_progress;
+  std::optional<jukebox_import::MusicResult> music_result;
+  std::function<void()> cancel_music;
 };
 
 // kChoose: the section (title, the two choose buttons, the chosen or not-chosen line, Clear, the unlock note) and, with

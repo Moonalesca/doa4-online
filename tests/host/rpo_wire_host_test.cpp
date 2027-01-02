@@ -575,6 +575,19 @@ std::string F(const MatchStartEx& m) {
       .f("flags", J(m.flags))
       .done();
 }
+std::string F(const StageEntry& e) {
+  return O().f("name", J(e.name)).f("stages_version", J(e.stages_version)).f("fingerprint", J(e.fingerprint)).done();
+}
+std::string F(const StagesSet& m) {
+  return O().f("stages", List(m.stages, [](const StageEntry& e) { return F(e); })).done();
+}
+std::string F(const MemberStages& m) {
+  return O()
+      .f("sid", J(m.sid))
+      .f("number", J(m.number))
+      .f("stages", List(m.stages, [](const StageEntry& e) { return F(e); }))
+      .done();
+}
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -707,6 +720,8 @@ std::vector<Codec> Codecs() {
       Make<RoomJoinPing>(true, kTypeRoomJoinPing, DecodeRoomJoinPing),
       Make<RoomRejoin>(true, kTypeRoomRejoin, DecodeRoomRejoin),
       Make<MatchStartEx>(true, kTypeMatchStartEx, DecodeMatchStartEx),
+      Make<StagesSet>(true, kTypeStagesSet, DecodeStagesSet),
+      Make<MemberStages>(true, kTypeMemberStages, DecodeMemberStages),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -791,10 +806,10 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 79);  // 80 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 82);  // 83 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 75);  // 65 W1 types + 10 W2 kinds
+  CHECK(codecs.size() == 77);  // 67 W1 types + 10 W2 kinds
   CHECK(kProto == 3);
   CHECK(kMaxCatalog == 32768);
   CHECK(kMaxEconomyBlob == 16384);
@@ -832,7 +847,8 @@ void VectorRows() {
   CHECK(kPromoFlagLobbyFallbackPick == 4u);
   CHECK(kPromoFlagPresentPending == 8u);
   CHECK(kMatchStartFlagUnrankedAlpha == 1u);
-  CHECK(kMatchStartFlagsMask == 0x01u);
+  CHECK(kMatchStartFlagUnrankedStage == 0x02u);
+  CHECK(kMatchStartFlagsMask == 0x03u);
   CHECK(kPromoStagePopup == 1u);
   CHECK(kPromoStageLobby == 2u);
   CHECK(kMaxPromos == 8);
@@ -919,12 +935,18 @@ void VectorRows() {
   CHECK(kConnWifi == 2u);
   CHECK(kStatusPingTooHigh == 11u);
   CHECK(kStatusProbeRequired == 12u);
+  CHECK(kStatusDoa2uStagesRequired == 13u);
+  CHECK(kRoomLookupStatusDoa2uStagesRequired == 5u);
   CHECK(kTypeConnTypeSet == 94);
   CHECK(kTypeRoomProbeReq == 96);
   CHECK(kTypeRoomProbeGrant == 97);
   CHECK(kTypeRoomJoinPing == 98);
   CHECK(kTypeRoomRejoin == 99);
   CHECK(kTypeMatchStartEx == 100);
+  CHECK(kTypeStagesSet == 101);
+  CHECK(kTypeMemberStages == 102);
+  CHECK(kMaxStages == 32);
+  CHECK(kMaxStageName == 32);
   CHECK(kKindPreProbe == 9);
   CHECK(kKindPrePong == 10);
 }
@@ -1606,7 +1628,7 @@ void DecodeBounds() {
     }
   }
 
-  // MATCH_START_EX (type 100): same team_a/team_b rules as MATCH_START + trailing u8 flags (bit 0 only).
+  // MATCH_START_EX (type 100): same team_a/team_b rules as MATCH_START + trailing u8 flags (bits 0..1 only).
   {
     const auto match_start_ex = [](size_t na, size_t nb, uint8_t flags, uint8_t track = 0, uint8_t mode = 1,
                                    uint8_t rounds = 3) {
@@ -1620,21 +1642,116 @@ void DecodeBounds() {
     };
     CHECK(RoundTrips(DecodeMatchStartEx, match_start_ex(1, 1, 0)));
     CHECK(RoundTrips(DecodeMatchStartEx, match_start_ex(2, 2, kMatchStartFlagUnrankedAlpha)));
+    CHECK(RoundTrips(DecodeMatchStartEx, match_start_ex(1, 1, kMatchStartFlagUnrankedStage)));
+    CHECK(RoundTrips(DecodeMatchStartEx,
+                     match_start_ex(1, 1, kMatchStartFlagUnrankedAlpha | kMatchStartFlagUnrankedStage)));
     CHECK(RoundTrips(DecodeMatchStartEx, match_start_ex(1, 1, 0, 200, 201, 202)));
     CHECK(!DecodeMatchStartEx(match_start_ex(0, 1, 0)));
     CHECK(!DecodeMatchStartEx(match_start_ex(3, 1, 0)));
     CHECK(!DecodeMatchStartEx(match_start_ex(1, 0, 0)));
     CHECK(!DecodeMatchStartEx(match_start_ex(1, 3, 0)));
-    CHECK(!DecodeMatchStartEx(match_start_ex(1, 1, 0x02)));
+    CHECK(!DecodeMatchStartEx(match_start_ex(1, 1, 0x04)));
     CHECK(!DecodeMatchStartEx(match_start_ex(1, 1, 0x80)));
     CHECK(!DecodeMatchStartEx(match_start_ex(1, 1, 0xFF)));
-    const Bytes good_ex = match_start_ex(1, 1, kMatchStartFlagUnrankedAlpha);
+    const Bytes good_ex = match_start_ex(1, 1, kMatchStartFlagUnrankedAlpha | kMatchStartFlagUnrankedStage);
     for (size_t n = 0; n < good_ex.size(); ++n) {
       CHECK(!DecodeMatchStartEx(Span(good_ex.data(), n)));
     }
     Bytes trailing = good_ex;
     trailing.push_back(0);
     CHECK(!DecodeMatchStartEx(trailing));
+  }
+
+  // STAGES_SET (type 101) and MEMBER_STAGES (type 102): count 0..32, name 1..32 [a-z0-9_],
+  // strictly sorted ascending & unique, stages_version > 0, fixed32 fingerprint.
+  {
+    const auto put_entry = [](W& w, std::string_view name, uint32_t ver, uint8_t fp_start) {
+      w.str(name).u32(ver).fill(32, fp_start);
+    };
+    const auto make_stages_n = [&](size_t n) {
+      W w;
+      w.u8(static_cast<uint32_t>(n));
+      for (size_t i = 0; i < n; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "stage_%02zu", i);
+        put_entry(w, buf, static_cast<uint32_t>(i + 1), static_cast<uint8_t>(i));
+      }
+      return w.b;
+    };
+    const auto wrap_member = [](const Bytes& list) {
+      W w;
+      w.fill(8, 0x21).u32(0x04030201).raw(list);
+      return w.b;
+    };
+    const auto check_short_and_trailing = [](auto dec, const Bytes& good) {
+      for (size_t n = 0; n < good.size(); ++n) CHECK(!dec(Span(good.data(), n)));
+      Bytes trailing = good;
+      trailing.push_back(0);
+      CHECK(!dec(trailing));
+    };
+
+    // Exact layouts for empty and 1-entry.
+    CHECK(Encode(StagesSet{}) == W().u8(0).b);
+    CHECK(RoundTrips(DecodeStagesSet, W().u8(0).b));
+    const Bytes one_ss = W().u8(1).u8(8).text("aquarium").u32(2).fill(32, 0x10).b;
+    CHECK(RoundTrips(DecodeStagesSet, one_ss));
+    const Bytes empty_ms = W().fill(8, 0x21).u32(0x04030201).u8(0).b;
+    CHECK(RoundTrips(DecodeMemberStages, empty_ms));
+    const Bytes one_ms = wrap_member(one_ss);
+    CHECK(RoundTrips(DecodeMemberStages, one_ms));
+
+    // MaxStages (32) and MaxStageName (32).
+    const Bytes max_ss = make_stages_n(kMaxStages);
+    CHECK(RoundTrips(DecodeStagesSet, max_ss));
+    CHECK(RoundTrips(DecodeMemberStages, wrap_member(max_ss)));
+    W max_name;
+    max_name.u8(1);
+    put_entry(max_name, std::string(kMaxStageName, 'a'), 1, 0x33);
+    CHECK(RoundTrips(DecodeStagesSet, max_name.b));
+    CHECK(RoundTrips(DecodeMemberStages, wrap_member(max_name.b)));
+
+    check_short_and_trailing(DecodeStagesSet, one_ss);
+    check_short_and_trailing(DecodeMemberStages, empty_ms);
+    check_short_and_trailing(DecodeMemberStages, one_ms);
+
+    // Rejected wire payloads for both StagesSet and MemberStages.
+    const auto bad_both = [&](const Bytes& list) {
+      CHECK(!DecodeStagesSet(list));
+      CHECK(!DecodeMemberStages(wrap_member(list)));
+    };
+    bad_both(make_stages_n(kMaxStages + 1));  // count 33
+    for (std::string_view bn : {"", "Aquarium", "a-b", "a.b", "a b"}) {
+      W w;
+      w.u8(1);
+      put_entry(w, bn, 1, 0x44);
+      bad_both(w.b);
+    }
+    {  // name len 33
+      W w;
+      w.u8(1);
+      put_entry(w, std::string(kMaxStageName + 1, 'a'), 1, 0x44);
+      bad_both(w.b);
+    }
+    {  // unsorted
+      W w;
+      w.u8(2);
+      put_entry(w, "frozen_peaks", 1, 0x11);
+      put_entry(w, "aquarium", 2, 0x22);
+      bad_both(w.b);
+    }
+    {  // duplicate
+      W w;
+      w.u8(2);
+      put_entry(w, "aquarium", 1, 0x11);
+      put_entry(w, "aquarium", 2, 0x22);
+      bad_both(w.b);
+    }
+    {  // stages_version == 0
+      W w;
+      w.u8(1);
+      put_entry(w, "aquarium", 0, 0x11);
+      bad_both(w.b);
+    }
   }
 }
 
@@ -2159,7 +2276,11 @@ void EncodeBounds() {
     CHECK(EncodesAndBack(ex, DecodeMatchStartEx));
     ex.flags = kMatchStartFlagUnrankedAlpha;
     CHECK(EncodesAndBack(ex, DecodeMatchStartEx));
-    ex.flags = 0x02;
+    ex.flags = kMatchStartFlagUnrankedStage;
+    CHECK(EncodesAndBack(ex, DecodeMatchStartEx));
+    ex.flags = kMatchStartFlagUnrankedAlpha | kMatchStartFlagUnrankedStage;
+    CHECK(EncodesAndBack(ex, DecodeMatchStartEx));
+    ex.flags = 0x04;
     CHECK(Encode(ex).empty());
     ex.flags = 0xFF;
     CHECK(Encode(ex).empty());
@@ -2173,6 +2294,62 @@ void EncodeBounds() {
     CHECK(Encode(ex).empty());
     ex.team_b = {201, 202, 203};
     CHECK(Encode(ex).empty());
+
+    // StagesSet & MemberStages encode bounds and exact layout.
+    StagesSet ss;
+    CHECK(Encode(ss) == Bytes{0x00});
+    CHECK(EncodesAndBack(ss, DecodeStagesSet));
+    StageEntry e0{"aquarium", 2, {}};
+    e0.fingerprint.fill(0x10);
+    ss.stages = {e0};
+    const Bytes want_one_ss = W().u8(1).u8(8).text("aquarium").u32(2).fill(32, 0x10).b;
+    CHECK(Encode(ss) == want_one_ss);
+    CHECK(EncodesAndBack(ss, DecodeStagesSet));
+
+    MemberStages ms;
+    ms.sid.fill(0x21);
+    ms.number = 0x04030201;
+    const Bytes want_empty_ms = W().fill(8, 0x21).u32(0x04030201).u8(0).b;
+    CHECK(Encode(ms) == want_empty_ms);
+    CHECK(EncodesAndBack(ms, DecodeMemberStages));
+    ms.stages = {e0};
+    CHECK(EncodesAndBack(ms, DecodeMemberStages));
+
+    auto make_entries = [](size_t n) {
+      std::vector<StageEntry> out;
+      out.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "stage_%02zu", i);
+        StageEntry e{buf, static_cast<uint32_t>(i + 1), {}};
+        e.fingerprint.fill(static_cast<uint8_t>(i));
+        out.push_back(std::move(e));
+      }
+      return out;
+    };
+    ss.stages = make_entries(kMaxStages);
+    ms.stages = ss.stages;
+    CHECK(EncodesAndBack(ss, DecodeStagesSet));
+    CHECK(EncodesAndBack(ms, DecodeMemberStages));
+
+    const auto check_bad_stages = [&](std::vector<StageEntry> bad) {
+      StagesSet s;
+      s.stages = bad;
+      CHECK(Encode(s).empty());
+      MemberStages m;
+      m.sid = ms.sid;
+      m.number = ms.number;
+      m.stages = std::move(bad);
+      CHECK(Encode(m).empty());
+    };
+    check_bad_stages(make_entries(kMaxStages + 1));
+    for (const char* bn : {"", "Aquarium", "a-b", "a.b", "a b"}) {
+      check_bad_stages({StageEntry{bn, 1, {}}});
+    }
+    check_bad_stages({StageEntry{std::string(kMaxStageName + 1, 'a'), 1, {}}});
+    check_bad_stages({StageEntry{"frozen_peaks", 1, {}}, StageEntry{"aquarium", 2, {}}});
+    check_bad_stages({StageEntry{"aquarium", 1, {}}, StageEntry{"aquarium", 2, {}}});
+    check_bad_stages({StageEntry{"aquarium", 0, {}}});
   }
 }
 

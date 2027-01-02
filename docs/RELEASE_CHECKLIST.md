@@ -1,6 +1,6 @@
 # DOA4 Online Release Checklist
 
-Run these steps **in order** for every release (`0.4.x`). Order matters because `doa2u_importer_pin.txt` and `netplay_sdk.txt` feed directly into the PGO source ID (`tools/pgo_source_id.py`).
+Run these steps **in order** for every release (`0.4.x`). Order matters because `doa2u_importer_pin.txt`, `doa2u_upscaler_pin.txt`, `tools/doa2u_importer/data/expected_stages.json` and `netplay_sdk.txt` feed directly into the PGO source ID (`tools/pgo_source_id.py`).
 
 ---
 
@@ -19,6 +19,10 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
   - Port Python release tests: `py -3 -m unittest tests/tools/test_release_tools.py`
   - Port host C++ tests (Windows & WSL)
   - SDK tests (`run_unlocked_test.bat` on Windows & g++ test build in WSL)
+- [ ] Run the DOA2U stage tests with the importer's Python and both games. Started one by one they skip whatever has no games, numpy or Pillow to look at; this call counts that as a failure:
+  ```powershell
+  & "<game folder>\doa2u\_internal\python\python.exe" -B tests/tools/run_stage_tests.py --doa2u "<DOA2U folder>" --doa4 "<DOA4 folder>" --log <log.txt>
+  ```
 
 ---
 
@@ -59,7 +63,24 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
   py -3 -I tools/doa2u_asset.py --check-pin doa2u_importer_pin_linux.txt
   Get-FileHash <asset_win>/DOA2U-importer-*.zip, <asset_linux>/DOA2U-importer-linux-*.zip -Algorithm SHA256
   ```
+- [ ] Look into both packages: the importer in them must be the one of this commit. It must print `ok` twice; an old package has a good pin all the same.
+  ```powershell
+  py -3 -I tools/release_assets_check.py --packages <asset_win> <asset_linux>
+  ```
 - [ ] Commit `doa2u_importer_pin.txt`, `doa2u_importer_pin_linux.txt`, and any `tools/doa2u_third_party.*` / test updates.
+
+### Upscaler assets (`DOA2U-upscaler-<12hex>.zip`, `DOA2U-upscaler-linux-<12hex>.zip`)
+- [ ] They change only when `tools/doa2u_upscaler_asset.py`'s lists or `tools/doa2u_upscaler_licenses/` change. Otherwise the same two files go up with every release: take them from the previous release, or make them again from the official archives (the tool names them and refuses any other file; it downloads nothing):
+  ```powershell
+  py -3 -I tools/doa2u_upscaler_asset.py --platform windows --archive <dir>/realesrgan-ncnn-vulkan-20220424-windows.zip --out <upscaler_win>
+  py -3 -I tools/doa2u_upscaler_asset.py --platform linux --archive <dir>/realesrgan-ncnn-vulkan-20220424-ubuntu.zip --out <upscaler_linux>
+  ```
+- [ ] Verify both pins and confirm each zip's SHA-256 matches its pin file. `doa2u_upscaler_pin.txt` is in `ID_PATHS` too: copy and commit changed pins **before** PGO.
+  ```powershell
+  py -3 -I tools/doa2u_upscaler_asset.py --platform windows --check-pin doa2u_upscaler_pin.txt
+  py -3 -I tools/doa2u_upscaler_asset.py --platform linux --check-pin doa2u_upscaler_pin_linux.txt
+  Get-FileHash <upscaler_win>/DOA2U-upscaler-*.zip, <upscaler_linux>/DOA2U-upscaler-linux-*.zip -Algorithm SHA256
+  ```
 
 ---
 
@@ -79,7 +100,7 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
   py -3 -I tools/pgo_source_id.py check --sdk-from pin --platform linux
   ```
   Both must print `pgo: use ...` and exit `0`.
-- [ ] *(Note: editing `CHANGELOG.md` or `docs/` after this step is safe because neither is in `ID_PATHS`; editing anything in `src/`, `CMakeLists.txt`, `netplay_sdk.txt`, or `doa2u_importer_pin.txt` WILL invalidate PGO.)*
+- [ ] *(Note: editing `CHANGELOG.md` or `docs/` after this step is safe because neither is in `ID_PATHS`; editing anything in `src/`, `CMakeLists.txt`, `netplay_sdk.txt`, `doa2u_importer_pin.txt`, `doa2u_upscaler_pin.txt`, or `tools/doa2u_importer/data/expected_stages.json` WILL invalidate PGO.)*
 
 ---
 
@@ -105,7 +126,7 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
 
 ---
 
-## 6. Upload Importer Assets & Publish Release
+## 6. Upload Importer & Upscaler Assets & Publish Release
 
 - [ ] Confirm draft release `alpha-v<x.y.z>` was created by CI (`gh release view alpha-v<x.y.z> --repo Dwreckgg/doa4-online`).
 - [ ] Upload **both** pre-built, verified importer archives to the draft release:
@@ -115,11 +136,24 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
     "<asset_linux>\DOA2U-importer-linux-<12hex>.zip" `
     --repo Dwreckgg/doa4-online
   ```
+- [ ] Upload **both** upscaler archives to the same draft, on the user's word. The game asks its own release for the file its pin names, so a release published without them tells the player that it has no upscaler file yet and keeps the original textures.
+  ```powershell
+  gh release upload alpha-v<x.y.z> `
+    "<upscaler_win>\DOA2U-upscaler-<12hex>.zip" `
+    "<upscaler_linux>\DOA2U-upscaler-linux-<12hex>.zip" `
+    --repo Dwreckgg/doa4-online
+  ```
 - [ ] Verify all expected assets are attached to `alpha-v<x.y.z>`:
   - Windows release `.zip` + `SHA256SUMS`
   - Linux release `.tar.gz` + `SHA256SUMS`
   - `DOA2U-importer-<12hex>.zip` (matches `doa2u_importer_pin.txt`)
   - `DOA2U-importer-linux-<12hex>.zip` (matches `doa2u_importer_pin_linux.txt`)
+  - `DOA2U-upscaler-<12hex>.zip` (matches `doa2u_upscaler_pin.txt`)
+  - `DOA2U-upscaler-linux-<12hex>.zip` (matches `doa2u_upscaler_pin_linux.txt`)
+- [ ] Compare the four importer and upscaler files of the draft with their pins (names, sizes, SHA-256), and the importer in the two importer files with this commit's. It only reads (it downloads those two); it must print `ok` four times. Run it on the release's own commit, since it compares with the commit checked out, not with changes beside it:
+  ```powershell
+  py -3 -I tools/release_assets_check.py alpha-v<x.y.z>
+  ```
 - [ ] Spot-check the release title and body notes (`CHANGELOG.md` section).
 - [ ] Publish the release:
   ```powershell

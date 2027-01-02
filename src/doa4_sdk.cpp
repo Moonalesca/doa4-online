@@ -65,6 +65,11 @@ bool IsGuestMapped(uint32_t address, uint32_t size, bool require_write) {
   return got != rex::memory::PageAccess::kNoAccess;
 }
 
+uint64_t GuestMemoryAccessEpoch() noexcept {
+  auto* space = GuestSpace();
+  return space ? space->access_revoke_epoch() : 0u;
+}
+
 uint32_t CurrentThreadId() {
   auto* ts = rex::kernel::ThreadState::Get();
   return ts ? ts->GetThreadID() : 0;

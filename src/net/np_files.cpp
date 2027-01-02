@@ -132,7 +132,11 @@ bool FoldFile(const std::filesystem::path& full, const std::string& rel, bool wh
   // (POSIX opens never lock a file against others)
   const int h = open(full.c_str(), O_RDONLY | O_CLOEXEC);
   if (h < 0) return false;
+#if defined(__APPLE__)
+  fcntl(h, F_RDAHEAD, 1);
+#else
   posix_fadvise(h, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
   struct stat st;
   uint64_t content = kFnvInit;
   bool ok = fstat(h, &st) == 0;

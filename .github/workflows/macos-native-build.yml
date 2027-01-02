@@ -1,0 +1,139 @@
+name: macOS native build
+# Manual verification workflow for macOS (Apple Silicon ARM64) using the doa4_native SDL3 Metal
+# renderer: compiles the game and the SPIR-V/MSL compiler test, verifies no external shader-converter
+# dylibs are linked, and runs the native-renderer POSIX host tests.
+# It runs strictly on workflow_dispatch and publishes nothing: no release, no program binaries,
+# nothing a player downloads. Its only output is the log files uploaded as a workflow artifact.
+# It never starts netplay-release.yml or macos-attach.yml and shares nothing with them:
+# read-only token, own concurrency group.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-native-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: doa4-recomp, persist-credentials: false }   # the build never sees a token
+      - name: Generated code pin
+        id: generated-pin
+        shell: bash
+        run: |
+          # generated_pin.txt names the commit of the private repository that holds generated/ (the recompiled game code)
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/generated_pin.txt | tr -d '[:space:]')
+          if [ -z "$commit" ]; then echo "generated_pin.txt: commit is empty"; exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Generated code at the pinned commit
+        uses: actions/checkout@v5
+        with:   # GENERATED_READ_KEY can read that one repository and nothing else; it is removed again after the checkout
+          repository: dwreckgg/doa4-generated
+          ref: ${{ steps.generated-pin.outputs.commit }}
+          ssh-key: ${{ secrets.GENERATED_READ_KEY }}
+          path: doa4-recomp/generated
+          persist-credentials: false
+      - name: Runner size
+        run: |
+          sysctl -n hw.ncpu
+          sysctl -n hw.memsize
+          df -h .
+          xcodebuild -version
+          clang++ --version
+      - name: SDK at the pinned commit
+        run: |
+          # netplay_sdk.txt holds repo=<url> and commit=<40 hex digits>; a missing value stops the step
+          repo=$(sed -n 's/^repo=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
+          if [ -z "$repo" ] || [ -z "$commit" ]; then echo "netplay_sdk.txt: repo or commit is empty"; exit 1; fi
+          echo "SDK $repo at $commit"
+          git clone --filter=blob:none "$repo" rexglue-sdk
+          git -C rexglue-sdk checkout "$commit"
+          git -C rexglue-sdk submodule update --init --recursive
+      - name: Install build deps and Vulkan SDK
+        env:
+          VULKAN_SDK_VERSION: "1.4.363.1"
+        run: |
+          brew install cmake ninja
+          # Matches rexglue-sdk .github/actions/setup-toolchain/action.yml:63-83 (required by
+          # rexglue-sdk thirdparty/CMakeLists.txt:206: find_package(Vulkan 1.4.328 REQUIRED COMPONENTS MoltenVK GLOBAL)).
+          root="$HOME/VulkanSDK/${VULKAN_SDK_VERSION}"
+          curl -fsSL -o vulkan_sdk.zip "https://sdk.lunarg.com/sdk/download/${VULKAN_SDK_VERSION}/mac/vulkan_sdk.zip"
+          unzip -q vulkan_sdk.zip
+          installer=$(ls -d vulkansdk-*.app | head -n 1)
+          sudo "${installer}/Contents/MacOS/${installer%.app}" --root "${root}" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.vma copy_only=1
+          if [ ! -f "${root}/macOS/include/vma/vk_mem_alloc.h" ] && [ ! -f "${root}/macOS/include/vk_mem_alloc.h" ]; then
+            echo "error: the Vulkan SDK install has no vk_mem_alloc.h below ${root}/macOS/include, so the VMA component was not installed" >&2
+            exit 1
+          fi
+          before=$(env | sort)
+          old_path="$PATH"
+          source "${root}/setup-env.sh"
+          after=$(env | sort)
+          comm -13 <(echo "$before") <(echo "$after") | grep -v -e '^PATH=' -e '^_=' >> "$GITHUB_ENV"
+          echo "${PATH%"$old_path"}" | tr ':' '\n' | sed '/^$/d' >> "$GITHUB_PATH"
+          rm -rf vulkan_sdk.zip "${installer}"
+          cmake --version
+          ninja --version
+      - name: Configure
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          cmake --preset mac-arm64-release -DREXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON 2>&1 | tee configure.log
+      - name: Build
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          cmake --build --preset mac-arm64-release --target doa4_spirv_compiler_test dead_or_alive_4 -- -j 2 2>&1 | tee build.log
+      - name: SPIR-V and MSL compiler test
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          out/build/mac-arm64-release/doa4_spirv_compiler_test 2>&1 | tee msl_compiler_test.log
+      - name: Runtime libraries
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          bin="out/build/mac-arm64-release/dead_or_alive_4"
+          if [ ! -x "$bin" ]; then echo "missing executable: $bin"; exit 1; fi
+          libs=$(otool -L "$bin" 2>&1) || { echo "$libs"; echo "otool -L failed on $bin"; exit 1; }
+          echo "$libs" | tee runtime_libs.log
+          if grep -iE 'dxcompiler|libdxilconv|metalirconverter' <<< "$libs"; then
+            echo "error: unexpected shader-converter runtime dependency in $bin"
+            exit 1
+          fi
+          if [ ! -e "$(dirname "$bin")/librexapp.dylib" ]; then
+            echo "error: librexapp.dylib is not in $(dirname "$bin")"
+            exit 1
+          fi
+          while IFS= read -r dep; do
+            if [ ! -e "$(dirname "$bin")/${dep#@rpath/}" ]; then
+              echo "error: missing @rpath dependency: $dep"
+              exit 1
+            fi
+          done < <(awk '/^[[:space:]]+@rpath\// { print $1 }' <<< "$libs")
+      - name: Host tests
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          # Scope to the four pure doa4_native POSIX host tests: posix_manifest.txt also contains
+          # x86-64-only (-march=x86-64-v2 -mno-fma, <cpuid.h>) and Linux-only (renameat2, /sys/...)
+          # suites that cannot compile or run on macOS ARM64.
+          DOA4_CI=1 REXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk python3 -I tools/run_host_tests_posix.py --cxx clang++ --only native_2d native_3d native_renderer_config native_sync 2>&1 | tee host_tests.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-native-build-logs
+          path: |
+            doa4-recomp/configure.log
+            doa4-recomp/build.log
+            doa4-recomp/msl_compiler_test.log
+            doa4-recomp/runtime_libs.log
+            doa4-recomp/host_tests.log

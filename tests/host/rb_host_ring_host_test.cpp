@@ -45,6 +45,39 @@ doa4::rb::HostSnap MakeSnap(uint32_t save_frame, int64_t np_frame, uint32_t tag)
   s.moves[1].hat.v[20].z = float(tag) * 0.5f;
   s.moves[2].light.level = tag + 1;
   s.moves[3].pile.set_up = tag + 2;
+  s.doa2u_stage.active = true;
+  s.doa2u_stage.active_virtual_stage_id = 0x40u;
+  s.doa2u_stage.active_stage_kind = 1u;
+  s.doa2u_stage.active_tier = uint8_t(tag & 1u);
+  s.doa2u_stage.selected_start_tier = 0u;
+  s.doa2u_stage.gl1_clear_weather = (tag & 2u) != 0;
+  s.doa2u_stage.gl1_snowman_present = true;
+  s.doa2u_stage.gl1_snowman_broken = (tag & 4u) != 0;
+  s.doa2u_stage.gl2_crystal_broken = {(tag & 1u) != 0, false, (tag & 2u) != 0, false, true};
+  s.doa2u_stage.active_dat_ptr = 0x88000000u + tag * 0x100u;
+  s.doa2u_stage.round_active_frames = tag;
+  s.doa2u_stage.online_round_counter = tag + 11u;
+  s.doa2u_stage.cliff_transition_in_progress = false;
+  s.doa2u_stage.gl1_entering_slope_displacement = (tag & 1u) != 0;
+  s.doa2u_stage.gl1_on_cliff_slope = true;
+  s.doa2u_stage.gl1_pair_slope_throw = (tag & 2u) != 0;
+  s.doa2u_stage.cliff_victim_side = tag & 1u;
+  s.doa2u_stage.gl1_cliff_tumble_frames = tag + 3u;
+  s.doa2u_stage.gl1_slope_frames = tag + 7u;
+  s.doa2u_stage.gl1_slope_prev_vy = -float(tag) * 0.25f;
+  s.doa2u_stage.gl1_slope_prev_edge_state = uint8_t(tag & 0xFFu);
+  s.doa2u_stage.gl1_slope_win_edge_ang = 0x1200u + tag;
+  s.doa2u_stage.gl2_landing_cam_frames = tag & 0xFu;
+  s.doa2u_stage.gl2_landing_burst_done = (tag & 1u) != 0;
+  s.doa2u_stage.fighter_track[0] = {true, float(tag), 1.5f, -float(tag), uint16_t(200u + (tag & 0x3Fu)), tag & 0x1Fu};
+  s.doa2u_stage.fighter_track[1] = {true, -float(tag), 0.5f, float(tag), uint16_t(180u + (tag & 0x3Fu)), (tag + 3u) & 0x1Fu};
+  s.doa2u_stage.walls_snowman_off = true;
+  s.doa2u_stage.walls_crystal_off = {(tag & 1u) != 0, false, (tag & 2u) != 0, false, true};
+  s.doa2u_stage.walls_rim_off = (tag & 1u) == 0;
+  s.doa2u_stage.slope_held = true;
+  s.doa2u_stage.own_slope[0] = 0u;
+  s.doa2u_stage.own_slope[1] = 1u;
+  s.doa2u_stage.gl_rng_state = 0x3A9E5B17u ^ tag;
   return s;
 }
 
@@ -67,6 +100,48 @@ void TestMovesState() {
   Check(ring.FindByNp(104) == nullptr && MovesAre(ring.FindByNp(103), 503) && MovesAre(ring.FindByNp(102), 502), "moves: after PruneAfter(103)");
   ring.Push(MakeSnap(9, 104, 700));  // played again, with other numbers
   Check(MovesAre(ring.FindByNp(104), 700) && MovesAre(ring.FindByNp(103), 503), "moves: 104 holds the second play");
+}
+
+bool Doa2uStageIs(const doa4::rb::HostSnap* s, uint32_t tag) {
+  if (s == nullptr) return false;
+  const auto& d = s->doa2u_stage;
+  return d.active && d.active_virtual_stage_id == 0x40u && d.active_stage_kind == 1u &&
+         d.active_tier == uint8_t(tag & 1u) && d.gl1_clear_weather == ((tag & 2u) != 0) &&
+         d.gl1_snowman_present && d.gl1_snowman_broken == ((tag & 4u) != 0) &&
+         d.gl2_crystal_broken[0] == ((tag & 1u) != 0) && d.gl2_crystal_broken[4] &&
+         d.active_dat_ptr == 0x88000000u + tag * 0x100u && d.round_active_frames == tag &&
+         d.online_round_counter == tag + 11u && d.gl1_on_cliff_slope &&
+         d.gl1_entering_slope_displacement == ((tag & 1u) != 0) &&
+         d.gl1_slope_frames == tag + 7u && d.gl1_slope_prev_vy == -float(tag) * 0.25f &&
+         d.gl1_slope_win_edge_ang == 0x1200u + tag &&
+         d.fighter_track[0].valid && d.fighter_track[0].prev_x == float(tag) &&
+         d.fighter_track[1].valid && d.fighter_track[1].prev_z == float(tag) &&
+         d.walls_snowman_off && d.walls_crystal_off[0] == ((tag & 1u) != 0) &&
+         d.walls_rim_off == ((tag & 1u) == 0) && d.slope_held && d.own_slope[1] == 1u &&
+         d.gl_rng_state == (0x3A9E5B17u ^ tag);
+}
+
+void TestDoa2uStageSnap() {
+  static_assert(std::is_same_v<decltype(doa4::rb::HostSnap::doa2u_stage), doa4::doa2u_stages::RollbackSnap>);
+  static_assert(std::is_trivially_copyable_v<doa4::doa2u_stages::RollbackSnap>);
+  const doa4::rb::HostSnap fresh;
+  Check(!fresh.doa2u_stage.active && fresh.doa2u_stage.active_tier == 0u &&
+            fresh.doa2u_stage.online_round_counter == 0u && !fresh.doa2u_stage.walls_rim_off,
+        "doa2u_stage: fresh snap defaults inactive");
+  doa4::rb::HostRing ring(4);
+  for (uint32_t i = 0; i < 6; ++i) ring.Push(MakeSnap(i + 1, int64_t(200 + i), 800 + i));
+  Check(ring.FindByNp(200) == nullptr && ring.FindByNp(201) == nullptr, "doa2u_stage: evicted oldest");
+  for (uint32_t i = 2; i < 6; ++i) {
+    Check(Doa2uStageIs(ring.FindByNp(int64_t(200 + i)), 800 + i),
+          "doa2u_stage: kept with frame " + std::to_string(200 + i));
+  }
+  ring.PruneAfter(203);
+  Check(ring.FindByNp(204) == nullptr && Doa2uStageIs(ring.FindByNp(203), 803) &&
+            Doa2uStageIs(ring.FindByNp(202), 802),
+        "doa2u_stage: after PruneAfter(203)");
+  ring.Push(MakeSnap(9, 204, 901));
+  Check(Doa2uStageIs(ring.FindByNp(204), 901) && Doa2uStageIs(ring.FindByNp(203), 803),
+        "doa2u_stage: 204 holds re-simulated state");
 }
 
 void TestPushEvictWindow() {
@@ -137,6 +212,7 @@ void TestClearEmptiesRing() {
 
 int main() {
   TestMovesState();
+  TestDoa2uStageSnap();
   TestPushEvictWindow();
   TestPruneAfterAndConsecutiveRollbacks();
   TestClearEmptiesRing();

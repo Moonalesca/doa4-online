@@ -13,9 +13,11 @@ bool ValidateEntry(const CatalogEntry& e) {
   if (e.character >= kCharCount) return false;
   if (e.costume_index >= 255 || e.first_model >= 255) return false;
   if (e.default_row > 15u) return false;
+  if (static_cast<uint8_t>(e.category) > 3u) return false;
   switch (e.kind) {
     case EntryKind::kRetailAddition:
-      return e.underwear == 1 && e.rows == 1 && e.default_row == 0 && e.retail_model < 255;
+      return e.category == EntryCategory::kDoa2u && e.underwear == 1 && e.rows == 1 && e.default_row == 0 &&
+             e.retail_model < 255;
     case EntryKind::kCustomAppended:
       if (e.underwear < 1 || e.underwear > 4) return false;
       if (e.rows < 1 || e.rows > 16) return false;
@@ -62,7 +64,7 @@ std::vector<uint8_t> Encode(const Catalog& cat) {
     groups[e.character].push_back(&e);
   }
 
-  size_t total_bytes = 2;
+  size_t total_bytes = 3;
   uint8_t char_count = 0;
   for (uint8_t c = 0; c < kCharCount; ++c) {
     const auto& group = groups[c];
@@ -93,6 +95,7 @@ std::vector<uint8_t> Encode(const Catalog& cat) {
   std::vector<uint8_t> out;
   out.reserve(total_bytes);
   out.push_back(kCatalogVersion);
+  out.push_back(cat.random_select_accessories ? kFlagRandomSelectAccessories : uint8_t(0));
   out.push_back(char_count);
 
   for (uint8_t c = 0; c < kCharCount; ++c) {
@@ -101,7 +104,10 @@ std::vector<uint8_t> Encode(const Catalog& cat) {
     out.push_back(c);
     out.push_back(uint8_t(group.size()));
     for (const CatalogEntry* e : group) {
-      const uint8_t packed_kind = uint8_t(static_cast<uint8_t>(e->kind) | uint8_t(e->default_row << 4));
+      const uint8_t cat_bits =
+          (e->kind == EntryKind::kRetailAddition) ? uint8_t(0) : static_cast<uint8_t>(e->category);
+      const uint8_t packed_kind =
+          uint8_t(static_cast<uint8_t>(e->kind) | uint8_t(cat_bits << 2) | uint8_t(e->default_row << 4));
       out.push_back(packed_kind);
       out.push_back(e->costume_index);
       out.push_back(e->first_model);
@@ -119,16 +125,20 @@ std::vector<uint8_t> Encode(const Catalog& cat) {
 }
 
 std::optional<Catalog> Decode(std::span<const uint8_t> bytes) {
-  if (bytes.size() < 2 || bytes.size() > kMaxCatalogBytes) return std::nullopt;
+  if (bytes.size() < 3 || bytes.size() > kMaxCatalogBytes) return std::nullopt;
 
   size_t pos = 0;
   const uint8_t version = bytes[pos++];
   if (version != kCatalogVersion) return std::nullopt;
 
+  const uint8_t flags = bytes[pos++];
+  if ((flags & ~kFlagRandomSelectAccessories) != 0u) return std::nullopt;
+
   const uint8_t char_count = bytes[pos++];
   if (char_count > kCharCount) return std::nullopt;
 
   Catalog out;
+  out.random_select_accessories = (flags & kFlagRandomSelectAccessories) != 0u;
   int prev_char = -1;
   for (uint8_t g = 0; g < char_count; ++g) {
     if (bytes.size() - pos < 2) return std::nullopt;
@@ -143,13 +153,15 @@ std::optional<Catalog> Decode(std::span<const uint8_t> bytes) {
       if (bytes.size() - pos < 5) return std::nullopt;
       const uint8_t packed_kind = bytes[pos++];
       const uint8_t raw_kind = packed_kind & 0x03u;
-      const uint8_t reserved = packed_kind & 0x0Cu;
+      const uint8_t raw_cat = uint8_t((packed_kind >> 2) & 0x03u);
       const uint8_t default_row = uint8_t((packed_kind >> 4) & 0x0Fu);
-      if (reserved != 0 || raw_kind > 2) return std::nullopt;
+      if (raw_kind > 2) return std::nullopt;
+      if (raw_kind == 0 && raw_cat != 0) return std::nullopt;
 
       CatalogEntry e;
       e.character = char_id;
       e.kind = static_cast<EntryKind>(raw_kind);
+      e.category = static_cast<EntryCategory>(raw_cat);
       e.default_row = default_row;
       e.costume_index = bytes[pos++];
       e.first_model = bytes[pos++];
@@ -283,6 +295,34 @@ uint8_t TotalCountFor(const Catalog* cat, uint8_t character, uint8_t retail_max)
 bool HasAnyOutfits(const Catalog& cat) {
   for (const CatalogEntry& e : cat.entries) {
     if (e.rows > 1 || e.underwear > 1) return true;
+  }
+  return false;
+}
+
+bool HasAnyMultiCategory(const Catalog& cat, std::span<const uint8_t> retail_max) {
+  for (uint8_t c = 0; c < kCharCount; ++c) {
+    const uint8_t rmax = c < retail_max.size() ? retail_max[c] : uint8_t(0);
+    const uint8_t total = TotalCountFor(&cat, c, rmax);
+    if (total <= 1u) continue;
+    // Map slot -> category index: 0=DOA4, 1=DOA2U, 2=DOA3, 3=DOAX2, 4=CUSTOM.
+    std::array<uint8_t, 255> slot_cat{};
+    for (const CatalogEntry& e : cat.entries) {
+      if (e.character != c || e.costume_index >= total) continue;
+      if (e.kind == EntryKind::kRetailAddition) {
+        slot_cat[e.costume_index] = 0u;
+      } else {
+        slot_cat[e.costume_index] = uint8_t(1u + static_cast<uint8_t>(e.category));
+      }
+    }
+    uint8_t seen_mask = 0u;
+    int distinct = 0;
+    for (uint8_t i = 0; i < total; ++i) {
+      const uint8_t bit = uint8_t(1u << slot_cat[i]);
+      if ((seen_mask & bit) == 0u) {
+        seen_mask |= bit;
+        if (++distinct >= 2) return true;
+      }
+    }
   }
   return false;
 }

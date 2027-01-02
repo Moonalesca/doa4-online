@@ -40,6 +40,11 @@ using VecI = simde__m128i;
 // A return value no guest function gives (they return 0 or 1).
 inline constexpr int kRunOriginal = -1;
 
+// Native cloth implements two-rounding kFast vector math, so bypass it whenever exact Xbox 360 FPU mode is active.
+constexpr bool ShouldUseNative(uint32_t mask, uint32_t bit, bool exact_fpu) noexcept {
+  return !exact_fpu && ((mask >> bit) & 1u) != 0u;
+}
+
 // Guest constants, read from the image as the original does.
 inline constexpr uint32_t kAddrOne = 0x8204FE70u;       // 1.0f
 inline constexpr uint32_t kAddrZero = 0x8217D2C4u;      // 0.0f

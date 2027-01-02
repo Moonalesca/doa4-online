@@ -22,5 +22,9 @@ namespace doa4::doa2u_importer {
 UnpackResult UnpackImporter(const std::filesystem::path& zip, const std::filesystem::path& target_dir,
                             const Pin& pin, const std::function<bool()>& cancelled,
                             const std::function<void(uint32_t, uint32_t)>& progress);
+// The same for any package: its folder, marker and required file.
+UnpackResult UnpackPackage(const Package& package, const std::filesystem::path& zip, const std::filesystem::path& target_dir,
+                           const Pin& pin, const std::function<bool()>& cancelled,
+                           const std::function<void(uint32_t, uint32_t)>& progress);
 
 }  // namespace doa4::doa2u_importer

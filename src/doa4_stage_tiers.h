@@ -139,6 +139,8 @@ inline constexpr uint32_t kDownEdgeMask = 0x00020002u;
 inline constexpr uint32_t kUpDownEdgeMask = kUpEdgeMask | kDownEdgeMask;
 inline constexpr uint32_t kLeftRightMask = 0x000C000Cu;
 inline constexpr uint32_t kSelectExitNone = 0xFFFFFFFFu;
+inline constexpr uint32_t kSelectExitCancel = 0x10u;
+inline constexpr uint32_t kSelectExitConfirm = 0x20u;
 
 std::optional<uint8_t> CycleStageVariant(uint8_t stage_id, int direction);
 std::optional<uint8_t> ToggleStageTier(uint8_t stage_id);

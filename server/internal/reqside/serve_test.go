@@ -4673,6 +4673,545 @@ func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
 	}
 }
 
+func testStage(name string, ver uint32, fpByte byte) wire.StageEntry {
+	var fp [32]byte
+	for i := range fp {
+		fp[i] = fpByte + byte(i)
+	}
+	return wire.StageEntry{Name: name, StagesVersion: ver, Fingerprint: fp}
+}
+
+func (c *sclient) setStages(stages []wire.StageEntry) uint8 {
+	c.t.Helper()
+	seq := c.send(wire.TypeStagesSet, wire.StagesSet{Stages: stages}.Marshal())
+	return ack(c.t, c.next(), seq)
+}
+
+func memberStages(t *testing.T, f wire.Frame) wire.MemberStages {
+	t.Helper()
+	if f.Type != wire.TypeMemberStages {
+		t.Fatalf("got frame type %d, want MEMBER_STAGES (%d)", f.Type, wire.TypeMemberStages)
+	}
+	ms, err := wire.UnmarshalMemberStages(f.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+func (se *senv) hasStages(number uint32) bool {
+	se.srv.mu.Lock()
+	defer se.srv.mu.Unlock()
+	p := se.srv.players[number]
+	return p != nil && len(p.stages) > 0
+}
+
+func decodeTestRecord(t *testing.T, b []byte) map[string]string {
+	t.Helper()
+	rec, err := wire.DecodeRecord(b)
+	if err != nil {
+		t.Fatalf("DecodeRecord: %v", err)
+	}
+	return rec
+}
+
+func TestStagesSetAndMemberStagesPrecedesMembers(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+		c.Tcp.JoinerGrace = 20 * time.Second
+	})
+	stA := testStage("aquarium", 1, 0x10)
+	stB := testStage("frozen_peaks", 1, 0x20)
+	stC := testStage("new_zack_island", 1, 0x30)
+	stB2 := testStage("frozen_peaks", 2, 0x50)
+
+	host := se.signIn("STGHOST", 0x70, signOpt{})
+	joiner := se.signIn("STGJOIN", 0x71, signOpt{})
+	unsynced := se.signIn("STGLGCY", 0x72, signOpt{})
+	emptySynced := se.signIn("STGEMPT", 0x73, signOpt{})
+
+	// Malformed STAGES_SET (unsorted names) replies ACK StatusRefused (2) without closing connection.
+	badBody := []byte{2, 1, 'b', 1, 0, 0, 0}
+	badBody = append(badBody, make([]byte, 32)...)
+	badBody = append(badBody, 1, 'a', 1, 0, 0, 0)
+	badBody = append(badBody, make([]byte, 32)...)
+	badSeq := host.send(wire.TypeStagesSet, badBody)
+	if st := ack(t, host.next(), badSeq); st != rooms.StatusRefused {
+		t.Fatalf("malformed STAGES_SET status = %d, want %d", st, rooms.StatusRefused)
+	}
+
+	if st := host.setStages([]wire.StageEntry{stA, stB, stC}); st != StatusOk {
+		t.Fatalf("host STAGES_SET = %d", st)
+	}
+	if st := joiner.setStages([]wire.StageEntry{stA, stB, stC}); st != StatusOk {
+		t.Fatalf("joiner STAGES_SET = %d", st)
+	}
+	if st := emptySynced.setStages(nil); st != StatusOk {
+		t.Fatalf("emptySynced STAGES_SET = %d", st)
+	}
+
+	host.create(sidA)
+
+	// Joiner joins: joiner gets MEMBER_STAGES(host) strictly before MEMBERS;
+	// host gets MEMBER_STAGES(joiner) strictly before MEMBERS.
+	jSeq := joiner.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	msJ := memberStages(t, joiner.next())
+	if msJ.Sid != sidA || msJ.Number != host.w.Number || !slices.Equal(msJ.Stages, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("joiner MEMBER_STAGES = %+v", msJ)
+	}
+	if m := members(t, joiner.next()); len(m.Members) != 2 {
+		t.Fatalf("joiner MEMBERS len = %d", len(m.Members))
+	}
+	if rj, err := wire.UnmarshalRoomJoined(joiner.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != jSeq || rj.Status != StatusOk {
+		t.Fatalf("joiner ROOM_JOINED = (%+v, %v)", rj, err)
+	}
+	msH := memberStages(t, host.next())
+	if msH.Sid != sidA || msH.Number != joiner.w.Number || !slices.Equal(msH.Stages, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("host MEMBER_STAGES = %+v", msH)
+	}
+	members(t, host.next())
+
+	// Ruling #5: unsynced legacy client (never sent STAGES_SET) joins.
+	// unsynced does NOT receive MEMBER_STAGES before MEMBERS; synced peers DO receive MEMBER_STAGES(unsynced, count=0) before MEMBERS.
+	uSeq := unsynced.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	if m := members(t, unsynced.next()); len(m.Members) != 3 {
+		t.Fatalf("unsynced got unexpected frame or wrong MEMBERS len: %+v", m)
+	}
+	if rj, err := wire.UnmarshalRoomJoined(unsynced.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != uSeq || rj.Status != StatusOk {
+		t.Fatalf("unsynced ROOM_JOINED = (%+v, %v)", rj, err)
+	}
+	for _, peer := range []*sclient{host, joiner} {
+		ms := memberStages(t, peer.next())
+		if ms.Sid != sidA || ms.Number != unsynced.w.Number || len(ms.Stages) != 0 {
+			t.Fatalf("synced peer %d MEMBER_STAGES for unsynced = %+v, want count=0", peer.w.Number, ms)
+		}
+		members(t, peer.next())
+	}
+
+	// Synced non-importer (sent STAGES_SET{count=0}) joins: receives MEMBER_STAGES for host, joiner, and unsynced (count=0) ahead of MEMBERS.
+	eSeq := emptySynced.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	seen := map[uint32]int{}
+	for i := 0; i < 3; i++ {
+		ms := memberStages(t, emptySynced.next())
+		if ms.Sid != sidA {
+			t.Fatalf("emptySynced MEMBER_STAGES sid = %x", ms.Sid)
+		}
+		seen[ms.Number] = len(ms.Stages)
+	}
+	if seen[host.w.Number] != 3 || seen[joiner.w.Number] != 3 || seen[unsynced.w.Number] != 0 {
+		t.Fatalf("emptySynced received MEMBER_STAGES counts = %v", seen)
+	}
+	if _, has := seen[unsynced.w.Number]; !has {
+		t.Fatalf("emptySynced did not receive empty MEMBER_STAGES for unsynced peer")
+	}
+	if m := members(t, emptySynced.next()); len(m.Members) != 4 {
+		t.Fatalf("emptySynced MEMBERS len = %d", len(m.Members))
+	}
+	if rj, err := wire.UnmarshalRoomJoined(emptySynced.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != eSeq || rj.Status != StatusOk {
+		t.Fatalf("emptySynced ROOM_JOINED = (%+v, %v)", rj, err)
+	}
+	for _, peer := range []*sclient{host, joiner} {
+		ms := memberStages(t, peer.next())
+		if ms.Number != emptySynced.w.Number || len(ms.Stages) != 0 {
+			t.Fatalf("peer %d MEMBER_STAGES for emptySynced = %+v, want count=0", peer.w.Number, ms)
+		}
+		members(t, peer.next())
+	}
+	members(t, unsynced.next()) // unsynced still gets NO MEMBER_STAGES!
+
+	// Live STAGES_SET update in-room pushes updated MEMBER_STAGES to synced peers only (not unsynced).
+	if st := joiner.setStages([]wire.StageEntry{stA, stB2}); st != StatusOk {
+		t.Fatalf("joiner live STAGES_SET = %d", st)
+	}
+	for _, peer := range []*sclient{host, emptySynced} {
+		ms := memberStages(t, peer.next())
+		if ms.Sid != sidA || ms.Number != joiner.w.Number || !slices.Equal(ms.Stages, []wire.StageEntry{stA, stB2}) {
+			t.Fatalf("peer %d live MEMBER_STAGES = %+v", peer.w.Number, ms)
+		}
+	}
+	unsynced.sentinel("unsynced peer receives no live MEMBER_STAGES")
+
+	// Unsynced peer sending STAGES_SET(count=0) mid-room transitions stagesSynced false->true
+	// and catches up with MEMBER_STAGES for existing members before ACK.
+	catchSeq := unsynced.send(wire.TypeStagesSet, wire.StagesSet{}.Marshal())
+	caught := map[uint32]int{}
+	for i := 0; i < 3; i++ {
+		ms := memberStages(t, unsynced.next())
+		caught[ms.Number] = len(ms.Stages)
+	}
+	if caught[host.w.Number] != 3 || caught[joiner.w.Number] != 2 || caught[emptySynced.w.Number] != 0 {
+		t.Fatalf("unsynced catch-up counts = %v", caught)
+	}
+	if st := ack(t, unsynced.next(), catchSeq); st != StatusOk {
+		t.Fatalf("unsynced STAGES_SET ack = %d", st)
+	}
+
+	// Brief TCP drop retains cached stages while in room; full expiry prunes them.
+	jNum := joiner.w.Number
+	joiner.conn.Close()
+	<-se.ended
+	se.advance(5 * time.Second)
+	if !se.hasStages(jNum) {
+		t.Fatalf("joiner stages cleared prematurely during JoinerGrace")
+	}
+	se.advance(20 * time.Second)
+	se.waitFor("joiner dropPlayer", func() bool { return !se.hasStages(jNum) })
+}
+
+func TestDoa2uStagesRequiredRoomEnforcement(t *testing.T) {
+	ps := newFakeProbeStore()
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+	})
+	se.srv.SetPreProbeStore(ps)
+	ep := netip.MustParseAddrPort("203.0.113.20:40123")
+	se.srv.SetEndpoint(func(n uint32) (netip.AddrPort, bool) { return ep, true })
+
+	stA := testStage("aquarium", 1, 0x10)
+	stB := testStage("frozen_peaks", 1, 0x20)
+	stBWrong := testStage("frozen_peaks", 1, 0x99)
+	stC := testStage("new_zack_island", 1, 0x30)
+
+	host := se.signIn("REQHOST", 0x80, signOpt{})
+	compat := se.signIn("REQCOMP", 0x81, signOpt{})
+	partial := se.signIn("REQPART", 0x82, signOpt{})
+	mismatch := se.signIn("REQMISM", 0x83, signOpt{})
+	empty := se.signIn("REQEMPT", 0x84, signOpt{})
+
+	// Host without stages cannot create rpo_doa2u_stages="1".
+	seq := host.send(wire.TypeRoomCreate, wire.RoomCreate{
+		Sid: sidA, PublicSlots: 2, PrivateSlots: 2,
+		Record: encodeTestRecord(t, map[string]string{"rpo_doa2u_stages": "1"}),
+	}.Marshal())
+	if rc, err := wire.UnmarshalRoomCreated(host.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusRefused {
+		t.Fatalf("create without stages ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+	if got := se.log.get("room_create_refused_doa2u_stages"); got != 1 {
+		t.Fatalf("room_create_refused_doa2u_stages = %d, want 1", got)
+	}
+
+	if st := host.setStages([]wire.StageEntry{stA, stB}); st != StatusOk {
+		t.Fatalf("host STAGES_SET = %d", st)
+	}
+	if st := compat.setStages([]wire.StageEntry{stA, stB, stC}); st != StatusOk {
+		t.Fatalf("compat STAGES_SET = %d", st)
+	}
+	if st := partial.setStages([]wire.StageEntry{stA}); st != StatusOk {
+		t.Fatalf("partial STAGES_SET = %d", st)
+	}
+	if st := mismatch.setStages([]wire.StageEntry{stA, stBWrong}); st != StatusOk {
+		t.Fatalf("mismatch STAGES_SET = %d", st)
+	}
+	if st := empty.setStages(nil); st != StatusOk {
+		t.Fatalf("empty STAGES_SET = %d", st)
+	}
+
+	// Host creates Required room with rpo_max_ping="100" and spoofed rpo_doa2u_compat="0".
+	seq = host.send(wire.TypeRoomCreate, wire.RoomCreate{
+		Sid: sidA, PublicSlots: 2, PrivateSlots: 2,
+		Record: encodeTestRecord(t, map[string]string{"rpo_doa2u_stages": "1", "rpo_max_ping": "100", "rpo_doa2u_compat": "0"}),
+	}.Marshal())
+	members(t, host.next())
+	rc, err := wire.UnmarshalRoomCreated(host.expect(wire.TypeRoomCreated).Body)
+	if err != nil || rc.Req != seq || rc.Status != StatusOk {
+		t.Fatalf("required ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+	tok := rc.Token
+
+	// Invite partial so private slot / invite bypass cannot evade stage gating.
+	if _, st := se.srv.rooms.Invite(host.w.Number, "REQHOST", partial.w.Number, sidA); st != rooms.StatusDone {
+		t.Fatalf("Invite partial = %d", st)
+	}
+
+	// ROOM_LIST sets rpo_doa2u_compat="0" for incompatible viewer and omits it for compatible viewer.
+	sSeq := compat.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rlCompat, err := wire.UnmarshalRoomList(compat.expect(wire.TypeRoomList).Body)
+	if err != nil || rlCompat.Req != sSeq || len(rlCompat.Rooms) != 1 {
+		t.Fatalf("compat ROOM_LIST = (%+v, %v)", rlCompat, err)
+	}
+	decCompat := decodeTestRecord(t, rlCompat.Rooms[0].Record)
+	if decCompat["rpo_doa2u_stages"] != "1" {
+		t.Fatalf("compat ROOM_LIST missing rpo_doa2u_stages=1: %v", decCompat)
+	}
+	if _, has := decCompat["rpo_doa2u_compat"]; has {
+		t.Fatalf("compat ROOM_LIST unexpectedly has rpo_doa2u_compat: %v", decCompat)
+	}
+
+	sSeq = partial.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rlPart, err := wire.UnmarshalRoomList(partial.expect(wire.TypeRoomList).Body)
+	if err != nil || rlPart.Req != sSeq || len(rlPart.Rooms) != 1 {
+		t.Fatalf("partial ROOM_LIST = (%+v, %v)", rlPart, err)
+	}
+	if decPart := decodeTestRecord(t, rlPart.Rooms[0].Record); decPart["rpo_doa2u_compat"] != "0" {
+		t.Fatalf("partial ROOM_LIST rpo_doa2u_compat = %q, want \"0\"", decPart["rpo_doa2u_compat"])
+	}
+
+	// Compatible superset {A,B,C} probes and joins cleanly.
+	pq := compat.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sidA}.Marshal())
+	pgCompat, err := wire.UnmarshalRoomProbeGrant(compat.expect(wire.TypeRoomProbeGrant).Body)
+	if err != nil || pgCompat.Req != pq || pgCompat.Status != StatusOk || pgCompat.MaxPingMs != 100 {
+		t.Fatalf("compat ROOM_PROBE_REQ = (%+v, %v), want StatusOk with MaxPingMs=100", pgCompat, err)
+	}
+	jSeq := compat.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{
+		Sid: sidA, Path: 2, MeasuredRttMs: 10, ProbeToken: pgCompat.ProbeToken,
+	}.Marshal())
+	memberStages(t, compat.next())
+	members(t, compat.next())
+	if rj, err := wire.UnmarshalRoomJoined(compat.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != jSeq || rj.Status != StatusOk {
+		t.Fatalf("compat ROOM_JOIN_PING = (%+v, %v)", rj, err)
+	}
+	memberStages(t, host.next())
+	members(t, host.next())
+
+	// Partial (even invited!), mismatch, and empty are ALL refused with StatusDoa2uStagesRequired (13)
+	// on ROOM_JOIN, ROOM_PROBE_REQ (no host address or probe token leaked), ROOM_JOIN_PING, and ROOM_REJOIN (even with valid room token).
+	for _, tc := range []struct {
+		name string
+		cl   *sclient
+	}{
+		{"partial_invited", partial},
+		{"mismatch", mismatch},
+		{"empty", empty},
+	} {
+		q := tc.cl.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+		if rj, err := wire.UnmarshalRoomJoined(tc.cl.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != wire.StatusDoa2uStagesRequired {
+			t.Fatalf("%s ROOM_JOIN = (%+v, %v), want status 13", tc.name, rj, err)
+		}
+		q = tc.cl.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sidA}.Marshal())
+		if pg, err := wire.UnmarshalRoomProbeGrant(tc.cl.expect(wire.TypeRoomProbeGrant).Body); err != nil || pg.Req != q || pg.Status != wire.StatusDoa2uStagesRequired || pg.HostIp != ([4]byte{}) || pg.HostPort != 0 || pg.ProbeToken != ([16]byte{}) {
+			t.Fatalf("%s ROOM_PROBE_REQ = (%+v, %v), want status 13 with empty host/token", tc.name, pg, err)
+		}
+		q = tc.cl.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sidA, Path: 2, MeasuredRttMs: 10}.Marshal())
+		if rj, err := wire.UnmarshalRoomJoined(tc.cl.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != wire.StatusDoa2uStagesRequired {
+			t.Fatalf("%s ROOM_JOIN_PING = (%+v, %v), want status 13", tc.name, rj, err)
+		}
+		q = tc.cl.send(wire.TypeRoomRejoin, wire.RoomRejoin{Sid: sidA, Token: tok}.Marshal())
+		if rj, err := wire.UnmarshalRoomJoined(tc.cl.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != wire.StatusDoa2uStagesRequired {
+			t.Fatalf("%s ROOM_REJOIN = (%+v, %v), want status 13", tc.name, rj, err)
+		}
+	}
+}
+
+// Review Focus #1: Optional room active-bout lock snapshots shared stages on ROOM_START
+// and refuses partial, mismatched-fingerprint, or empty spectators (even with a valid
+// friend invite) until ROOM_END, while allowing full superset spectators.
+func TestOptionalRoomActiveBoutLockAndPartialSpectator(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 6
+		c.Signups.PerAddrBurst = 16
+	})
+	stA := testStage("aquarium", 1, 0x10)
+	stAPrime := testStage("aquarium", 1, 0x99)
+	stB := testStage("frozen_peaks", 1, 0x20)
+	stC := testStage("new_zack_island", 1, 0x30)
+	stD := testStage("stage_d", 1, 0x40)
+
+	host := se.signIn("OPTHOST", 0x90, signOpt{})
+	guest := se.signIn("OPTGST", 0x91, signOpt{})
+	partial := se.signIn("OPTPART", 0x92, signOpt{})
+	outdated := se.signIn("OPTOUTD", 0x93, signOpt{})
+	nonImp := se.signIn("OPTNONE", 0x94, signOpt{})
+	spec := se.signIn("OPTSPEC", 0x95, signOpt{})
+
+	host.setStages([]wire.StageEntry{stA, stB, stC})
+	guest.setStages([]wire.StageEntry{stA, stB, stC})
+	partial.setStages([]wire.StageEntry{stA, stB})
+	outdated.setStages([]wire.StageEntry{stAPrime, stB, stC})
+	nonImp.setStages(nil)
+	spec.setStages([]wire.StageEntry{stA, stB, stC, stD})
+
+	sid := [8]byte{'O', 'P', 'T', 'L', 'O', 'C', 'K', 1}
+	host.create(sid)
+	// Guest joins.
+	seq := guest.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	memberStages(t, guest.next())
+	members(t, guest.next())
+	if rj, err := wire.UnmarshalRoomJoined(guest.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != seq || rj.Status != StatusOk {
+		t.Fatalf("guest join = (%+v, %v)", rj, err)
+	}
+	memberStages(t, host.next())
+	members(t, host.next())
+
+	lookup := func(cl *sclient) wire.RoomLookupResult {
+		t.Helper()
+		q := cl.send(wire.TypeRoomLookup, wire.RoomLookup{Sid: sid}.Marshal())
+		lr, err := wire.UnmarshalRoomLookupResult(cl.expect(wire.TypeRoomLookupResult).Body)
+		if err != nil || lr.Req != q {
+			t.Fatalf("ROOM_LOOKUP = (%+v, %v)", lr, err)
+		}
+		return lr
+	}
+
+	// Before ROOM_START: non-importer and partial-importer can ROOM_LOOKUP (Ok).
+	if lr := lookup(nonImp); lr.Status != wire.RoomLookupStatusOk {
+		t.Fatalf("pre-start nonImp ROOM_LOOKUP = %+v, want Ok", lr)
+	}
+	if lr := lookup(partial); lr.Status != wire.RoomLookupStatusOk {
+		t.Fatalf("pre-start partial ROOM_LOOKUP = %+v, want Ok", lr)
+	}
+
+	// Invite partial, outdated, and nonImp before ROOM_START so invites exist during lock.
+	for _, cl := range []*sclient{partial, outdated, nonImp} {
+		if _, st := se.srv.rooms.Invite(host.w.Number, "OPTHOST", cl.w.Number, sid); st != rooms.StatusDone {
+			t.Fatalf("Invite %d = %d", cl.w.Number, st)
+		}
+	}
+
+	// Host sends ROOM_START -> activeSharedStages locks to {A, B, C}.
+	seq = host.send(wire.TypeRoomStart, wire.RoomStart{Sid: sid}.Marshal())
+	if st := ack(t, host.next(), seq); st != StatusOk {
+		t.Fatalf("ROOM_START status = %d", st)
+	}
+
+	// Partial, outdated-fingerprint, and non-importer are all refused on ROOM_LOOKUP (5) and ROOM_JOIN (13).
+	for _, tc := range []struct {
+		name string
+		cl   *sclient
+	}{
+		{"partial", partial},
+		{"outdated", outdated},
+		{"non_importer", nonImp},
+	} {
+		if lr := lookup(tc.cl); lr.Status != wire.RoomLookupStatusDoa2uStagesRequired || lr.Room != nil {
+			t.Fatalf("mid-bout %s ROOM_LOOKUP = %+v, want status 5 without Room", tc.name, lr)
+		}
+		q := tc.cl.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+		if rj, err := wire.UnmarshalRoomJoined(tc.cl.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != wire.StatusDoa2uStagesRequired {
+			t.Fatalf("mid-bout %s ROOM_JOIN = (%+v, %v), want status 13", tc.name, rj, err)
+		}
+	}
+
+	// Full superset {A, B, C, D} spectator joins cleanly during active bout.
+	q := spec.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	memberStages(t, spec.next())
+	memberStages(t, spec.next())
+	members(t, spec.next())
+	if rj, err := wire.UnmarshalRoomJoined(spec.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != StatusOk {
+		t.Fatalf("mid-bout superset spec join = (%+v, %v)", rj, err)
+	}
+	memberStages(t, host.next())
+	members(t, host.next())
+	memberStages(t, guest.next())
+	members(t, guest.next())
+
+	// Host sends ROOM_END -> lock lifts -> non-importer and partial-importer join freely.
+	seq = host.send(wire.TypeRoomEnd, wire.RoomEnd{Sid: sid}.Marshal())
+	if st := ack(t, host.next(), seq); st != StatusOk {
+		t.Fatalf("ROOM_END status = %d", st)
+	}
+	if lr := lookup(nonImp); lr.Status != wire.RoomLookupStatusOk {
+		t.Fatalf("post-end nonImp ROOM_LOOKUP = %+v, want Ok", lr)
+	}
+	if lr := lookup(partial); lr.Status != wire.RoomLookupStatusOk {
+		t.Fatalf("post-end partial ROOM_LOOKUP = %+v, want Ok", lr)
+	}
+	q = nonImp.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	for i := 0; i < 3; i++ {
+		memberStages(t, nonImp.next())
+	}
+	members(t, nonImp.next())
+	if rj, err := wire.UnmarshalRoomJoined(nonImp.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != StatusOk {
+		t.Fatalf("post-end nonImp ROOM_JOIN = (%+v, %v)", rj, err)
+	}
+	for _, peer := range []*sclient{host, guest, spec} {
+		memberStages(t, peer.next())
+		members(t, peer.next())
+	}
+	q = partial.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	for i := 0; i < 4; i++ {
+		memberStages(t, partial.next())
+	}
+	members(t, partial.next())
+	if rj, err := wire.UnmarshalRoomJoined(partial.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != q || rj.Status != StatusOk {
+		t.Fatalf("post-end partial ROOM_JOIN = (%+v, %v)", rj, err)
+	}
+}
+
+func TestMatchStartExUnrankedStageValidation(t *testing.T) {
+	eng, err := promos.New(200, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Promos = eng
+		c.Rooms.Cap = 4
+	})
+	stA := testStage("frozen_peaks", 1, 0x20)
+
+	a := se.signIn("STGA", 0xA1, signOpt{})
+	b := se.signIn("STGB", 0xA2, signOpt{})
+	a.setStages([]wire.StageEntry{stA})
+	b.setStages(nil)
+
+	sid := [8]byte{'S', 'T', 'G', 'M', 'A', 'T', 'C', 'H'}
+	a.create(sid)
+	jSeq := b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	memberStages(t, b.next())
+	members(t, b.next())
+	if rj, err := wire.UnmarshalRoomJoined(b.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != jSeq || rj.Status != StatusOk {
+		t.Fatalf("B join = (%+v, %v)", rj, err)
+	}
+	memberStages(t, a.next())
+	members(t, a.next())
+
+	// 1. Refused when a room member lacks DOA2U stages (anti-spoof).
+	msStage := wire.MatchStartEx{
+		Sid: sid, MatchSeq: 1, Track: 1, Mode: matches.ModeSingle, Rounds: 2,
+		TeamA: []uint64{a.w.Xuid}, TeamB: []uint64{b.w.Xuid},
+		Flags: wire.MatchStartFlagUnrankedStage,
+	}
+	seq := a.send(wire.TypeMatchStartEx, msStage.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusInvalid {
+		t.Fatalf("MATCH_START_EX(unrankedStage) without shared stages = %d, want %d", st, StatusInvalid)
+	}
+	if got := se.log.get("match_start_refused"); got != 1 {
+		t.Fatalf("match_start_refused = %d, want 1", got)
+	}
+
+	// 2. B uploads matching stage, host sends ROOM_START -> accepted and settles GpDelta=0, KeepStreak=true, CashDelta>0.
+	b.setStages([]wire.StageEntry{stA})
+	memberStages(t, a.next())
+	seq = a.send(wire.TypeRoomStart, wire.RoomStart{Sid: sid}.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("ROOM_START = %d", st)
+	}
+	// Even if B clears stages mid-bout while activeSharedStages is locked, MATCH_START_EX(unrankedStage) remains accepted.
+	b.setStages(nil)
+	memberStages(t, a.next())
+
+	msStage.MatchSeq = 2
+	seq = a.send(wire.TypeMatchStartEx, msStage.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A MATCH_START_EX(unrankedStage) = %d, want 0", st)
+	}
+	// Sticky-OR: B sends legacy MATCH_START (70).
+	msLegacy := wire.MatchStart{
+		Sid: sid, MatchSeq: 20, Track: 1, Mode: matches.ModeSingle, Rounds: 2,
+		TeamA: []uint64{a.w.Xuid}, TeamB: []uint64{b.w.Xuid},
+	}
+	seq = b.send(wire.TypeMatchStart, msLegacy.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B legacy MATCH_START = %d, want 0", st)
+	}
+	seq = a.send(wire.TypeMatchResult, wire.MatchResult{Sid: sid, MatchSeq: 2, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, a.next(), seq)
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sid, MatchSeq: 20, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	ack(t, b.next(), seq)
+
+	settledA, err := wire.UnmarshalMatchSettled(a.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledA.Status != wire.MatchStatusSettled || settledA.GpDelta != 0 || settledA.CashDelta != 200 || settledA.NewGp != 10000 {
+		t.Fatalf("A unranked stage MATCH_SETTLED = (%+v, %v), want GpDelta=0 CashDelta=200 NewGp=10000", settledA, err)
+	}
+	settledB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
+	if err != nil || settledB.Status != wire.MatchStatusSettled || settledB.GpDelta != 0 || settledB.CashDelta != 100 || settledB.NewGp != 10000 {
+		t.Fatalf("B unranked stage MATCH_SETTLED = (%+v, %v), want GpDelta=0 CashDelta=100 NewGp=10000", settledB, err)
+	}
+	inspA, err := se.st.InspectPlayer(a.w.Number)
+	if err != nil || inspA.Gp0f != 10000 || inspA.WinStreak0f != 0 || inspA.ZackCash != 10200 {
+		t.Fatalf("store A after unranked stage = (%+v, %v)", inspA, err)
+	}
+}
+
 func hexEncode(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)

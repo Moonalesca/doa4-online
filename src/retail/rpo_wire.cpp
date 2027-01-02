@@ -1489,6 +1489,104 @@ std::optional<MatchStartEx> DecodeMatchStartEx(std::span<const uint8_t> b) {
   });
 }
 
+// ---- DOA2U stages (types 101..102) ----
+namespace {
+bool IsStageNameByte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool ValidStageName(std::string_view s) {
+  if (s.empty() || s.size() > kMaxStageName) return false;
+  for (char ch : s) {
+    if (!IsStageNameByte(static_cast<uint8_t>(ch))) return false;
+  }
+  return true;
+}
+
+void WriteStageEntries(Writer& w, const std::vector<StageEntry>& stages) {
+  if (stages.size() > kMaxStages) {
+    w.ok = false;
+    return;
+  }
+  w.u8(static_cast<uint8_t>(stages.size()));
+  for (size_t i = 0; i < stages.size(); ++i) {
+    const StageEntry& e = stages[i];
+    if (!ValidStageName(e.name) || e.stages_version == 0 || (i > 0 && stages[i - 1].name >= e.name)) {
+      w.ok = false;
+      return;
+    }
+    w.u8(static_cast<uint8_t>(e.name.size()));
+    w.b.insert(w.b.end(), e.name.begin(), e.name.end());
+    w.u32(e.stages_version);
+    w.raw(e.fingerprint);
+  }
+}
+
+std::vector<StageEntry> ReadStageEntries(Reader& r) {
+  const size_t n = r.count(0, kMaxStages);
+  if (!r.ok || n == 0) return {};
+  std::vector<StageEntry> out;
+  out.reserve(n);
+  for (size_t i = 0; i < n && r.ok; ++i) {
+    const size_t nl = r.u8();
+    if (!r.ok) return {};
+    if (nl < 1 || nl > kMaxStageName) {
+      r.fail();
+      return {};
+    }
+    const uint8_t* p = r.take(nl);
+    if (!p) return {};
+    for (size_t j = 0; j < nl; ++j) {
+      if (!IsStageNameByte(p[j])) {
+        r.fail();
+        return {};
+      }
+    }
+    std::string name(reinterpret_cast<const char*>(p), nl);
+    if (i > 0 && out[i - 1].name >= name) {
+      r.fail();
+      return {};
+    }
+    const uint32_t ver = r.u32();
+    if (!r.ok || ver == 0) {
+      r.fail();
+      return {};
+    }
+    StageEntry e;
+    e.name = std::move(name);
+    e.stages_version = ver;
+    r.fixed(&e.fingerprint);
+    if (!r.ok) return {};
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+}  // namespace
+
+Bytes Encode(const StagesSet& m) {
+  Writer w;
+  WriteStageEntries(w, m.stages);
+  return w.done();
+}
+std::optional<StagesSet> DecodeStagesSet(std::span<const uint8_t> b) {
+  return DecodeWith<StagesSet>(b, [](Reader& r, StagesSet& m) { m.stages = ReadStageEntries(r); });
+}
+
+Bytes Encode(const MemberStages& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.number);
+  WriteStageEntries(w, m.stages);
+  return w.done();
+}
+std::optional<MemberStages> DecodeMemberStages(std::span<const uint8_t> b) {
+  return DecodeWith<MemberStages>(b, [](Reader& r, MemberStages& m) {
+    r.fixed(&m.sid);
+    m.number = r.u32();
+    m.stages = ReadStageEntries(r);
+  });
+}
+
 // ---- W2 ----
 Bytes Encode(const Hello0& m) {
   Writer w;

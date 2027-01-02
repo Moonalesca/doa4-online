@@ -293,7 +293,8 @@ void RestoreRollbackSnapshot(
 }
 
 bool HasFightPadInput(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
-  if (buttons != 0u) return true;
+  constexpr uint16_t kGuideBit = 0x0400u;
+  if ((buttons & ~kGuideBit) != 0u) return true;
   if (lt > kPadTriggerThreshold || rt > kPadTriggerThreshold) return true;
   const auto over = [](int16_t v) { return std::abs(int(v)) > int(kPadStickDeadzone); };
   return over(lx) || over(ly) || over(rx) || over(ry);
@@ -628,8 +629,9 @@ ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, Cha
   return l;
 }
 
-bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight) {
-  return in_room && !in_lobby_scene && is_fighter && !in_active_fight;
+bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight,
+                               bool in_ready_screen) {
+  return in_room && !in_active_fight && ((!in_lobby_scene && is_fighter) || in_ready_screen);
 }
 
 bool CanSubmitNativeChat(bool has_outgoing, uint32_t pending_flag, uint32_t verify_op_ptr) {

@@ -47,6 +47,7 @@ void OnSwapReturn() {}
 
 #include "doa4_sdk.h"
 #include "net/np_spsc.h"
+#include "render/doa4_native_driver.h"
 // The main loop's flow (g_main_fiber) as the calling thread's current one. The rollback exe (T13, design 6.7) runs every
 // guest fiber as a flow of rb_fiber.h on the thread's one Win32 fiber (GetCurrentFiber() is then the same handle on
 // every flow), so the flow tells them apart there. DOA4_ROLLBACK is the rollback target's compile definition
@@ -107,7 +108,16 @@ void WriterLoop() {
   auto pass = [&](bool flush) {
     Frame f;
     while (g_ring.Pop(&f)) joiner.AddFrame(f);
-    if (auto* xenos = XenosControl()) {
+    if (auto* native = doa4::native_render::ActiveNativeDriver()) {
+      for (;;) {
+        const uint32_t n = native->DrainLagMarks(marks.data(), uint32_t(marks.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+          joiner.AddPresent(PresentFromMark(marks[i], g_frequency));
+        }
+        presents += n;
+        if (n < marks.size()) break;
+      }
+    } else if (auto* xenos = XenosControl()) {
       for (;;) {
         const uint32_t n = xenos->DrainLagMarks(marks.data(), uint32_t(marks.size()));
         for (uint32_t i = 0; i < n; ++i) {
@@ -134,8 +144,10 @@ void WriterLoop() {
     Sleep(50);
   }
   pass(true);
-  auto* xenos = XenosControl();
-  const uint64_t dropped = xenos ? xenos->LagMarksDropped() : 0;
+  auto* native = doa4::native_render::ActiveNativeDriver();
+  auto* xenos = native ? nullptr : XenosControl();
+  const uint64_t dropped = native ? native->LagMarksDropped()
+                                  : (xenos ? xenos->LagMarksDropped() : 0);
   REXLOG_INFO("[doa4][LAG] lagtrace off: {} rows ({} joined to a present), {} presents, {} present marks dropped, "
               "{} frames dropped",
               rows, joined, presents, dropped, g_ring_dropped.load());
@@ -160,7 +172,11 @@ void Start(const std::filesystem::path& default_dir) {
   const std::string header = CsvHeader() + "\n";
   std::fwrite(header.data(), 1, header.size(), g_csv);
   std::fflush(g_csv);
-  if (auto* xenos = XenosControl()) xenos->SetLagMarksEnabled(true);
+  if (auto* native = doa4::native_render::ActiveNativeDriver()) {
+    native->SetLagMarksEnabled(true);
+  } else if (auto* xenos = XenosControl()) {
+    xenos->SetLagMarksEnabled(true);
+  }
   g_on = true;
   g_writer = std::thread(WriterLoop);
   REXLOG_INFO("[doa4][LAG] lagtrace on: {} (QPC frequency {} Hz)", path.string(), g_frequency);
@@ -170,7 +186,11 @@ void Stop() {
   if (!g_on || !g_writer.joinable()) return;
   g_stop.store(true, std::memory_order_release);
   g_writer.join();
-  if (auto* xenos = XenosControl()) xenos->SetLagMarksEnabled(false);
+  if (auto* native = doa4::native_render::ActiveNativeDriver()) {
+    native->SetLagMarksEnabled(false);
+  } else if (auto* xenos = XenosControl()) {
+    xenos->SetLagMarksEnabled(false);
+  }
   std::fclose(g_csv);
   g_csv = nullptr;
 }
@@ -251,8 +271,12 @@ void OnSwapReturn() {
   // ordinal. It does not happen in DOA4: the only callers of sub_8275AEE0 are the main loop's present (sub_82765AE0) and the
   // D3D kick thread, which is its own host thread (np_core.h, the keep-alive notes). In the Task 7 matrix every main-loop
   // frame got a new, increasing ordinal and 99.97-100% of them joined a present of that ordinal.
-  auto* xenos = XenosControl();
-  const uint32_t index = xenos ? xenos->LastGuestSwap(&qpc) : 0;
+  uint32_t index = 0;
+  if (auto* native = doa4::native_render::ActiveNativeDriver()) {
+    index = native->GetLastGuestSwap(&qpc);
+  } else if (auto* xenos = XenosControl()) {
+    index = xenos->LastGuestSwap(&qpc);
+  }
   if (index != 0 && index != g_last_swap_index) {  // this call reached VdSwap
     g_last_swap_index = index;
     g_frame.guest_swap_index = index;

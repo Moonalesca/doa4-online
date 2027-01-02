@@ -692,3 +692,56 @@ func TestDropPlayerActiveHostDoesNotFanOutPresence(t *testing.T) {
 		t.Fatalf("watcherOfHost presence after joiner drop = %+v, want host filled_pub=1 filled_priv=0", pe)
 	}
 }
+
+func TestRoomLookupDoa2uStagesRequired(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+	})
+	host := se.signIn("HOSTSTG", 60, signOpt{})
+	friend := se.signIn("FRNDSTG", 61, signOpt{})
+	syncFriends(t, host)
+	syncFriends(t, friend)
+	makeFriendsSynced(t, host, friend)
+
+	var fpA, fpB [32]byte
+	fpA[0] = 0xAA
+	fpB[0] = 0xBB
+	stA := wire.StageEntry{Name: "aquarium", StagesVersion: 1, Fingerprint: fpA}
+	stB := wire.StageEntry{Name: "frozen_peaks", StagesVersion: 1, Fingerprint: fpB}
+
+	if st := host.setStages([]wire.StageEntry{stA, stB}); st != StatusOk {
+		t.Fatalf("host STAGES_SET status %d", st)
+	}
+	if st := friend.setStages([]wire.StageEntry{stA}); st != StatusOk {
+		t.Fatalf("friend STAGES_SET status %d", st)
+	}
+
+	sid := [8]byte{'D', '2', 'U', 'L', 'O', 'O', 'K', 1}
+	seq := host.send(wire.TypeRoomCreate, wire.RoomCreate{
+		Sid: sid, PublicSlots: 2, PrivateSlots: 2,
+		Record: encodeTestRecord(t, map[string]string{"rpo_doa2u_stages": "1"}),
+	}.Marshal())
+	members(t, host.next())
+	if rc, err := wire.UnmarshalRoomCreated(host.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != StatusOk {
+		t.Fatalf("ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+	_ = readPresencePush(t, friend)
+
+	// Host invites friend into the DOA2U-required room.
+	invSeq := host.send(wire.TypeFriendInvite, wire.FriendInvite{Sid: sid, TargetNumber: friend.w.Number}.Marshal())
+	if invRes, err := wire.UnmarshalFriendInviteResult(host.expect(wire.TypeFriendInviteResult).Body); err != nil || invRes.Req != invSeq || invRes.Status != wire.FriendInviteStatusOk {
+		t.Fatalf("FRIEND_INVITE_RESULT = (%+v, %v)", invRes, err)
+	}
+	_ = readInvitePush(t, friend)
+	_ = readPresencePush(t, friend)
+
+	// Even with a valid friend invite, missing frozen_peaks refuses ROOM_LOOKUP with status 5 and no Room entry.
+	lSeq := friend.send(wire.TypeRoomLookup, wire.RoomLookup{Sid: sid}.Marshal())
+	lr, err := wire.UnmarshalRoomLookupResult(friend.expect(wire.TypeRoomLookupResult).Body)
+	if err != nil || lr.Req != lSeq || lr.Status != wire.RoomLookupStatusDoa2uStagesRequired {
+		t.Fatalf("ROOM_LOOKUP = (%+v, %v), want status %d", lr, err, wire.RoomLookupStatusDoa2uStagesRequired)
+	}
+	if lr.Room != nil || lr.Flags&wire.LookupFlagHasRoom != 0 {
+		t.Fatalf("ROOM_LOOKUP refused must omit Room entry: %+v", lr)
+	}
+}

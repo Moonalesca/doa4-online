@@ -157,7 +157,7 @@ void DefaultsAreThePlans() {
   CHECK(d.reconnect_ms[0] == 1000 && d.reconnect_ms[1] == 2000 && d.reconnect_ms[2] == 4000 &&
         d.reconnect_ms[3] == 8000);
   CHECK(d.recv_idle_ms == 60000);  // WIRE.md W4: TCP idle 60 s
-  CHECK(kBuildId == "m1-dev5");
+  CHECK(kBuildId == "m1-dev6");
   CHECK(kBuildId.size() <= 32);  // WIRE.md W1: str32
   CHECK(kServerHost.empty());
   CHECK(kServerKey == crypto::Key32{});
@@ -166,6 +166,7 @@ void DefaultsAreThePlans() {
   CHECK(Client::kMaxTickets == 64);
   CHECK(Client::kMaxPushes == 16);
   CHECK(Client::kMaxCatalogPushes == 64);
+  CHECK(Client::kMaxStagesPushes == 64);
 }
 
 // Wrong versions: no cut, a cut at 119/121, a range check that drops 0x20 or 0x7E, or keeps 0x7F / high bytes.
@@ -228,8 +229,8 @@ void GoodSignIn() {
   CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 1 && p.fake.count_type(wire::kTypeEconomyGet) == 1; },
                 1500));
   auto got = p.fake.received();
-  CHECK(got.size() == 4);
-  if (got.size() >= 4) {
+  CHECK(got.size() == 5);
+  if (got.size() >= 5) {
     CHECK(got[0].type == wire::kTypeHello && got[0].seq == 1);
     auto h = wire::DecodeHello(got[0].body);
     CHECK(h.has_value() && h->proto == 3 && h->build_id == "m1-test");
@@ -239,8 +240,9 @@ void GoodSignIn() {
     CHECK((s.has_value() && s->fp == std::array<uint8_t, 32>{}));
     CHECK(s.has_value() && s->name == "KASUMI");
     CHECK(s.has_value() && s->pubkey == crypto::Ed25519Public(TestId().seed));
-    CHECK(got[2].type == wire::kTypePromoList && got[2].seq == 3 && got[2].body.empty());
-    CHECK(got[3].type == wire::kTypeEconomyGet && got[3].seq == 4 && got[3].body.empty());
+    CHECK(got[2].type == wire::kTypeStagesSet && got[2].seq == 3 && got[2].body == std::vector<uint8_t>{0x00});
+    CHECK(got[3].type == wire::kTypePromoList && got[3].seq == 4 && got[3].body.empty());
+    CHECK(got[4].type == wire::kTypeEconomyGet && got[4].seq == 5 && got[4].body.empty());
   }
   p.client.Stop();
 }
@@ -415,7 +417,7 @@ void SubmitAndTake() {
   CHECK(ty == wire::kTypeRoomList);
   Received req = LastOf(p.fake, wire::kTypeRoomSearch);
   auto list = wire::DecodeRoomList(body);
-  CHECK(list.has_value() && req.seq == 5 && list->req == req.seq);
+  CHECK(list.has_value() && req.seq == 6 && list->req == req.seq);
   CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
   CHECK(p.client.Ready(t));  // a taken ticket is unknown: Take would give kFailed
   CHECK(p.client.Take(987654u, &ty, &body) == Client::Poll::kFailed);
@@ -606,7 +608,7 @@ void KeepAlivePing() {
   Sleep(150);
   CHECK(p.fake.count_type(wire::kTypePing) == 1);
   Received ping = LastOf(p.fake, wire::kTypePing);
-  CHECK(ping.seq == 5 && ping.body.empty());
+  CHECK(ping.seq == 6 && ping.body.empty());
   CHECK(WaitFor([&] { return p.client.counters().pongs_received == 1; }, 1000));
   CHECK(p.client.counters().pings_sent >= 1);
   CHECK(p.client.counters().late_replies == 0);
@@ -617,12 +619,12 @@ void KeepAlivePing() {
 void ServerPingAnswered() {
   Pair p;
   CHECK(p.Up());
-  CHECK(WaitFor([&] { return p.fake.last_seq_sent() >= 4; }, 1500));  // PROMOS + ECONOMY_STATE replies
+  CHECK(WaitFor([&] { return p.fake.last_seq_sent() >= 5; }, 1500));  // ACK(STAGES_SET) + PROMOS + ECONOMY_STATE replies
   p.fake.SendFrame(wire::kTypePing, {});
   CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePong) == 1; }, 1500));
   Received pong = LastOf(p.fake, wire::kTypePong);
   auto d = wire::DecodePong(pong.body);
-  CHECK(d.has_value() && d->req == 5);  // server frame 5 (WELCOME=2, PROMOS=3, ECONOMY_STATE=4)
+  CHECK(d.has_value() && d->req == 6);  // server frame 6 (WELCOME=2, ACK=3, PROMOS=4, ECONOMY_STATE=5)
   CHECK(p.client.counters().pongs_sent == 1);
   CHECK(p.client.link() == Client::Link::kUp);
 }
@@ -925,7 +927,7 @@ void BadBodiesNeverSent() {
   CHECK(e != 0 && p.client.Ready(e) && p.client.Take(e, &ty, &body) == Client::Poll::kFailed);
   CHECK(p.client.counters().encode_failures == 6);
   Sleep(200);
-  CHECK(p.fake.received().size() == 4);  // HELLO, SIGNIN, auto PROMO_LIST, and auto ECONOMY_GET only
+  CHECK(p.fake.received().size() == 5);  // HELLO, SIGNIN, auto STAGES_SET, auto PROMO_LIST, and auto ECONOMY_GET only
   CHECK(p.client.link() == Client::Link::kUp);
   CHECK(p.client.counters().losses == 0);
   uint32_t ok = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
@@ -1057,7 +1059,7 @@ void OldTicketKeepsNewSeq() {
     uint32_t t1 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
     CHECK(WaitFor([&] { return p.client.Ready(t1); }, 1500));  // replied, not taken
     auto tr = Clock::now();
-    CHECK(LastOf(p.fake, wire::kTypeRoomSearch).seq == 5);
+    CHECK(LastOf(p.fake, wire::kTypeRoomSearch).seq == 6);
     p.fake.set_handler(Never);
     p.fake.CloseConn();
     CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
@@ -1066,7 +1068,7 @@ void OldTicketKeepsNewSeq() {
     uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());  // the new connection's first request
     CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 2; }, 1000));
     Received q = LastOf(p.fake, wire::kTypeRoomSearch);
-    CHECK(q.conn == 2 && q.seq == 5);  // precondition: the same seq as t1's
+    CHECK(q.conn == 2 && q.seq == 6);  // precondition: the same seq as t1's
     uint8_t ty = 0;
     std::vector<uint8_t> body;
     if (via_take) {
@@ -1076,7 +1078,7 @@ void OldTicketKeepsNewSeq() {
       p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));  // the sweep: t1 is dropped now
       CHECK(p.client.counters().tickets_expired == 1);
     }
-    p.fake.SendFrame(wire::kTypeRoomList, wire::Encode(wire::RoomList{5, {}}));
+    p.fake.SendFrame(wire::kTypeRoomList, wire::Encode(wire::RoomList{6, {}}));
     CHECK(WaitFor([&] { return p.client.Ready(t2); }, 1500));
     CHECK(p.client.Take(t2, &ty, &body) == Client::Poll::kReply);
     CHECK(p.client.counters().late_replies == 0);
@@ -1789,15 +1791,16 @@ void CatalogInitialAndReconnect() {
   CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 1; }, 1500));
   {
     const auto got = p.fake.received();
-    CHECK(got.size() >= 6);
-    if (got.size() >= 6) {
+    CHECK(got.size() >= 7);
+    if (got.size() >= 7) {
       CHECK(got[0].type == wire::kTypeHello && got[1].type == wire::kTypeSignin);
       CHECK(got[2].type == wire::kTypeCatalogSet && got[2].seq == 3 && got[2].conn == 1);
       auto decoded = wire::DecodeCatalogSet(got[2].body);
       CHECK(decoded.has_value() && decoded->catalog == cat);
-      CHECK(got[3].type == wire::kTypePromoList && got[3].seq == 4);
-      CHECK(got[4].type == wire::kTypeEconomyGet && got[4].seq == 5);
-      CHECK(got[5].type == wire::kTypeRoomSearch && got[5].seq == 6);
+      CHECK(got[3].type == wire::kTypeStagesSet && got[3].seq == 4 && got[3].conn == 1);
+      CHECK(got[4].type == wire::kTypePromoList && got[4].seq == 5);
+      CHECK(got[5].type == wire::kTypeEconomyGet && got[5].seq == 6);
+      CHECK(got[6].type == wire::kTypeRoomSearch && got[6].seq == 7);
     }
   }
   CHECK(WaitFor([&] { return p.client.counters().post_replies >= 1; }, 1500));
@@ -2145,7 +2148,7 @@ void EconomyAutoFetchAndPush() {
   CHECK(p.fake.count_type(wire::kTypeEconomyGet) == 1);
   {
     std::lock_guard<std::mutex> l(emu);
-    CHECK(seen[0].req == 4 && seen[0].zack_cash == 77777 && seen[0].gp_0e == 1200 && seen[0].gp_0f == 3400 &&
+    CHECK(seen[0].req == 5 && seen[0].zack_cash == 77777 && seen[0].gp_0e == 1200 && seen[0].gp_0f == 3400 &&
           seen[0].reset_epoch == 4);
   }
   CHECK(WaitFor([&] { return p.client.counters().post_replies >= 1; }, 1500));
@@ -2870,6 +2873,154 @@ void FriendsRequestsAndUnsolicitedPushes() {
   p_unset.client.Stop();
 }
 
+wire::StageEntry MakeStage(std::string name, uint32_t ver, uint8_t fp_byte) {
+  wire::StageEntry e;
+  e.name = std::move(name);
+  e.stages_version = ver;
+  e.fingerprint.fill(fp_byte);
+  return e;
+}
+
+void StagesInitialAndReconnect() {
+  // 1. Empty initial_stages MUST still auto-send STAGES_SET(count=0) on initial sign-in and every reconnect.
+  {
+    Pair p;
+    CHECK(p.Up());
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 1; }, 1500));
+    {
+      const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+      CHECK(sets.size() == 1 && sets[0].conn == 1 && sets[0].seq == 3);
+      auto d = wire::DecodeStagesSet(sets[0].body);
+      CHECK(d.has_value() && d->stages.empty());
+    }
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 2; }, 1500));
+    {
+      const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+      CHECK(sets.size() == 2 && sets[1].conn == 2 && sets[1].seq == 3);
+      auto d = wire::DecodeStagesSet(sets[1].body);
+      CHECK(d.has_value() && d->stages.empty());
+    }
+    p.client.Stop();
+  }
+  // 2. Non-empty initial_stages auto-sends immediately after WELCOME on initial sign-in and reconnect.
+  {
+    const std::vector<wire::StageEntry> initial = {
+        MakeStage("aquarium", 1, 0x11),
+        MakeStage("frozen_peaks", 2, 0x22),
+    };
+    Pair p;
+    CHECK(p.Up([&](ClientConfig* c) { c->initial_stages = initial; }));
+    uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+    CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 1; }, 1500));
+    {
+      const auto got = p.fake.received();
+      CHECK(got.size() >= 6);
+      if (got.size() >= 6) {
+        CHECK(got[2].type == wire::kTypeStagesSet && got[2].seq == 3 && got[2].conn == 1);
+        auto d = wire::DecodeStagesSet(got[2].body);
+        CHECK(d.has_value() && d->stages == initial);
+      }
+    }
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 2; }, 1500));
+    {
+      const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+      auto d = sets.size() >= 2 ? wire::DecodeStagesSet(sets[1].body) : std::nullopt;
+      CHECK(d.has_value() && d->stages == initial && sets[1].conn == 2 && sets[1].seq == 3);
+    }
+    p.client.Stop();
+  }
+}
+
+void StagesSetLocalLiveAndBounds() {
+  const std::vector<wire::StageEntry> s1 = {MakeStage("frozen_peaks", 1, 0xAA)};
+  const std::vector<wire::StageEntry> s2 = {MakeStage("aquarium", 1, 0xBB), MakeStage("new_zack_island", 1, 0xCC)};
+  Pair p;
+  CHECK(p.Up());
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 1; }, 1500));  // initial empty sync
+  p.client.SetLocalStages(s1);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 2; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+    auto d = sets.size() >= 2 ? wire::DecodeStagesSet(sets[1].body) : std::nullopt;
+    CHECK(d.has_value() && d->stages == s1);
+  }
+  // Oversized (> 32) list increments encode_failures without mutating stored stages.
+  std::vector<wire::StageEntry> too_many;
+  for (uint32_t i = 0; i < wire::kMaxStages + 1; ++i) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "s%02u", i);
+    too_many.push_back(MakeStage(name, 1, uint8_t(i + 1)));
+  }
+  const uint32_t ef0 = p.client.counters().encode_failures;
+  p.client.SetLocalStages(too_many);
+  CHECK(p.client.counters().encode_failures == ef0 + 1);
+  // Unsorted list also fails validation without mutating stored stages.
+  p.client.SetLocalStages({MakeStage("new_zack_island", 1, 1), MakeStage("aquarium", 1, 2)});
+  CHECK(p.client.counters().encode_failures == ef0 + 2);
+  Sleep(100);
+  CHECK(p.fake.count_type(wire::kTypeStagesSet) == 2);
+  // Reconnect sends s1 (proving invalid calls did not mutate stored stages).
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 3; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+    auto d = sets.size() >= 3 ? wire::DecodeStagesSet(sets[2].body) : std::nullopt;
+    CHECK(d.has_value() && d->stages == s1 && sets[2].conn == 2);
+  }
+  p.client.SetLocalStages(s2);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 4; }, 1500));
+  p.client.SetLocalStages({});
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStagesSet) == 5; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeStagesSet);
+    auto d3 = sets.size() >= 4 ? wire::DecodeStagesSet(sets[3].body) : std::nullopt;
+    auto d4 = sets.size() >= 5 ? wire::DecodeStagesSet(sets[4].body) : std::nullopt;
+    CHECK(d3.has_value() && d3->stages == s2);
+    CHECK(d4.has_value() && d4->stages.empty());
+  }
+  p.client.Stop();
+}
+
+void StagesPushesBounded64() {
+  Pair p;
+  CHECK(p.Up());
+  wire::MemberStages ms;
+  ms.sid = SidOf(0x80);
+  ms.number = 42;
+  ms.stages = {MakeStage("frozen_peaks", 1, 0x77)};
+  p.fake.PushMemberStages(ms);
+  wire::MemberStages got;
+  CHECK(WaitFor([&] { return p.client.TakeMemberStages(&got); }, 1500));
+  CHECK(got == ms);
+  CHECK(!p.client.TakeMemberStages(&got));
+  for (uint32_t i = 1; i <= 65; ++i) {
+    wire::MemberStages push;
+    push.sid = SidOf(0x81);
+    push.number = i;
+    push.stages = {MakeStage("aquarium", 1, uint8_t(i))};
+    p.fake.PushMemberStages(push);
+  }
+  CHECK(WaitFor([&] { return p.client.counters().push_drops == 1; }, 1500));
+  uint32_t n = 0, first = 0, last = 0;
+  while (p.client.TakeMemberStages(&got)) {
+    if (n == 0) first = got.number;
+    last = got.number;
+    ++n;
+  }
+  CHECK(n == 64 && first == 2 && last == 65);
+  // Malformed MEMBER_STAGES closes connection as a loss.
+  p.fake.SendFrame(wire::kTypeMemberStages, {0x01, 0x02});
+  CHECK(WaitFor([&] { return p.client.counters().losses == 1; }, 1500));
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2948,6 +3099,9 @@ int main() {
   RoomClaimSubmitAndBadBody();
   FriendsSyncSentOnSigninAndReconnect();
   FriendsRequestsAndUnsolicitedPushes();
+  StagesInitialAndReconnect();
+  StagesSetLocalLiveAndBounds();
+  StagesPushesBounded64();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

@@ -34,6 +34,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 #include "../net/np_rules.h"
 
@@ -57,6 +58,12 @@ class SendCap {
 inline constexpr uint32_t kDirectCapPerMember = 4;  // per member, window 1000 ms
 inline constexpr uint32_t kDirectCapTotal = 32;     // all members together, window 1000 ms (the carrier's)
 inline constexpr uint32_t kDirectCapWindowMs = 1000;
+// Keep a member on RELAY instead of switching to DIRECT when both paths have fresh median RTTs and DIRECT is at least
+// this much slower than RELAY (avoids forcing suboptimal direct routes that add 15-30 ms of extra ping).
+inline constexpr uint32_t kDirectWorseThanRelayMarginMs = 15;
+
+// True when switching to DIRECT is acceptable given the current fresh median RTTs on both paths.
+bool ShouldPreferDirectOverRelay(std::optional<uint32_t> direct_rtt_ms, std::optional<uint32_t> relay_rtt_ms);
 
 class PathState {  // one per room member; the carrier calls it under its own mutex
  public:
@@ -70,7 +77,9 @@ class PathState {  // one per room member; the carrier calls it under its own mu
   static constexpr uint32_t kSilenceMs = 1500;       // fall back when now - last >= 1500
 
   void OnIntroduced(const np::rules::Endpoint& ep, bool usable, uint32_t now_ms);
-  void OnDirectAnswer(uint32_t now_ms);   // a chan 2 answer received as DIRECT to a probe we sent as DIRECT (F4)
+  // A chan 2 answer received as DIRECT to a probe we sent as DIRECT (F4). When allow_switch is false while on kRelay
+  // (e.g. direct median RTT is significantly worse than relay), records the answer without promoting to kDirect.
+  void OnDirectAnswer(uint32_t now_ms, bool allow_switch = true);
   void OnDirectTraffic(uint32_t now_ms);  // a valid kChanGame packet received DIRECT: refreshes liveness on kDirect only
   void OnTick(uint32_t now_ms);           // applies the silence fall-back
   Path Current() const;

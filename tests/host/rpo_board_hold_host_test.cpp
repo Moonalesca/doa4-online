@@ -286,9 +286,8 @@ std::vector<View> One(uint32_t view) { return {View{view, {1, 2}}}; }
 // under test, 0x12 (vote totals) or 0x16 (no board screen) let in, rows < 10, type 3 let in, two specs let in.
 void AllowList() {
   g_test = "AllowList";
-  constexpr std::array<uint32_t, 29> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
-                                               0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1B,
-                                               0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30, 0x31, 0x32, 0x33};
+  constexpr std::array<uint32_t, 24> kViews = {0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x0F, 0x10,
+                                               0x11, 0x12, 0x13, 0x14, 0x15, 0x1C, 0x1D, 0x21, 0x22, 0x31, 0x32, 0x33};
   CHECK(bh::kBoardViews == kViews);
   for (const uint32_t v : kViews) {
     if (!bh::InAllowList(Req(1, 10, 1), One(v))) std::printf("  view 0x%X refused\n", v);
@@ -296,7 +295,10 @@ void AllowList() {
   }
   CHECK(bh::InAllowList(Req(0, 10, 1), One(0x0F)) && bh::InAllowList(Req(2, 10, 1), One(0x0F)));
   CHECK(bh::InAllowList(Req(0, 1, 1), One(0x0F)));
-  for (const uint32_t v : {0x0Bu, 0x0Eu, 0x16u, 0x1Au, 0x1Eu, 0x23u}) CHECK(!bh::InAllowList(Req(1, 10, 1), One(v)));
+  // Easy views (0x03, 0x07, 0x1B, 0x20, 0x30) are strictly local-only and never held on the online board path.
+  for (const uint32_t v : {0x03u, 0x07u, 0x0Bu, 0x0Eu, 0x16u, 0x1Au, 0x1Bu, 0x1Eu, 0x20u, 0x23u, 0x30u}) {
+    CHECK(!bh::InAllowList(Req(1, 10, 1), One(v)));
+  }
   CHECK(!bh::InAllowList(Req(1, 11, 1), One(0x0F)));
   CHECK(!bh::InAllowList(Req(3, 10, 1), One(0x0F)));
   CHECK(!bh::InAllowList(Req(1, 10, 2), {View{0x0F, {1}}, View{0x04, {1}}}));

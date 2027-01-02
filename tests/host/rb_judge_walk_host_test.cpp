@@ -11,6 +11,7 @@
 // separates; rows a do-nothing stub already passes are named GUARD-on-stub with the mutant that turns them red.
 // Prints "PASSED: N checks, 0 failures" (or FAILED) as its last line.
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -18,6 +19,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include "../../src/rollback/rb_judge_walk_win.h"
 
@@ -59,14 +68,18 @@ uint8_t* JumpPtr(uint32_t key) {
   if (key == 12) return g_other;
   return key < 16 ? Page(key) : nullptr;
 }
-// A jump inside the same VirtualQuery region (key 12 -> page 14 of 9-15, as two heaps' keys inside one save-view
+uint8_t* NullPtr(uint32_t) { return nullptr; }
+uint8_t* AddrPtr(uint32_t a) { return LinearPtr(a >> 12); }
+uint8_t* AddrJumpPtr(uint32_t a) { return JumpPtr(a >> 12); }
+
+#if defined(_WIN32)
+// A jump inside the same region (key 12 -> page 14 of 9-15, as two heaps' keys inside one save-view
 // region would): only the linearity test stops the run there (the second reservation may lie above the region's
 // end, where the region edge alone would stop it: the mutant round showed the first jump row passing without it).
 uint8_t* JumpInRegionPtr(uint32_t key) {
   if (key == 12) return Page(14);
   return key < 16 ? Page(key) : nullptr;
 }
-uint8_t* NullPtr(uint32_t) { return nullptr; }
 
 bool Commit(uint32_t first, uint32_t count, DWORD protect) {
   return VirtualAlloc(Page(first), count * kPage, MEM_COMMIT, protect) != nullptr;
@@ -252,9 +265,6 @@ void TestCommittedKeys() {
   Check("fixture: page 8 still guarded after CommittedKeys", Guarded8());
 }
 
-uint8_t* AddrPtr(uint32_t a) { return LinearPtr(a >> 12); }
-uint8_t* AddrJumpPtr(uint32_t a) { return JumpPtr(a >> 12); }
-
 void TestRangeCommitted() {
   Group("RangeCommitted (the driver's per-frame check: equal to PageCommitted page by page)");
   struct Row {
@@ -321,6 +331,43 @@ void TestRangeCommitted() {
   Check("range: a page closed after it was read: false", !RangeCommitted(ptr, 0, kPages << 12));
   Check("range: the pages before it: true", RangeCommitted(ptr, 0, 40 << 12));
   Check("range: the pages after it: true", RangeCommitted(ptr, 41 << 12, (kPages - 41) << 12));
+
+  // Batched RangesCommitted over multiple disjoint ranges.
+  Check("ranges: empty count=0 true", RangesCommitted(&AddrPtr, nullptr, 0));
+  {
+    const CommittedRange good[] = {{0u << 12, 4u << 12}, {6u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    Check("ranges: disjoint committed ranges (0..3, 6, 9..15) true", RangesCommitted(&AddrPtr, good, 3));
+  }
+  {
+    const CommittedRange bad_reserved[] = {{0u << 12, 4u << 12}, {4u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    Check("ranges: includes reserved page 4 -> false", !RangesCommitted(&AddrPtr, bad_reserved, 3));
+  }
+  {
+    const CommittedRange bad_noaccess[] = {{0u << 12, 2u << 12}, {7u << 12, 1u << 12}};
+    Check("ranges: includes NOACCESS page 7 -> false", !RangesCommitted(&AddrPtr, bad_noaccess, 2));
+  }
+  {
+    const CommittedRange bad_guard[] = {{0u << 12, 2u << 12}, {8u << 12, 1u << 12}};
+    Check("ranges: includes GUARD page 8 -> false", !RangesCommitted(&AddrPtr, bad_guard, 2));
+    Check("fixture: page 8 still guarded after RangesCommitted", Guarded8());
+  }
+  {
+    const CommittedRange bad_zero[] = {{0u << 12, 1u << 12}, {1u << 12, 0u}};
+    Check("ranges: zero-size entry -> false", !RangesCommitted(&AddrPtr, bad_zero, 2));
+  }
+  {
+    const CommittedRange bad_overflow[] = {{0u << 12, 1u << 12}, {0xFFFFFFFCu, 8u}};
+    Check("ranges: past 4 GB entry -> false", !RangesCommitted([](uint32_t) { return Page(0); }, bad_overflow, 2));
+  }
+  {
+    // Two disjoint slices of the save view around closed page 40: both before and after -> true, 0 slow queries.
+    const CommittedRange split_ok[] = {{0u << 12, 40u << 12}, {41u << 12, (kPages - 41u) << 12}};
+    slow = 99;
+    Check("ranges: save view before+after closed page 40 -> true", RangesCommitted(ptr, split_ok, 2, &slow));
+    CheckEq("ranges: touched save view ranges -> 0 slow queries", slow, 0u);
+    const CommittedRange split_bad[] = {{0u << 12, 40u << 12}, {40u << 12, 2u << 12}};
+    Check("ranges: save view touching closed page 40 -> false", !RangesCommitted(ptr, split_bad, 2));
+  }
 }
 
 void TestReadOnlySum() {
@@ -358,6 +405,7 @@ void TestReadOnlySum() {
   CheckEq("ro-sum16: every (a, n) over the 16-page fixture equals the per-page sum (not the guard)", bad, size_t(0));
   Check("fixture: page 8 still guarded after the sums", Guarded8());
 }
+#endif  // defined(_WIN32)
 
 // The oracle: T16 fix 1's per-page loop (rb_judge_glue.cpp InvalidateGpuCounted at 2b3b4a8), copied, the queries
 // replaced by the view offsets they were made at.
@@ -408,6 +456,7 @@ void TestGuestViewRuns() {
   CheckEq("gvr: E0's offset at pa = 0x1000 with off 0 is 0xE0000000", out[2].offset, uint64_t(0xE0000000u));
 }
 
+#if defined(_WIN32)
 // The test's own handler around GuardedCopy over the guard page: 1 = the guard violation reached it (right), 2 =
 // GuardedCopy returned true, 3 = it returned false (it caught the guard violation: "catch every exception").
 int GuardCopyOuter(uint8_t* dst) {
@@ -433,6 +482,7 @@ void TestGuardedCopy() {
           "exception; mutant catch_all)",
           GuardCopyOuter(buf), 1);
 }
+#endif  // defined(_WIN32)
 
 void TestSwitches() {
   Group("ParseJudgeSwitches (Z31)");
@@ -494,9 +544,256 @@ void TestSwitches() {
   }
 }
 
+#if defined(__linux__)
+// Interpose glibc's process_vm_readv to count real kernel syscalls, observe batch sizes, and exercise
+// EPERM / ENOSYS / EINTR fallback paths without adding test hooks to production code.
+struct PvmStats {
+  size_t calls = 0;
+  size_t max_riov = 0;
+  size_t total_riov = 0;
+  int force_errno = 0;
+  int fail_once_errno = 0;
+};
+PvmStats g_pvm{};
+
+void ResetPvmStats() { g_pvm = PvmStats{}; }
+#endif  // defined(__linux__)
+
 }  // namespace
 
+#if defined(__linux__)
+extern "C" ssize_t process_vm_readv(pid_t pid, const struct iovec* local_iov, unsigned long liovcnt,
+                                    const struct iovec* remote_iov, unsigned long riovcnt, unsigned long flags) {
+  ++g_pvm.calls;
+  if (riovcnt > g_pvm.max_riov) g_pvm.max_riov = riovcnt;
+  g_pvm.total_riov += riovcnt;
+  if (g_pvm.fail_once_errno != 0) {
+    const int err = g_pvm.fail_once_errno;
+    g_pvm.fail_once_errno = 0;
+    errno = err;
+    return -1;
+  }
+  if (g_pvm.force_errno != 0) {
+    errno = g_pvm.force_errno;
+    return -1;
+  }
+  return syscall(SYS_process_vm_readv, pid, local_iov, liovcnt, remote_iov, riovcnt, flags);
+}
+
+namespace {
+
+bool BuildLinuxFixture() {
+  // 16-page layout mirroring the Windows fixture:
+  //   0-3: PROT_READ | PROT_WRITE (touched)
+  //   4-5: PROT_NONE (reserved/decommitted)
+  //   6:   PROT_READ (read-only)
+  //   7:   munmap'd hole (unmapped)
+  //   8:   PROT_NONE
+  //   9-15: PROT_READ | PROT_WRITE
+  void* res = mmap(nullptr, 16 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* other = mmap(nullptr, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (res == MAP_FAILED || other == MAP_FAILED) return false;
+  g_res = static_cast<uint8_t*>(res);
+  g_other = static_cast<uint8_t*>(other);
+  for (size_t i = 0; i < 4 * kPage; ++i) g_res[i] = uint8_t(i * 7 + 3);
+  g_res[6 * kPage] = 0x5A;
+  g_res[9 * kPage] = 0xA5;
+  g_other[0] = 0x33;
+  return mprotect(Page(4), 2 * kPage, PROT_NONE) == 0 && mprotect(Page(6), kPage, PROT_READ) == 0 &&
+         munmap(Page(7), kPage) == 0 && mprotect(Page(8), kPage, PROT_NONE) == 0;
+}
+
+void TestLinuxPageAndRanges() {
+  Group("Linux PageCommitted, RangeCommitted, RangesCommitted");
+  Check("linux page: 0 (RW) true", PageCommitted(Page(0)));
+  Check("linux page: 6 (RO) true", PageCommitted(Page(6)));
+  Check("linux page: 9 (RW) true", PageCommitted(Page(9)));
+  Check("linux page: 4 (PROT_NONE) false", !PageCommitted(Page(4)));
+  Check("linux page: 7 (unmapped) false", !PageCommitted(Page(7)));
+  Check("linux page: 8 (PROT_NONE) false", !PageCommitted(Page(8)));
+  Check("linux page: nullptr false", !PageCommitted(nullptr));
+
+  // Exhaustive matrix over both layouts equals per-page PageCommitted.
+  size_t bad = 0, both[2] = {};
+  for (uint8_t* (*ptr)(uint32_t) : {&AddrPtr, &AddrJumpPtr}) {
+    for (uint32_t a = 0; a < 17; ++a) {
+      for (uint32_t n = 1; n <= 17 - a; ++n) {
+        bool want = true;
+        for (uint32_t i = 0; i < n; ++i) want = want && PageCommitted(ptr((a + i) << 12));
+        ++both[want];
+        if (RangeCommitted(ptr, a << 12, n << 12) != want) ++bad;
+      }
+    }
+  }
+  CheckEq("linux range: every (first, pages) over both layouts equals per-page PageCommitted", bad, size_t(0));
+  Check("linux range: saw both true and false", both[0] > 20 && both[1] > 20);
+  Check("linux range: 4 bytes over edge 3|4 false", !RangeCommitted(&AddrPtr, 0x3FFE, 4));
+  Check("linux range: 2 bytes up to edge 3|4 true", RangeCommitted(&AddrPtr, 0x3FFE, 2));
+  Check("linux range: 4 bytes over edge 0|1 true", RangeCommitted(&AddrPtr, 0x0FFE, 4));
+  Check("linux range: n = 0 false", !RangeCommitted(&AddrPtr, 0, 0));
+  Check("linux range: past 4 GB false", !RangeCommitted([](uint32_t) { return Page(0); }, 0xFFFFFFFCu, 8));
+  Check("linux range: up to 4 GB true", RangeCommitted([](uint32_t) { return Page(0); }, 0xFFFFFFFCu, 4));
+
+  // Batched RangesCommitted over disjoint ranges.
+  Check("linux ranges: empty count=0 true", RangesCommitted(&AddrPtr, nullptr, 0));
+  Check("linux ranges: nullptr with count>0 false", !RangesCommitted(&AddrPtr, nullptr, 1));
+  {
+    const CommittedRange single[] = {{0u << 12, 1u << 12}};
+    ResetPvmStats();
+    Check("linux ranges: null page_ptr -> false", !RangesCommitted(&NullPtr, single, 1));
+    CheckEq("linux ranges: null page_ptr makes 0 syscalls", g_pvm.calls, size_t(0));
+  }
+  {
+    const CommittedRange good[] = {{0u << 12, 4u << 12}, {6u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    ResetPvmStats();
+    uint32_t slow = 99;
+    Check("linux ranges: disjoint committed ranges (0..3, 6, 9..15) true",
+          RangesCommitted(&AddrPtr, good, 3, &slow));
+    CheckEq("linux ranges: 12 pages across 3 disjoint ranges -> 1 syscall", g_pvm.calls, size_t(1));
+    CheckEq("linux ranges: 12 pages -> max_riov == 12", g_pvm.max_riov, size_t(12));
+    CheckEq("linux ranges: fast path -> 0 slow /proc/self/maps queries", slow, 0u);
+  }
+  {
+    // Overlapping ranges sharing pages (as D3D device fields / adjacent fiber records do): deduplicated in batch.
+    const CommittedRange overlap[] = {{0u << 12, 64u}, {0u << 12 | 0x100u, 64u}, {0u << 12 | 0x800u, 0x900u},
+                                      {1u << 12 | 0x100u, 64u}};
+    ResetPvmStats();
+    Check("linux ranges: overlapping ranges sharing 2 pages -> true", RangesCommitted(&AddrPtr, overlap, 4));
+    CheckEq("linux ranges: overlapping ranges -> 1 syscall", g_pvm.calls, size_t(1));
+    CheckEq("linux ranges: overlapping ranges deduplicated to 2 unique pages", g_pvm.total_riov, size_t(2));
+  }
+  {
+    const CommittedRange bad_none[] = {{0u << 12, 4u << 12}, {4u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    Check("linux ranges: includes PROT_NONE page 4 -> false", !RangesCommitted(&AddrPtr, bad_none, 3));
+  }
+  {
+    const CommittedRange bad_unmap[] = {{0u << 12, 2u << 12}, {7u << 12, 1u << 12}};
+    Check("linux ranges: includes unmapped page 7 -> false", !RangesCommitted(&AddrPtr, bad_unmap, 2));
+  }
+  {
+    const CommittedRange bad_zero[] = {{0u << 12, 1u << 12}, {1u << 12, 0u}};
+    Check("linux ranges: zero-size entry -> false", !RangesCommitted(&AddrPtr, bad_zero, 2));
+  }
+  {
+    const CommittedRange bad_overflow[] = {{0u << 12, 1u << 12}, {0xFFFFFFFCu, 8u}};
+    Check("linux ranges: past 4 GB entry -> false",
+          !RangesCommitted([](uint32_t) { return Page(0); }, bad_overflow, 2));
+  }
+
+  // Two-view MAP_SHARED save-view fixture (80 RW pages + 20 PROT_NONE pages), matching the Windows test.
+  constexpr uint32_t kPages = 80;
+  char shm_name[64];
+  std::snprintf(shm_name, sizeof shm_name, "/doa4_rb_walk_test_%d", int(getpid()));
+  int fd = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
+  shm_unlink(shm_name);
+  static uint8_t* save = nullptr;
+  uint8_t* guest = nullptr;
+  bool made = false;
+  if (fd >= 0 && ftruncate(fd, 100 * kPage) == 0) {
+    guest = static_cast<uint8_t*>(mmap(nullptr, 100 * kPage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    save = static_cast<uint8_t*>(mmap(nullptr, 100 * kPage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (guest != MAP_FAILED && save != MAP_FAILED) {
+      made = mprotect(save + kPages * kPage, (100 - kPages) * kPage, PROT_NONE) == 0;
+    }
+  }
+  Check("linux fixture: two MAP_SHARED views, 80 RW + 20 PROT_NONE", made);
+  if (made) {
+    const auto ptr = [](uint32_t a) { return save + a; };
+
+    // 64 pages -> exactly 1 process_vm_readv syscall.
+    ResetPvmStats();
+    uint32_t slow = 99;
+    Check("linux range: 64 RW pages -> true", RangeCommitted(ptr, 0, 64u << 12, &slow));
+    CheckEq("linux range: 64 pages -> 1 process_vm_readv syscall", g_pvm.calls, size_t(1));
+    CheckEq("linux range: 64 pages -> max_riov == 64", g_pvm.max_riov, size_t(64));
+    CheckEq("linux range: 64 pages -> 0 slow queries", slow, 0u);
+
+    // 80 pages -> exactly 2 process_vm_readv syscalls (64 + 16).
+    ResetPvmStats();
+    slow = 99;
+    Check("linux range: 80 RW pages -> true", RangeCommitted(ptr, 0, kPages << 12, &slow));
+    CheckEq("linux range: 80 pages -> 2 process_vm_readv syscalls", g_pvm.calls, size_t(2));
+    CheckEq("linux range: 80 pages -> total_riov == 80", g_pvm.total_riov, size_t(80));
+    CheckEq("linux range: 80 pages -> 0 slow queries", slow, 0u);
+
+    // Past the 80 RW pages into PROT_NONE page 80 -> false.
+    Check("linux range: 81 pages (page 80 PROT_NONE) -> false", !RangeCommitted(ptr, 0, (kPages + 1) << 12));
+
+    // EINTR retry recovers cleanly without failing.
+    ResetPvmStats();
+    g_pvm.fail_once_errno = EINTR;
+    Check("linux range: EINTR retried -> true", RangeCommitted(ptr, 0, 64u << 12));
+    CheckEq("linux range: EINTR retry -> 2 calls total", g_pvm.calls, size_t(2));
+
+    // EPERM fallback uses region-cached /proc/self/maps (1 QueryRegion for all 80 contiguous pages).
+    ResetPvmStats();
+    g_pvm.force_errno = EPERM;
+    slow = 99;
+    Check("linux range: EPERM fallback 80 RW pages -> true", RangeCommitted(ptr, 0, kPages << 12, &slow));
+    CheckEq("linux range: EPERM flips to maps after 1 failed syscall", g_pvm.calls, size_t(1));
+    CheckEq("linux range: EPERM region cache -> 1 slow query for 80 contiguous pages", slow, 1u);
+    Check("linux range: EPERM fallback rejects PROT_NONE page 80 -> false",
+          !RangeCommitted(ptr, 0, (kPages + 1) << 12));
+
+    // ENOSYS fallback behaves identically to EPERM (e.g. seccomp returning ENOSYS).
+    ResetPvmStats();
+    g_pvm.force_errno = ENOSYS;
+    slow = 99;
+    Check("linux range: ENOSYS fallback 80 RW pages -> true", RangeCommitted(ptr, 0, kPages << 12, &slow));
+    CheckEq("linux range: ENOSYS flips to maps after 1 failed syscall", g_pvm.calls, size_t(1));
+    CheckEq("linux range: ENOSYS region cache -> 1 slow query", slow, 1u);
+    Check("linux page: ENOSYS fallback on single PageCommitted -> true", PageCommitted(save));
+    Check("linux page: ENOSYS fallback rejects PROT_NONE -> false", !PageCommitted(save + kPages * kPage));
+    ResetPvmStats();
+
+    // Close page 40 in the middle of the save view: split ranges around it stay true in 2 batched syscalls.
+    Check("linux fixture: page 40 made PROT_NONE", mprotect(save + 40 * kPage, kPage, PROT_NONE) == 0);
+    Check("linux range: crossing closed page 40 -> false", !RangeCommitted(ptr, 0, kPages << 12));
+    {
+      const CommittedRange split_ok[] = {{0u << 12, 40u << 12}, {41u << 12, (kPages - 41u) << 12}};
+      ResetPvmStats();
+      slow = 99;
+      Check("linux ranges: split around closed page 40 -> true", RangesCommitted(ptr, split_ok, 2, &slow));
+      CheckEq("linux ranges: 79 pages across 2 split ranges -> 2 syscalls", g_pvm.calls, size_t(2));
+      CheckEq("linux ranges: 0 slow queries", slow, 0u);
+    }
+    {
+      const CommittedRange split_bad[] = {{0u << 12, 40u << 12}, {40u << 12, 2u << 12}};
+      Check("linux ranges: touching closed page 40 -> false", !RangesCommitted(ptr, split_bad, 2));
+    }
+    // Under EPERM, split around PROT_NONE page 40 spans 2 readable VMAs -> 2 slow queries.
+    {
+      const CommittedRange split_ok[] = {{0u << 12, 40u << 12}, {41u << 12, (kPages - 41u) << 12}};
+      ResetPvmStats();
+      g_pvm.force_errno = EPERM;
+      slow = 99;
+      Check("linux ranges: EPERM split around closed page 40 -> true", RangesCommitted(ptr, split_ok, 2, &slow));
+      CheckEq("linux ranges: EPERM split across 2 VMAs -> 2 slow queries", slow, 2u);
+      const CommittedRange split_bad[] = {{0u << 12, 40u << 12}, {40u << 12, 2u << 12}};
+      Check("linux ranges: EPERM touching closed page 40 -> false", !RangesCommitted(ptr, split_bad, 2));
+      ResetPvmStats();
+    }
+  }
+  if (guest != nullptr && guest != MAP_FAILED) munmap(guest, 100 * kPage);
+  if (save != nullptr && save != MAP_FAILED) munmap(save, 100 * kPage);
+  if (fd >= 0) close(fd);
+}
+
+void TestLinuxGuardedCopy() {
+  Group("Linux GuardedCopy");
+  uint8_t buf[2 * kPage] = {};
+  Check("linux copy: page 0 -> true", GuardedCopy(buf, Page(0), kPage));
+  Check("linux copy: page 0 bytes equal", std::memcmp(buf, Page(0), kPage) == 0);
+  Check("linux copy: page 4 (PROT_NONE) -> false", !GuardedCopy(buf, Page(4), kPage));
+  Check("linux copy: page 7 (unmapped) -> false", !GuardedCopy(buf, Page(7), kPage));
+  Check("linux copy: crossing 3|4 -> false", !GuardedCopy(buf, Page(3) + kPage - 8, 16));
+}
+
+}  // namespace
+#endif  // defined(__linux__)
+
 int main() {
+#if defined(_WIN32)
   {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
@@ -515,6 +812,16 @@ int main() {
   TestReadOnlySum();
   TestGuestViewRuns();
   TestGuardedCopy();  // last: its guard row clears page 8's guard bit
+#elif defined(__linux__)
+  if (!BuildLinuxFixture()) {
+    std::printf("FAIL fixture: mmap / mprotect\nFAILED: 1 checks, 1 failures\n");
+    return 1;
+  }
+  TestSwitches();
+  TestGuestViewRuns();
+  TestLinuxPageAndRanges();
+  TestLinuxGuardedCopy();
+#endif
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

@@ -1,0 +1,20 @@
+# DOA4 Crossplay Step 3 - Optional Xbox 360 Configuration Overrides
+#
+# d4ro_360.xex connects to DOA4 Online (doa4online.duckdns.org:7400) automatically with
+# built-in production defaults and auto-reads your signed-in Xbox 360 profile Gamertag.
+#
+# You ONLY need d4ro_360.ini (beside default.xex or on USB/HDD root) to override
+# individual settings (for example, pointing at a local LAN test server or setting a custom tag).
+
+# Optional server hostname or IPv4 override (default: doa4online.duckdns.org)
+#server=192.168.1.50
+#port=7400
+
+# Optional server Ed25519 public key override (64 lowercase hex chars, output of `d4ro-server keygen`)
+#server_key=981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81
+
+# Optional build_id override (default: 360-rev1-1)
+#build_id=360-rev1-1
+
+# Optional Gamertag override (1-15 ASCII letters/digits/single spaces; omit to auto-read console profile)
+#gamertag=Xbox360Player

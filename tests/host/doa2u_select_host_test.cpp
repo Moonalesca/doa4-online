@@ -785,14 +785,37 @@ int main() {
     CHECK(ListTaken(p_d2u_open, 0, sel::kA, &doa2u3, 0b001u, ev_d2u) == sel::ListStep::kCommitted);
     CHECK(ev_d2u == (Events{{'c', 0, 0, true}, {'s', 60, 0, true}}));
     // PreviewSubstitute: hovering a mirror_variants swimsuit with row 0 taken previews row 1;
-    // already-committed player keeps their committed variant; DOA2U ignores taken_rows.
+    // already-committed player keeps their committed variant ONLY on confirmed-pose previews,
+    // never on uncommitted hover/team previews (e.g. Sparring/Tag advancing the same select
+    // struct from P1 to COM./partner while committed_* still holds P1's pick); DOA2U ignores taken_rows.
     sel::Player p_hover{};
     CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_hover, 12, 17, &swim3, 0b001u) == std::optional<int>(1));
     CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_hover, 12, 17, &swim3, 0b011u) == std::optional<int>(2));
     CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_hover, 12, 17, &swim3, 0u) == std::nullopt);
     CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_hover, 12, 17, &doa2u3, 0b001u) == std::nullopt);
     sel::Player p_comm{false, 0, 0, 0, 12, 17, 0};
-    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_comm, 12, 17, &swim3, 0b001u) == std::optional<int>(0));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_comm, 12, 17, &swim3, 0b001u, /*confirmed_preview=*/true) ==
+          std::optional<int>(0));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_comm, 12, 17, &swim3, 0b001u, /*confirmed_preview=*/false) ==
+          std::optional<int>(1));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewTeamLookup, &p_comm, 12, 17, &swim3, 0b001u,
+                                 /*confirmed_preview=*/false) == std::optional<int>(1));
+    // Sparring video repro: P1 commits row 2 (COS. 3 pink, taken=0b100); P1 fight pose stays row 2,
+    // while COM.'s uncommitted preview on the same struct immediately falls back to untaken row 0 (COS. 1).
+    sel::Player p_comm_row2{false, 0, 0, 0, 12, 17, 2};
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_comm_row2, 12, 17, &swim3, 0b100u,
+                                 /*confirmed_preview=*/true) == std::optional<int>(2));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_comm_row2, 12, 17, &swim3, 0b100u,
+                                 /*confirmed_preview=*/false) == std::optional<int>(0));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewTeamLookup, &p_comm_row2, 12, 17, &swim3, 0b100u,
+                                 /*confirmed_preview=*/false) == std::optional<int>(0));
+    // Uncommitted preview for a non-mirror outfit with default_row > 0 falls back to default_row, not stale commit.
+    const sel::Dims leo_def{1, 4, 1, false};
+    sel::Player p_leo{false, 0, 0, 0, 8, 7, 0};
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_leo, 8, 7, &leo_def, 0u, /*confirmed_preview=*/true) ==
+          std::optional<int>(0));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &p_leo, 8, 7, &leo_def, 0u, /*confirmed_preview=*/false) ==
+          std::optional<int>(1));
   }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

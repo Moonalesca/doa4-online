@@ -5,7 +5,7 @@
 //   Runs only when rpo::live::Online() is true and no online dialog is open (*(u32*)0x830CA810 == 0).
 //   Reads queue state from 0x833FBF68 and member names from 0x833F81D0, ticks rpo::ready::State,
 //   sends 0xFFB2 WAIT/READY packets over rpo::live::SendReadyPacket, calls DOA4's native
-//   sub_8243D4C0() on challenger B press or 15s timeout, and publishes HudState for NetOverlay.
+//   sub_8243D4C0() on challenger B press or 20s timeout, and publishes HudState for NetOverlay.
 // - sub_824A6388 (recomp.15.cpp:28593): button check (0x821B7458 = A).
 //   Only active while inside sub_824AFE60 (t_in_postmatch). Suppresses leader A while any required
 //   challenger has announced WAIT, records leader_wants_continue, and fires A once all are READY.
@@ -29,6 +29,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "rpo_addr.h"
+#include "rpo_chat_hooks.h"
 #include "rpo_live.h"
 #include "rpo_ready.h"
 
@@ -159,13 +160,14 @@ void RunPostMatchHook(PPCContext& ctx, uint8_t* base, void (*orig)(PPCContext&, 
     return;
   }
 
+  doa4::rpo::chat::NoteReadyScreenFrame();
   doa4::rpo::ready::InstallSink();
 
   const uint64_t now = NowMs();
   const bool dialog_open = LoadU32(base, kDialogFlagAddr) != 0;
   const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
 
-  if (dialog_open || mgr == 0) {
+  if (dialog_open || mgr == 0 || doa4::rpo::live::CurrentRoomCrossplay()) {
     doa4::rpo::ready::PublishHud(doa4::rpo::ready::HudState{}, now);
     orig(ctx, base);
     return;
@@ -226,6 +228,9 @@ void RunPostMatchHook(PPCContext& ctx, uint8_t* base, void (*orig)(PPCContext&, 
   }
   if (out.trigger_back_out) {
     CallNativeLeaveQueue(ctx, base);
+  }
+  if (out.notify_challenger_turn) {
+    doa4::rpo::ready::NoteChallengerTurn();
   }
   doa4::rpo::ready::PublishHud(out.hud, now);
 

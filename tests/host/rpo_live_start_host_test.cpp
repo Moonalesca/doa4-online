@@ -16,6 +16,7 @@
 
 #include "rpo_fake_server.h"
 
+#include "../../src/doa4_mod_signal.h"
 #include "../../src/retail/rpo_addr.h"
 #include "../../src/retail/rpo_config.h"
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
@@ -1002,6 +1003,58 @@ void Promos(const fs::path& root) {
   CHECK(!live::NextPendingPromoPopup().has_value());
 }
 
+void ExternalModGuard(const fs::path& root) {
+  using doa4::rpo::fake::FakeServer;
+  std::printf("ExternalModGuard\n");
+  FakeServer::Options o;
+  for (int i = 0; i < 32; ++i) o.server_seed[i] = uint8_t(0xD0 + i);
+  o.number = 0x01020A;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+
+  // When an external mod bridge (doa4mods) is active, DOA ONLINE refuses to start cleanly:
+  // kRefusedToStart, MODE SELECT stays blocked (LiftedFor false), Esc -> Online tab shows kOnlineBlockedText,
+  // no identity file is created, and no server connection is attempted.
+  doa4::mod_signal::ResetForTest();
+  doa4::mod_signal::SetExternalModActive(true);
+  Lines log;
+  const fs::path ud_blocked = root / "ud_mod_blocked";
+  const StartReport blocked =
+      live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud_blocked, log.Sink());
+  CHECK(blocked == (StartReport{Start::kRefusedToStart, doa4::mod_signal::kOnlineBlockedText}));
+  CHECK(live::Started() == Start::kRefusedToStart);
+  CHECK(!live::Online());
+  CHECK(!live::LiftedFor(Mode::kOnline, true, live::Started()));
+  CHECK(live::TabLine() == doa4::mod_signal::kOnlineBlockedText);
+  CHECK(live::Number() == 0);
+  CHECK(live::Xuid() == live::kNeverSignedInXuid);
+  CHECK(!fs::exists(Idf(ud_blocked)));
+  CHECK(fake.connections() == 0);
+  live::ResetForTest();
+
+  // When the bridge explicitly stands down (or is absent), DOA ONLINE starts normally and presence updates
+  // IN_ONLINE_MENU / IN_ONLINE_MATCH bits lock-free.
+  doa4::mod_signal::SetExternalModActive(false);
+  Lines log_ok;
+  const fs::path ud_ok = root / "ud_mod_ok";
+  const StartReport ok = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud_ok, log_ok.Sink());
+  CHECK(ok.start == Start::kOnline);
+  CHECK(live::Online());
+  CHECK((doa4::mod_signal::QueryOnlineFlags() & DOA4_ONLINE_FLAG_IN_ONLINE_MENU) == 0u);
+  live::SetLocalPresenceContext(0x00008001u, 7u);
+  CHECK((doa4::mod_signal::QueryOnlineFlags() & DOA4_ONLINE_FLAG_IN_ONLINE_MENU) != 0u);
+  CHECK((doa4::mod_signal::QueryOnlineFlags() & DOA4_ONLINE_FLAG_IN_ONLINE_MATCH) == 0u);
+  live::SetLocalPresenceContext(0x00008001u, 8u);
+  CHECK((doa4::mod_signal::QueryOnlineFlags() &
+         (DOA4_ONLINE_FLAG_IN_ONLINE_MENU | DOA4_ONLINE_FLAG_IN_ONLINE_MATCH)) ==
+        (DOA4_ONLINE_FLAG_IN_ONLINE_MENU | DOA4_ONLINE_FLAG_IN_ONLINE_MATCH));
+  live::SetLocalPresenceContext(0x00008001u, 0u);
+  CHECK((doa4::mod_signal::QueryOnlineFlags() &
+         (DOA4_ONLINE_FLAG_IN_ONLINE_MENU | DOA4_ONLINE_FLAG_IN_ONLINE_MATCH)) == 0u);
+  live::ResetForTest();
+  doa4::mod_signal::ResetForTest();
+}
+
 int main() {
   InitialValues();  // first, before any reset (#0850)
   SetMadeUpRetailMax();  // Task 21 (R256): before any start
@@ -1014,6 +1067,7 @@ int main() {
   Starts(root);
   RoomNow(root);  // server limits Task 12
   Promos(root);
+  ExternalModGuard(root);
   NoTables(root);
   live::ResetForTest();
   fs::remove_all(root, ec);

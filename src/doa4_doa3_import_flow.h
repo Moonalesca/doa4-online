@@ -159,6 +159,7 @@ class Flow {
   void ChooseImage();
   void ChooseFolder();
   void SetSource(const std::filesystem::path& source);
+  void SetLastDir(const std::filesystem::path& dir);
   void Clear();
   bool Start(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
              const std::filesystem::path& exe_folder);

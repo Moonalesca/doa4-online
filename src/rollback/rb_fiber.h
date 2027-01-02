@@ -1,13 +1,13 @@
 // Guest fibers on host stacks of ours (rollback savestate core, Stage 3, T13; design 6.7; plan R-14; ledger R166).
-// Rollback exe only (dead_or_alive_4_rb), Windows x64 only. The stack switch and the fiber save/load are after
+// Rollback builds on x64 and Darwin ARM64. The stack switch and the fiber save/load are after
 // tarball/doa4-recomp runtime/game/fibers.cpp (GPL-3.0, commit 6f21122).
 //
 // A flow is one host flow of control: a guest fiber's host stack (FlowCreate: 1 MiB committed whole, one no-access
 // page below it, never freed, R-14) or an OS thread's own stack (ConvertThread, the thread's initial flow, no block).
 // SwitchTo moves the calling OS thread from its current flow to another through doa4_rb_switch_stacks
-// (rb_fiber_switch.cpp), which pushes the Windows x64 callee-saved registers on the suspended stack and keeps its
+// (selected by CMake), which saves the host ABI callee-saved registers on the suspended stack and keeps its
 // stack pointer; so a suspended flow is its saved rsp plus the bytes of its stack from there to its base, which
-// SaveFibers copies and LoadFibers writes back to the same addresses. Each switch also writes the thread's TIB
+// SaveFibers copies and LoadFibers writes back to the same addresses. On Windows each switch also writes the thread's TIB
 // StackBase / StackLimit (exception dispatch, stack walks and __chkstk read them).
 //
 // Pure of the SDK: the product binds the counting and log seams (doa4_app_hooks.cpp's rollback arm); the host test
@@ -53,6 +53,13 @@ extern "C" void doa4_rb_switch_stacks(uintptr_t* from_rsp, uintptr_t to_rsp);
 namespace doa4::rb {
 
 inline constexpr size_t kFlowStackBytes = 1024 * 1024;  // R-14: at least today's 1 MiB bound
+#if defined(__APPLE__) && defined(__aarch64__)
+// Darwin uses 16 KiB pages. The switch restores LR and an aligned SP at
+// the top of the stack. Fresh FPCR and FPSR are zeroed with the frame.
+inline constexpr size_t kFlowGuardBytes = 16384;
+inline constexpr size_t kSavedReturn = 168, kSavedSize = 176;
+inline constexpr size_t kStartRspBelowBase = 0;
+#else
 inline constexpr size_t kFlowGuardBytes = 4096;          // the no-access page below the stack
 
 #if defined(_WIN32)
@@ -95,6 +102,8 @@ inline constexpr size_t kStartRspBelowBase = 8;
 inline constexpr uint32_t kInitialMxcsr = 0x1F80;
 inline constexpr uint16_t kInitialControlWord = 0x027F;
 static_assert(kStartRspBelowBase % 16 == 8, "rsp is 8 mod 16 at FlowStart's entry");
+
+#endif
 
 using FlowEntry = void (*)(void* arg);
 

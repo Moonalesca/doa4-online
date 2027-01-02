@@ -11,6 +11,7 @@
 #include <rex/ppc/context.h>
 
 #include "doa4_pc_settings.h"
+#include "doa4_pc_settings_hooks.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 extern "C" {
@@ -21,11 +22,7 @@ REX_EXTERN(__imp__sub_825208D8);
 REX_EXTERN(__imp__sub_823A10D8);
 REX_EXTERN(__imp__sub_823A2E18);
 REX_EXTERN(__imp__sub_823A2E30);
-REX_EXTERN(__imp__sub_823A1DE0);
-REX_EXTERN(__imp__sub_8251EBC0);
 }
-
-void CopyOf_sub_8251EBC0(PPCContext& __restrict ctx, uint8_t* base);  // doa4_pc_settings_copies.cpp
 
 namespace {
 namespace ps = doa4::pc_settings;
@@ -172,42 +169,33 @@ void HelpLine(PPCContext& __restrict ctx, uint8_t* base, uint32_t text) {
 
 // The help line (r3 page, r4 cursor). Page 7: its legend and the row's help. OPTIONS' category list (page 0, called
 // from its draw: sub_823A3F90 and sub_823A3A70 call this too, for other screens): PC SETTINGS' row gets its help (in the
-// game's language), and EXIT, now row 7, the game's row 6's.
-constexpr uint32_t kOptionsDrawReturn = 0x823A3914;  // sub_823A33A0's call (its copy sets the same lr)
+// game's language). Called from doa4_jukebox_hooks.cpp's sub_823A1DE0 hook so JUKEBOX and PC SETTINGS share OPTIONS.
+constexpr uint32_t kOptionsDrawReturn = 0x823A3914;  // sub_823A33A0's call
 
-REX_HOOK_RAW(sub_823A1DE0) {
-  if (ps::Installed() && ctx.r3.u32 == ps::kPcPage) {
+namespace doa4::pc_settings::hooks {
+
+bool HandleOptionsHelpBanner(PPCContext& __restrict ctx, uint8_t* base, int16_t pc_row) {
+  if (!ps::Installed()) return false;
+  if (ctx.r3.u32 == ps::kPcPage) {
     HelpLine(ctx, base, ps::HelpText(ctx.r4.u32 & 0xFFFF));
-    return;
+    return true;
   }
-  if (ps::Installed() && ctx.r3.u32 == 0 && uint32_t(ctx.lr) == kOptionsDrawReturn) {
+  if (pc_row >= 0 && ctx.r3.u32 == 0 && uint32_t(ctx.lr) == kOptionsDrawReturn) {
     const uint32_t row = ctx.r4.u32 & 0xFFFF;
-    if (row == ps::kPcRow) {
+    if (row == static_cast<uint32_t>(pc_row)) {
       HelpLine(ctx, base, ps::RowHelpString(GuestOf(base), 255));
-      return;
+      return true;
     }
-    if (row == ps::kExitRow) ctx.r4.u64 = ps::kPcRow;
   }
-  __imp__sub_823A1DE0(ctx, base);
+  return false;
 }
 
-// OPTIONS' update. Page 7 open (the page word 7, below the category list): page 7's handler in place of the game's (the
-// game's update has nothing for page 7). Otherwise the copy (8 category rows); when its A on PC SETTINGS has just opened
-// page 7, page 7 starts on its first list.
-REX_HOOK_RAW(sub_8251EBC0) {
+// OPTIONS' update for page 7 (the page word 7, below the category list): page 7's handler in place of the game's
+// (the game's update has nothing for page 7). Called from doa4_jukebox_hooks.cpp's sub_8251EBC0 hook.
+bool HandleOptionsUpdate(PPCContext& __restrict ctx, uint8_t* base) {
   const doa4::GuestBytes guest = GuestOf(base);
-  if (!ps::Installed()) {
-    __imp__sub_8251EBC0(ctx, base);
-    return;
-  }
-  if (!ps::Open(guest) || (Half(base, ps::kDepth) & 0xFFFF) == 0) {
-    const bool categories = (Half(base, ps::kDepth) & 0xFFFF) == 0;
-    CopyOf_sub_8251EBC0(ctx, base);
-    if (categories && ps::Open(guest)) {
-      ps::ResetNav();
-      REXLOG_INFO("[doa4][PC] PC SETTINGS opened");
-    }
-    return;
+  if (!ps::Installed() || !ps::Open(guest) || (Half(base, ps::kDepth) & 0xFFFF) == 0) {
+    return false;
   }
   const uint64_t lr = ctx.lr;
   const uint32_t cursor_at = CursorAddress(base);
@@ -254,4 +242,7 @@ REX_HOOK_RAW(sub_8251EBC0) {
   }
   ctx.lr = lr;
   ctx.r3.u64 = 1;
+  return true;
 }
+
+}  // namespace doa4::pc_settings::hooks

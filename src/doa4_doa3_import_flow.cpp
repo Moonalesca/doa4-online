@@ -7,8 +7,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
-#include <fstream>
-#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -104,21 +102,21 @@ void SumOld(const fs::path& user_data, Result& r) {
   }
 }
 
+// The ready marker as the DOA2U flow sees its own: whether it can be read, its bytes and its write time.
 struct Seen {
+  doa2u_import::LibraryState state = doa2u_import::LibraryState::kDamaged;  // as FileText's
   std::string bytes;
-  fs::file_time_type time;
+  fs::file_time_type time = {};
   bool operator==(const Seen&) const = default;
 };
 fs::path ReadyMarker(const fs::path& user_data) { return user_data / "costumes_work" / "doa3.ready"; }
-std::optional<Seen> SeeMarker(const fs::path& m) {
+Seen SeeMarker(const fs::path& m) {
+  doa2u_import::FileText text = doa2u_import::ReadNow(m);
+  if (text.state != doa2u_import::LibraryState::kWhole) return {text.state};
   std::error_code ec;
-  Seen s;
-  s.time = fs::last_write_time(m, ec);
-  if (ec) return std::nullopt;
-  std::ifstream in(m, std::ios::binary);
-  if (!in) return std::nullopt;
-  s.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  return s;
+  const fs::file_time_type time = fs::last_write_time(m, ec);
+  if (ec) return {doa2u_import::LibraryState::kUnread};
+  return {text.state, std::move(text.bytes), time};
 }
 
 }  // namespace
@@ -219,7 +217,7 @@ struct FlowBridge {
     const std::string aside = doa2u_import::SetFinishedAside(
         kSwapGame, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
     if (!aside.empty()) PostLog(run, aside + ": the importer moves that finished import to costumes_old");
-    const std::optional<Seen> marker_before = SeeMarker(marker);
+    const Seen marker_before = SeeMarker(marker);
     if (R.start_job) {
       try {
         job = R.start_job(BuildRequest(R.exe_folder, R.user_data, R.game_root, doa3, R.log), &error);
@@ -262,11 +260,12 @@ struct FlowBridge {
     Result r = JudgeChild(lines, job->exit_code(), R.cancel.load());
     r.log = job->log_path();
     if (r.outcome == Outcome::kReady) CheckFailures(run, r);
+    const bool ours = lines.result_seen && lines.result_word == "ready";  // importer.py wrote the marker before that line
     if (r.outcome == Outcome::kKeptInstalled) {
       // The marker stays when it cannot be removed: the next start then installs the new library, as kReady says.
-      if (!DropMarker(run, marker, marker_before, "the installed costumes are kept")) r.outcome = Outcome::kReady;
+      if (!DropMarker(run, marker, marker_before, ours, "the installed costumes are kept")) r.outcome = Outcome::kReady;
     } else if (r.outcome != Outcome::kReady) {
-      DropMarker(run, marker, marker_before, "the import did not end ready");
+      DropMarker(run, marker, marker_before, ours, "the import did not end ready");
     }
     {
       std::lock_guard<std::mutex> lock(R.m);
@@ -354,13 +353,21 @@ struct FlowBridge {
     r.kept_costumes = have->costumes;
   }
 
-  // True when no ready marker is left.
-  static bool DropMarker(const std::shared_ptr<Run>& run, const fs::path& marker, const std::optional<Seen>& before,
+  // As the DOA2U flow's: a marker that could not be read before the child or cannot be read now may be an earlier import's, and stays.
+  // `ours`: the child said that it has written it, so that is not asked. True when no ready marker is left.
+  static bool DropMarker(const std::shared_ptr<Run>& run, const fs::path& marker, const Seen& before, bool ours,
                          const std::string& why) {
+    using doa2u_import::LibraryState;
     std::error_code ec;
-    if (!fs::exists(marker, ec)) return true;
-    const std::optional<Seen> now = SeeMarker(marker);
-    if (before && now && *before == *now) return false;
+    const Seen now = SeeMarker(marker);
+    if (now.state == LibraryState::kDamaged && !fs::exists(marker, ec)) return true;
+    if (!ours && (before.state == LibraryState::kUnread || now.state == LibraryState::kUnread)) {
+      PostLog(run, Utf8(marker) + " stays: it could not be read " +
+                       (before.state == LibraryState::kUnread ? "before this import" : "after this import") +
+                       ", so it may be an earlier one's");
+      return false;
+    }
+    if (before.state == LibraryState::kWhole && before == now) return false;
     if (!fs::remove(marker, ec) || ec) {
       PostLog(run, "could not remove " + Utf8(marker) + " (" + (ec ? ec.message() : std::string("not removed")) +
                        "): the next start may put this import's costumes in place");
@@ -734,6 +741,11 @@ void Flow::SetSource(const fs::path& source) {
   source_ = source;
   std::error_code ec;
   last_dir_ = fs::is_directory(source, ec) ? source : source.parent_path();
+}
+
+void Flow::SetLastDir(const fs::path& dir) {
+  if (busy()) return;
+  last_dir_ = dir;
 }
 
 void Flow::Clear() {

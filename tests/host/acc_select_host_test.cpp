@@ -344,6 +344,51 @@ void TestTagPanelsAndNonConfirmReset() {
   players = {};
 }
 
+void TestIsAccessoryGirlAndRollRandomAccessories() {
+  Group("IsAccessoryGirlAndRollRandomAccessories");
+  int girl_count = 0;
+  for (uint8_t c = 0; c < 25; ++c) {
+    const bool want = (c == 1 || c == 5 || c == 7 || c == 10 || c == 12 || c == 13 || c == 15 || c == 20 || c == 21);
+    CHECK(acc_sel::IsAccessoryGirl(c) == want);
+    if (want) ++girl_count;
+  }
+  CHECK(girl_count == 9);
+  CHECK(!acc_sel::IsAccessoryGirl(255));
+
+  // Verify RollRandomAccessories wear rate (~40% per category), valid selectable IDs, and no held feet heels.
+  uint64_t state = 0x123456789ABCDEF0ull;
+  auto draw31 = [&]() -> uint32_t {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return uint32_t((z ^ (z >> 31)) & 0x7FFFFFFFull);
+  };
+  int head_worn = 0, eyes_worn = 0, feet_worn = 0, empty_count = 0;
+  for (int i = 0; i < 1000; ++i) {
+    const acc::AccessorySelection sel = acc_sel::RollRandomAccessories(draw31);
+    if (sel.Empty()) ++empty_count;
+    if (sel.head != 0) {
+      ++head_worn;
+      CHECK(acc::FindAccessory(acc::Category::kHead, sel.head) != nullptr);
+    }
+    if (sel.eyes != 0) {
+      ++eyes_worn;
+      CHECK(acc::FindAccessory(acc::Category::kEyes, sel.eyes) != nullptr);
+    }
+    if (sel.feet != 0) {
+      ++feet_worn;
+      const acc::AccessoryRecipe* r = acc::FindAccessory(acc::Category::kFeet, sel.feet);
+      CHECK(r != nullptr);
+      // Held feet designs (2..7 high heels/wedges) must never be rolled.
+      if (r) CHECK(r->design_id < 2 || r->design_id > 7);
+    }
+  }
+  CHECK(head_worn > 320 && head_worn < 480);
+  CHECK(eyes_worn > 320 && eyes_worn < 480);
+  CHECK(feet_worn > 320 && feet_worn < 480);
+  CHECK(empty_count > 150 && empty_count < 300);
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +401,7 @@ int main() {
   TestLivePlayersAndInactiveGuard();
   TestTagPanelsAndNonConfirmReset();
   TestOnlineRoomClearAndOneByUPreview();
+  TestIsAccessoryGirlAndRollRandomAccessories();
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

@@ -1116,6 +1116,19 @@ static void TestReadyMarkerAndShutdown() {
     CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
     CHECK(ReadAll(MarkerOf(e)) == kFakeMarker);
   }
+  g_row = "flow_marker_is_a_folder";  // like a marker that cannot be read: a failed import removes it
+  {
+    Env e = MakeEnv("marker_folder");
+    fs::create_directories(MarkerOf(e));
+    Fake f;
+    f.chunks = {"@phase checking\n"};
+    f.exit = 1;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
   g_row = "flow_marker_before_kept";
   {
     Env e = MakeEnv("marker_before");
@@ -1129,6 +1142,41 @@ static void TestReadyMarkerAndShutdown() {
     CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
     CHECK(ReadAll(MarkerOf(e)) == "earlier\n");
   }
+#if defined(_WIN32)
+  // A marker that another program has open can be an earlier import's: it stays, whether that was seen before the child or after it.
+  const auto hold = [](const fs::path& p) {
+    const std::shared_ptr<std::FILE> file(_wfsopen(p.c_str(), L"rb", _SH_DENYRW), [](std::FILE* f) { if (f) std::fclose(f); });
+    CHECK(file && !std::ifstream(p, std::ios::binary));
+    return file;
+  };
+  for (const char* row : {"flow_marker_unread_before", "flow_marker_unread_after", "flow_marker_unread_after_ready"}) {
+    g_row = row;
+    const bool before = row == std::string("flow_marker_unread_before"), ready = row == std::string("flow_marker_unread_after_ready");
+    Env e = MakeEnv(row);
+    std::shared_ptr<std::FILE> held;
+    if (before) {
+      WriteFile(MarkerOf(e), "earlier\n");
+      held = hold(MarkerOf(e));
+    }
+    Fake f;
+    f.chunks = {ready ? "@result ready -\n" : "@phase checking\n"};
+    f.exit = 1;
+    f.writes = [&] {
+      held.reset();  // before: readable again as soon as the child runs
+      if (!before) WriteFile(MarkerOf(e), "of this run\n");
+      if (!before && !ready) held = hold(MarkerOf(e));
+    };
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    held.reset();
+    CHECK(fs::exists(MarkerOf(e)) == !ready);  // the child's own word that it wrote it: as before
+    CHECK(std::any_of(f.logs.begin(), f.logs.end(), [&](const std::string& l) {
+      return l.find("doa3.ready stays: it could not be read " + std::string(before ? "before" : "after")) != l.npos;
+    }) == !ready);
+  }
+#endif
   g_row = "flow_shutdown";
   {
     Env e = MakeEnv("shutdown");

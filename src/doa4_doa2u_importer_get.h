@@ -3,6 +3,8 @@
 // deletes a folder, and the step itself (GetImporter: download, check, unpack through an injected function, swap).
 // No miniz and no WinHTTP here: the unpack itself is doa4_doa2u_importer_unpack.cpp, and the GET, the SHA-256 and the
 // unpack come in through GetDeps (the game's are in doa4_doa2u_importer_game.cpp; the host test's are fakes).
+// The same code downloads a second package, the upscaling program for the DOA2U stages: struct Package holds what the two
+// differ in. A function without a Package is the importer's.
 
 #pragma once
 
@@ -31,18 +33,46 @@ inline constexpr const char* kPythonRel = "engine/_internal/python/python.exe";
 inline constexpr const char* kPythonRel = "engine/_internal/python/bin/python3";
 #endif
 
+// A package the game downloads, checks and unpacks into <exe>/<folder>. Its zip holds "<folder>/..." entries only.
+struct Package {
+  std::string_view folder;
+  std::string_view marker;         // <exe>/<folder>/<marker> holds the content_id the package was made with
+  std::string_view required_file;  // '/' path in the folder; without it the package is not usable. Linux: made executable
+  std::string_view required_name;  // that file's name in the refusal text
+  std::string_view lock_name;      // the start of the folder lock's name
+  std::string_view noun;           // "importer": what the texts call the package
+};
+// required_name: the importer's text says python.exe on Linux too.
+inline constexpr Package kImporterPackage = {kFolder, kMarkerName, kPythonRel, "python.exe", "doa4-doa2u-importer-", "importer"};
+#if defined(_WIN32)
+inline constexpr std::string_view kUpscalerProgram = "realesrgan-ncnn-vulkan.exe";
+#else
+inline constexpr std::string_view kUpscalerProgram = "realesrgan-ncnn-vulkan";
+#endif
+// realesrgan-ncnn-vulkan with its x4plus model (tools/doa2u_upscaler_asset.py makes the zip).
+inline constexpr Package kUpscalerPackage = {"upscaler", "upscaler.json", kUpscalerProgram, kUpscalerProgram, "doa4-doa2u-upscaler-", "upscaler"};
+
+// The work folders beside <exe>/<folder>: kOldFolder, kNewFolder and kDownloadFolder for the importer.
+std::string OldFolder(const Package& package);
+std::string NewFolder(const Package& package);
+std::string DownloadFolder(const Package& package);
+// <exe>/<folder>/<required_file>, with the system's separators.
+std::filesystem::path RequiredFile(const Package& package, const std::filesystem::path& exe_folder);
+
 struct Pin {
-  std::string name;             // "DOA2U-importer-<content_id[0..12)>.zip"
+  std::string name;             // "DOA2U-importer-<content_id[0..12)>.zip", "DOA2U-upscaler-..." for the upscaler
   std::string sha256;           // 64 lower-case hex, of the zip file
   uint64_t zip_bytes = 0;
   uint64_t unpacked_bytes = 0;  // sum over every zip entry, the marker included (P6)
   uint32_t files = 0;           // every zip entry, the marker included (P6)
   std::string content_id;       // 64 lower-case hex
-  int library_version = 0;
+  int library_version = 0;  // the upscaler's: always 1, nothing reads it
   // The conversion_version of the two importers in the tree this exe was built from (tools/doa2u_importer and
   // tools/doa3_importer, data/version.json; CMakeLists.txt reads them, the pin file has no line for them). 0: not known.
   int conversion_version = 0;
   int doa3_conversion_version = 0;
+  // The stages_version of tools/doa2u_importer/data/expected_stages.json, read the same way. 0: not known.
+  int stages_version = 0;
 };
 
 // "" when the entry may be written, else why (player-facing, short: "a link", "outside doa2u/", ...).
@@ -55,6 +85,8 @@ struct Pin {
 // A null seen_folded skips the duplicate check.
 std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_directory, bool supported,
                          bool encrypted, std::set<std::string>* seen_folded);
+std::string EntryProblem(const Package& package, std::string_view name, uint32_t external_attr, bool is_directory,
+                         bool supported, bool encrypted, std::set<std::string>* seen_folded);
 
 // Why a download or unpack failed, as the flow's player text needs it (text fix T1/T2: one advice sentence per cause).
 // Set where the failure is made (GetImporter, UnpackImporter); the flow never reads it from the detail text. kNone:
@@ -84,6 +116,7 @@ struct Marker {
 // and a colon (spaces allowed), quoted; library_version as ReadLibraryVersion reads it. nullopt when absent,
 // unreadable or no match.
 std::optional<Marker> ReadMarker(const std::filesystem::path& doa2u_folder);
+std::optional<Marker> ReadMarker(const Package& package, const std::filesystem::path& package_folder);
 
 // Deletes `folder` bottom-up. A link is removed as a link, never entered: a symlink; on Windows any name-surrogate
 // reparse point (IsReparseTagNameSurrogate: a symlink, a junction). Other reparse points (a cloud placeholder, for
@@ -98,6 +131,7 @@ enum class Need { kUse, kDownload, kMissing };
 // pin->content_id AND <exe>/doa2u/<kPythonRel> is a regular file; else kDownload. Without: kUse iff that python is a
 // regular file; else kMissing.
 Need Decide(const std::filesystem::path& exe_folder, const std::optional<Pin>& pin);
+Need Decide(const Package& package, const std::filesystem::path& exe_folder, const std::optional<Pin>& pin);
 // "" unless Decide == kDownload; else "The first import downloads the DOA2U importer from GitHub (about <FormatMB
 // zip_bytes>, about <FormatMB unpacked_bytes> on disk)." FormatMB = ceil(bytes / 2^20) + " MB" (flow.h's rule).
 std::string DownloadNote(const std::filesystem::path& exe_folder, const std::optional<Pin>& pin);
@@ -110,6 +144,8 @@ bool SameDrive(const std::filesystem::path& a, const std::filesystem::path& b);
 // The player text of a failed swap (spec 4.4), and the log's note when the old importer could not be put back (D5).
 inline constexpr const char* kInUseText = "the importer folder is in use";
 inline constexpr const char* kPutBackNote = "the next start puts the old importer back";
+// kInUseText with the package's noun.
+std::string InUseText(const Package& package);
 
 // Spec 4.3 step 5, from <exe>/doa2u_new/doa2u. Steps: 0 remove a leftover doa2u.old (RemoveWorkFolder), refused
 // (kInUseText, nothing touched) when doa2u is missing and doa2u.old present (a D5 state: it is the only importer);
@@ -121,6 +157,7 @@ inline constexpr const char* kPutBackNote = "the next start puts the old importe
 // rename back fails, both untried (R-PF6). Clean-up of the three work folders is NOT part of SwapIn (GetImporter does
 // it).
 std::string SwapIn(const std::filesystem::path& exe_folder, std::string* log, int fail_at = -1);
+std::string SwapIn(const Package& package, const std::filesystem::path& exe_folder, std::string* log, int fail_at = -1);
 
 // Spec 4.3 "Start-up clean-up". First of all it takes the folder lock (D4) with a zero wait; held by another copy:
 // does nothing and returns {"another copy of the game holds the importer lock: nothing cleaned"}, or {"the importer
@@ -129,10 +166,14 @@ std::string SwapIn(const std::filesystem::path& exe_folder, std::string* log, in
 // doa2u_new, doa2u_download. Returns one line per action or failure (P13); nothing to do -> empty. An empty or
 // relative exe_folder touches nothing and returns one line saying so.
 std::vector<std::string> CleanUpAtStart(const std::filesystem::path& exe_folder);
+std::vector<std::string> CleanUpAtStart(const Package& package, const std::filesystem::path& exe_folder);
 
 // The only way the step deletes: `name` must be kOldFolder, kNewFolder or kDownloadFolder (anything else, an empty
 // exe_folder or a relative one: false, nothing touched, *error says why); then RemoveTreeNoLinks(exe_folder / name).
 bool RemoveWorkFolder(const std::filesystem::path& exe_folder, std::string_view name, std::string* error);
+// The same for the package's own three work folders; another package's are refused.
+bool RemoveWorkFolder(const Package& package, const std::filesystem::path& exe_folder, std::string_view name,
+                      std::string* error);
 
 // D4 (as amended by ruling T2-I1). Windows: a named mutex "Local\doa4-doa2u-importer-<16 lower hex of FNV-1a 64 over
 // the exe folder's identity>", acquired with a zero wait (WAIT_ABANDONED counts as acquired). The identity is the UTF-8
@@ -141,10 +182,11 @@ bool RemoveWorkFolder(const std::filesystem::path& exe_folder, std::string_view 
 // as given, folded the same way. So every spelling the system resolves to one final path shares one lock; the
 // open-failure fallback and SMB server-name aliases can still differ. Other platforms: always held.
 // Create and destroy it on one thread (a mutex is owned by the thread that acquired it, and the same thread may
-// acquire it again).
+// acquire it again). Each package has a lock of its own.
 class FolderLock {
  public:
   explicit FolderLock(const std::filesystem::path& exe_folder);  // tries once, never waits
+  FolderLock(const Package& package, const std::filesystem::path& exe_folder);
   ~FolderLock();                                                // releases when held
   FolderLock(const FolderLock&) = delete;
   FolderLock& operator=(const FolderLock&) = delete;
@@ -212,6 +254,11 @@ struct GetDeps {
 GetResult GetImporter(const std::filesystem::path& exe_folder, const Pin& pin, const GetDeps& deps,
                       const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
                       int swap_fail_at = -1);
+// The same steps for any package, with its folders, lock and noun in the texts. One call makes at most one request and
+// never tries again by itself. deps.unpack must be the package's (GameDeps(package)).
+GetResult GetPackage(const Package& package, const std::filesystem::path& exe_folder, const Pin& pin, const GetDeps& deps,
+                     const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
+                     int swap_fail_at = -1);
 
 // ---- The game's side (Task 4): defined in doa4_doa2u_importer_game.cpp, game target only (no host test links it) -----
 
@@ -220,7 +267,11 @@ GetResult GetImporter(const std::filesystem::path& exe_folder, const Pin& pin, c
 std::optional<Pin> BuiltInPin();
 // P2: BuiltInPin() when !np::rules::IsDevBuild(DOA4_RELEASE_TAG) (a release exe), else nullopt (a self-built exe).
 std::optional<Pin> GameReleasePin();
-// The real deps: updater::GameEnv()'s get, repo and current (the tag); updater::Sha256File; UnpackImporter.
-GetDeps GameDeps();
+// The upscaler's pin, by the same two rules: from doa2u_upscaler_pin.txt (DOA4_UPSCALER_PIN_*), and nullopt in a
+// self-built exe, which never downloads: Decide(kUpscalerPackage, exe, UpscalerPin()) is then kUse when <exe>/upscaler
+// holds the program, else kMissing. A release without the file for its system has no pin either.
+std::optional<Pin> UpscalerPin();
+// The real deps for this package alone: updater::GameEnv()'s get, repo and current (the tag); updater::Sha256File; UnpackPackage.
+GetDeps GameDeps(const Package& package);
 
 }  // namespace doa4::doa2u_importer

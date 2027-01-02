@@ -143,6 +143,35 @@ static void guide_held_at_creation_never_toggles_until_released() {
   CHECK(g.Step(true, true));
 }
 
+static void guide_disabled_ignores_presses_and_rearms_after_reenable() {
+  GuideWatch g;
+  CHECK(!g.Step(false, true, true));    // armed
+  CHECK(!g.Step(true, true, false));    // press while disabled: ignored, disarmed
+  CHECK(!g.Step(false, true, false));   // release while disabled: stays disarmed
+  CHECK(!g.Step(true, true, false));    // second press while disabled: ignored
+  CHECK(!g.Step(false, false, false));  // unfocused release while disabled: stays disarmed
+  CHECK(!g.Step(false, true, true));    // re-enabled while up: re-arms on first idle tick
+  CHECK(g.Step(true, true, true));      // fresh press now toggles
+}
+
+static void guide_reenable_while_held_does_not_toggle_until_released() {
+  GuideWatch g;
+  CHECK(!g.Step(false, true, true));   // armed
+  CHECK(!g.Step(false, true, false));  // disabled while up: disarmed
+  CHECK(!g.Step(true, true, false));   // pressed while disabled
+  CHECK(!g.Step(true, true, true));    // re-enabled while still held: must not toggle
+  CHECK(!g.Step(true, true, true));    // still held: must not toggle
+  CHECK(!g.Step(false, true, true));   // released: re-arms
+  CHECK(g.Step(true, true, true));     // fresh press toggles
+
+  GuideWatch g2;
+  CHECK(!g2.Step(false, true, true));  // armed
+  CHECK(!g2.Step(true, true, false));  // disabled on the exact tick a press arrives: disarmed
+  CHECK(!g2.Step(true, true, true));   // re-enabled while still held: must not toggle
+  CHECK(!g2.Step(false, true, true));  // released: re-arms
+  CHECK(g2.Step(true, true, true));    // fresh press toggles
+}
+
 // ---- NavFeed (HK43) ------------------------------------------------------------------------------------------------
 
 static void nav_edges_from_buttons_and_stick() {
@@ -1035,6 +1064,8 @@ int main() {
   guide_release_with_focus_rearms();
   guide_release_without_focus_rearms();
   guide_held_at_creation_never_toggles_until_released();
+  guide_disabled_ignores_presses_and_rearms_after_reenable();
+  guide_reenable_while_held_does_not_toggle_until_released();
   nav_edges_from_buttons_and_stick();
   nav_stick_threshold_boundaries();
   nav_dpad_and_stick_same_direction_one_down();

@@ -860,6 +860,43 @@ def test_doa2u_portrait_test_cmake_guard(root):
           f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
+# ---- the DOA2U stages' test-build option DOA4_STAGES_TEST_NP, off by default, never in a preset, refused with a release tag
+# or a release build: a player's build never lets a recording use the stages --------------------------------------------
+
+def test_stages_test_np_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_STAGES_TEST_NP\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_STAGES_TEST_NP, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_STAGES_TEST_NP" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_STAGES_TEST_NP: {holders}")
+
+
+def test_stages_test_np_cmake_guard(root):
+    folder = root.replace(os.sep, "/") + "/out/build/win-amd64-release"  # this option has no folder guard
+    code, out = cmake_guard_run(root, 70, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_STAGES_TEST_NP)" in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 71, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_STAGES_TEST_NP=ON with DOA4_RELEASE_TAG=alpha-v0.3.9" in flat
+          and "a release never" in flat and "RECORDED" not in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_STAGES_TEST_NP=OFF"])):
+        code, out = cmake_guard_run(root, 72 + i, "doa2u", folder, *defs)
+        check(code == 0 and "RECORDED" not in out,
+              f"CMake guard: DOA4_STAGES_TEST_NP {defs or 'unset'}: no define: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 74, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON", "DOA4_RPO_RELEASE=ON")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: a release build never" in flat
+          and "RECORDED" not in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
+
+
 def test_rollback_target_cmake_guard(root):
     import json
     text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
@@ -944,9 +981,9 @@ def test_np_build_rpo_test_verbs(root):
     # the DOA2U test-build options (fix 4 review I1; fix 5's DOA4_DOA2U_PORTRAIT_TEST): no preset sets them, so every
     # configure verb clears a cached ON
     check(all(bool(c) and all(w in c[0] for w in ("-DDOA4_DOA2U_TEST_NP=OFF", "-DDOA4_DOA2U_EYE_COUNTERS=OFF",
-                                                  "-DDOA4_DOA2U_PORTRAIT_TEST=OFF"))
+                                                  "-DDOA4_DOA2U_PORTRAIT_TEST=OFF", "-DDOA4_STAGES_TEST_NP=OFF"))
               for c in (plain, test, rel)),
-          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: all three DOA2U test options OFF: {plain} {test} {rel}")
+          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: all four DOA2U test options OFF: {plain} {test} {rel}")
     inh_r, out_ir = calls_of(21, "configure", {"NP_PRESET": REL_PRESET, "NP_FRESH": " --fresh", "NP_RPO_OFF": "",
                                                 "NP_VERB": "configure-rpo-release"})
     check(bool(inh_r) and inh_r[0][:4] == ["--preset", "win-amd64-release", "-DDOA4_RPO_TEST_BUILD=OFF", "-DDOA4_RPO_RELEASE=OFF"]
@@ -2376,7 +2413,7 @@ def test_doa2u_third_party_helper(root):
     listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
     file_pins = [e for e in listed if "!" not in e["path"]]
     unmatched = [e["path"] for e in file_pins if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
-    check(len(file_pins) == 79 and unmatched == [], f"third-party helper: each of the 79 committed paths matches one rule: {unmatched}")
+    check(len(file_pins) == 80 and unmatched == [], f"third-party helper: each of the 80 committed paths matches one rule: {unmatched}")
     # OP-SDD41: the committed member pins are the editor bundle's 224 runtime-pack assets (165 NETCore, 59
     # WindowsDesktop), each sourced by its pack
     member_pins = [e for e in listed if "!" in e["path"]]
@@ -3969,7 +4006,13 @@ def test_generated_is_not_in_this_repository(root):
 
 
 def test_workflows_take_generated_from_the_pin(root):
-    for path, jobs in ((WORKFLOW, 5), (LINUX_WORKFLOW, 1)):
+    macos_workflow = os.path.join(REPO, ".github", "workflows", "macos-build.yml")
+    macos_attach = os.path.join(REPO, ".github", "workflows", "macos-attach.yml")
+    for path, jobs, gen_path, reusable_forwards in (
+            (WORKFLOW, 7, "doa4-recomp/generated", 0),
+            (LINUX_WORKFLOW, 1, "doa4-recomp/generated", 0),
+            (macos_workflow, 1, "generated", 0),
+            (macos_attach, 0, None, 1)):
         t = read(path).decode("utf-8").replace("\r\n", "\n")
         name = os.path.basename(path)
         steps = workflow_steps(t)
@@ -3979,13 +4022,16 @@ def test_workflows_take_generated_from_the_pin(root):
             s = steps[i]
             check(all(re.search(r"(?m)^\s*" + re.escape(l) + r"$", s) for l in (
                 "uses: actions/checkout@v5", "ref: ${{ steps.generated-pin.outputs.commit }}",
-                "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", "path: doa4-recomp/generated", "persist-credentials: false")),
-                f"{name}: the pinned commit, read with the read-only key, into generated/, key not kept: {s}")
+                "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", f"path: {gen_path}", "persist-credentials: false")),
+                f"{name}: the pinned commit, read with the read-only key, into {gen_path}/, key not kept: {s}")
             check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
-        # the game's own checkout empties its folder, so in each job it comes first
-        order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
-        check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
-        check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
+        if gen_path == "doa4-recomp/generated":
+            # the game's own checkout empties its folder, so in each job it comes first
+            order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
+            check(re.fullmatch(f"c(cG){{{jobs}}}c" if jobs > 1 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
+        check(t.count("secrets.GENERATED_READ_KEY") == jobs + reusable_forwards, f"{name}: no other step sees the key")
+        if reusable_forwards:
+            check("uses: ./.github/workflows/macos-build.yml" in t, f"{name}: forwards key only to reusable macos-build.yml")
         check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 
 
@@ -4183,6 +4229,11 @@ def test_pgo_paths_list_agrees(root):
     # src/doa4_costume_art_data.cpp compiles the pack in (#embed), so a new pack is a new game
     check("assets/costume_art/**" in listed and "costume art" in publish_rule(workflow_text()),
           f"paths agree: a new costume art pack starts a release run, and the PUBLISH RULE names it: {listed}")
+    # CMakeLists.txt compiles its stages_version in, by which the game offers the stages again
+    stages = "tools/doa2u_importer/data/expected_stages.json"
+    check(stages in listed and stages in ids.ID_PATHS and "stages" in publish_rule(workflow_text())
+          and stages in read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8"),
+          f"paths agree: a new list of the DOA2U stages starts a release run, and the PUBLISH RULE names it: {listed}")
     check(sorted(ids.ID_PATHS) == want, f"paths agree: pgo_source_id.ID_PATHS {sorted(ids.ID_PATHS)} == the workflow's {want}")
     for p in ids.ID_PATHS:
         check(os.path.exists(os.path.join(REPO, p)), f"paths agree: {p} exists in this repository")
@@ -4236,15 +4287,21 @@ def test_pgo_np_build_wiring(root):
 
 
 def check_no_v3_build_route():
-    """No build route may name the AVX2 CPU level; the sole exemption is tests/host/suitconv_fp_control.cpp."""
+    """No build route may name the AVX2 CPU level outside the narrow runtime-CPUID-gated exemptions."""
     needle = "x86-64-v" + "3"  # built at run time so this file does not match itself
     r = subprocess.run(["git", "grep", "-n", "-I", needle, "--", ".", ":!thirdparty", ":!generated"],
                        cwd=REPO, capture_output=True, text=True)
     # git grep exits 0 (hits) or 1 (none); anything else, or any stderr, means the search did not run
     check(r.returncode in (0, 1) and not r.stderr.strip(), f"git grep ran: rc {r.returncode}, stderr {r.stderr.strip()!r}")
     # one table: file -> text a hit must hold to be exempt (None: every hit in the file).
-    # suitconv_fp_control.cpp is the FMA control (dev PC only).
-    exempt = {"tests/host/suitconv_fp_control.cpp": None}
+    # suitconv_fp_control.cpp is the FMA control (dev PC only); doa4_fpu_v3.cpp is the
+    # runtime-CPUID-gated AVX2+FMA dispatch TU and its host test.
+    exempt = {
+        "CMakeLists.txt": "src/doa4_fpu_v3.cpp",
+        "src/doa4_fpu_v3.cpp": None,
+        "tests/host/run_doa4_fpu_dispatch_test.bat": "doa4_fpu_v3.cpp",
+        "tests/host/suitconv_fp_control.cpp": None,
+    }
 
     def is_exempt(line):
         path, _, rest = line.partition(":")
@@ -5194,6 +5251,7 @@ def read_runner_bat(path):
     import glob
     here = os.path.dirname(os.path.abspath(path)) + os.sep
     text = read(path).decode("utf-8", "replace").replace("\r\n", "\n")
+    text = re.sub(r"\^[ \t]*\n[ \t]*", " ", text)
     lines = [l.strip() for l in text.split("\n")]
     lines = [l for l in lines if l and not re.match(r"(?i)(rem\b|::)", l)]
     var = {}
@@ -5207,7 +5265,7 @@ def read_runner_bat(path):
         return re.search(r"(?<![\w-])clang-cl(?![\w-])", l) is not None
 
     loops, compile_lines, block = [], [], None
-    loop_compiles = python_step = 0
+    loop_compiles = python_step = helper_builds = 0
     for l in lines:
         m = re.fullmatch(r'(?i)(?:if not defined \w+ )?set "?(\w+)=(.*?)"?', l)
         if m:
@@ -5233,6 +5291,8 @@ def read_runner_bat(path):
             continue
         if calls_compiler(l):
             compile_lines.append(l)
+        elif re.match(r'(?i)call\s+"%~dp0build_\w+_host\.bat"', l):
+            helper_builds += 1
         elif re.match(r"(?i)(py|python|python3)(\.exe)?\s", l):
             python_step += 1
     fe = [l for l in compile_lines if "/Fe" in l]
@@ -5243,7 +5303,7 @@ def read_runner_bat(path):
         return re.findall(r'"([^"]+\.cpp)"', expand(l))
 
     shape, raw, options = None, [], []
-    if loop_compiles or link or python_step:
+    if loop_compiles or link or python_step or helper_builds:
         shape = "c"
         exe = re.findall(r'/Fe"%OUT%\\(\w+)\.exe"', text)
         raw = [os.path.join(here, exe[0] + ".cpp")] if exe else []
@@ -5267,7 +5327,7 @@ def read_runner_bat(path):
         elif rel not in sources:
             sources.append(rel)
     return {"shape": shape, "sources": sources, "outside": outside, "options": options,
-            "compile_lines": len(compile_lines) + loop_compiles, "sdk": any("%rexsdk_dir%" in l.lower() for l in lines)}
+            "compile_lines": len(compile_lines) + loop_compiles + helper_builds, "sdk": any("%rexsdk_dir%" in l.lower() for l in lines)}
 
 
 def posix_flags(options):
@@ -5282,7 +5342,7 @@ def posix_flags(options):
     while i < len(options):
         t = options[i]
         i += 1
-        if t in ("/nologo", "/EHsc", "/O2", "/std:c++latest") or t.startswith("/Fo") or t.startswith("/Fe"):
+        if t in ("/nologo", "/EHsc", "/O2", "/W4", "/std:c++latest") or t.startswith("/Fo") or t.startswith("/Fe"):
             continue
         if t.startswith("/std:"):
             out["std"].append(t)
@@ -5322,7 +5382,7 @@ def include_dirs_of(flags):
 
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
-                       "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
+                       "psapi.h", "mmsystem.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
                        "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "tlhelp32.h", "share.h", "io.h", "direct.h",
                        "conio.h")
 # C and C++ standard headers that the sources include inside a Windows-only block (they are no Windows headers).
@@ -6494,6 +6554,29 @@ def test_netplay_release_linux_job(root):
     pj = m_pub.group(1) if m_pub else ""
     check("build-linux" in pj and "release-staging-linux" in pj and "staging-linux" in pj,
           "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
+    check("build-macos" not in pj and "build-macos:" not in t,
+          "netplay-release: does not block Windows/Linux releases on GitHub macOS runner queue (handled by macos-attach.yml)")
+    # macos-attach.yml handles macOS release builds non-blockingly, restricts runners to Xcode 26+ Apple Silicon,
+    # verifies SHA256SUMS before upload, and auto-retries only on GitHub hosted runner acquisition timeouts.
+    ma = read(os.path.join(REPO, ".github", "workflows", "macos-attach.yml")).decode("utf-8").replace("\r\n", "\n")
+    check("types: [published]" in ma and "workflow_dispatch:" in ma,
+          "macos-attach: runs automatically on published releases and supports manual workflow_dispatch retries")
+    check("sha256sum -c" in ma and "gh release upload" in ma and "--clobber" in ma,
+          "macos-attach: verifies SHA256SUMS-macos.txt before uploading assets with --clobber")
+    check("macos-14" not in ma and "macos-15" not in ma,
+          "macos-attach: drops retired macos-14 and Xcode-16.4-incompatible macos-15 runner labels")
+    check("macos-latest" in ma and "macos-26" in ma,
+          "macos-attach: allows only verified Apple Silicon Xcode 26+ runners (macos-latest, macos-26)")
+    m_retry = re.search(r"(?ms)^  retry-on-queue-timeout:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", ma)
+    check(m_retry is not None, "macos-attach: has retry-on-queue-timeout job")
+    rj = m_retry.group(1) if m_retry else ""
+    check("actions: write" in rj and "checks: read" in rj and "contents: read" in rj and "contents: write" not in rj,
+          "macos-attach retry: has actions: write + checks: read + contents: read (never contents: write)")
+    check("GENERATED_READ_KEY" not in rj, "macos-attach retry: never sees GENERATED_READ_KEY")
+    check("tools/macos_retry_check.py" in rj and "gh workflow run macos-attach.yml" in rj,
+          "macos-attach retry: delegates decision to tools/macos_retry_check.py and dispatches macos-attach.yml")
+    check("max_attempts" in rj.lower() or "--max-attempts" in rj,
+          "macos-attach retry: enforces explicit max-attempts cap")
 
 
 def test_cloth_fast_reference(root):
@@ -6515,6 +6598,291 @@ def test_cloth_fast_reference(root):
         f.write(bad)
     p = subprocess.run([sys.executable, "-I", os.path.join(host, os.path.basename(maker)), "--check"], capture_output=True, text=True)
     check(p.returncode == 1 and "is not what" in p.stderr, f"cloth_fast: a stale reference is refused: {p.returncode} {p.stderr}")
+
+
+def test_macos_install_names(root):
+    # otool -L lists LC_ID_DYLIB before the actual dependencies. A copied
+    # Homebrew dylib must get a portable ID, then a valid signature.
+    from pathlib import Path
+    from unittest.mock import patch, call
+    module = load("release_stage_macos")
+    binary = Path(root) / "libMoltenVK.dylib"
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(commands.call_args_list == [
+            call(["install_name_tool", "-id", "@rpath/libMoltenVK.dylib", str(binary)]),
+            call(["codesign", "--force", "--sign", "-", str(binary)]),
+            call(["codesign", "--verify", "--strict", str(binary)])
+        ], "macOS: Homebrew install ID relocated and re-signed")
+    with patch.object(module, "run", return_value=f"{binary}:\n@rpath/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(not commands.called, "macOS: portable library left untouched")
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/lib/unrelated.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        try:
+            module.normalize_bundled_install_name(binary)
+            check(False, "macOS: mismatched library ID must fail")
+        except ValueError:
+            check(not commands.called, "macOS: mismatched library ID rejected without modification")
+    runtime = Path(root) / "runtime"
+    runtime.mkdir()
+    exe = runtime / "dead_or_alive_4"
+    (runtime / "librexbase.dylib").touch()
+    with patch.object(module, "runtime_search_paths", return_value=["@executable_path"]):
+        with patch.object(module, "run", return_value=f"{exe}:\n@rpath/librexbase.dylib (compatibility version 1.0.0)"):
+            module.verify_dependencies(exe, runtime, ["@executable_path"])
+            check(True, "macOS: dependency resolves in packaged runtime")
+        with patch.object(module, "run", return_value=f"{exe}:\n@loader_path/not-present/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: wrong relative path must fail despite matching basename")
+            except ValueError:
+                check(True, "macOS: incorrect actual path rejected")
+        with patch.object(module, "run", return_value=f"{exe}:\n/opt/homebrew/lib/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: actual host load command must fail")
+            except ValueError:
+                check(True, "macOS: actual host dependency rejected")
+
+
+def test_macos_metal_only_archive(root):
+    # An old local build may still have diagnostic Vulkan files. Stage a
+    # fake native runtime with both stale and absent Vulkan to exercise the
+    # actual archive collection without requiring a GPU or Mach-O binaries.
+    from pathlib import Path
+    import tarfile
+    from unittest.mock import patch
+    module = load("release_stage_macos")
+    fake = Path(root) / "source"
+    build = Path(root) / "build"
+    build.mkdir()
+    for name in {"dead_or_alive_4", *module.REQUIRED, "librexgpu-xenos-vulkan.dylib"}:
+        (build / name).touch()
+    stale = build / "vulkan/lib"
+    stale.mkdir(parents=True)
+    (stale / "libvulkan.1.dylib").touch()
+    (stale / "libMoltenVK.dylib").touch()
+    icd = build / "vulkan/share/vulkan/icd.d/MoltenVK_icd.json"
+    icd.parent.mkdir(parents=True)
+    icd.touch()
+    for name in (
+        "tools/run_macos.sh", "Play DOA4 macOS.command", "LICENSE", "THIRD_PARTY_NOTICES.md",
+        "out/sdk-source/rexglue-sdk/LICENSE",
+        "out/sdk-source/rexglue-sdk/docs/licenses/NOTICE",
+        "out/sdk-source/rexglue-sdk/thirdparty/sample/LICENSE",
+        "out/sdk-source/DirectXShaderCompiler/LICENSE.TXT",
+        "out/sdk-source/DirectXShaderCompiler/ThirdPartyNotices.txt",
+        "out/sdk-source/metal-shader-converter/include/LICENSE.txt",
+        "out/sdk-source/metal-shader-converter/include/Acknowledgements.rtf",
+    ):
+        path = fake / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for suffix in ("stale", "clean"):
+        out = Path(root) / suffix
+        if suffix == "clean":
+            (build / "librexgpu-xenos-vulkan.dylib").unlink()
+            shutil.rmtree(build / "vulkan")
+        with patch.object(module, "ROOT", fake), \
+             patch.object(module, "runtime_search_paths", return_value=["@loader_path"]), \
+             patch.object(module, "run", return_value="arm64"), \
+             patch.object(module, "normalize_bundled_install_name"), \
+             patch.object(module, "relocate_sdk_search_paths"), \
+             patch.object(module, "verify_dependencies"):
+            module.stage(build, out, "macos-alpha-v0.4.48", "a" * 40, "b" * 40)
+        archive = next(out.glob("*.tar.gz"))
+        with tarfile.open(archive) as tf:
+            names = tf.getnames()
+        check(any(n.endswith("/librexgpu-xenos-metal.dylib") for n in names),
+              f"macOS {suffix}: Metal driver included")
+        check(not any("/vulkan/" in n or n.endswith("/vulkan") or
+                      Path(n).name.startswith("librexgpu-xenos-vulkan") or
+                      Path(n).name in ("libMoltenVK.dylib", "libvulkan.1.dylib")
+                      for n in names),
+              f"macOS {suffix}: no Vulkan module, runtime or ICD in archive")
+
+
+def test_macos_attach_retry(root):
+    """tools/macos_retry_check.py retries ONLY when build-macos / build failed to acquire a hosted runner."""
+    mod = load("macos_retry_check")
+    tag = "alpha-v0.4.50"
+    want_archive = f"DOA4-{tag}-macOS-arm64.tar.gz"
+    want_sums = "SHA256SUMS-macos.txt"
+
+    def jobs_payload(resolve_conc="success", build_conc="cancelled", runner_id=0, steps=None, attach_conc="skipped"):
+        return [
+            {"id": 101, "name": "resolve", "status": "completed", "conclusion": resolve_conc, "runner_id": 10, "steps": [{"name": "a"}]},
+            {"id": 202, "name": "build-macos / build", "status": "completed", "conclusion": build_conc,
+             "runner_id": runner_id, "steps": [] if steps is None else steps},
+            {"id": 303, "name": "attach", "status": "completed", "conclusion": attach_conc, "runner_id": None, "steps": []},
+        ]
+
+    queue_ann = {
+        202: [
+            "The job was not acquired by Runner of type hosted even after multiple attempts",
+            "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+        ]
+    }
+    # 1. Genuine hosted runner acquisition timeout -> retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, ["DOA4-alpha-v0.4.50-Windows-x64.zip"], tag, attempt=1, max_attempts=24)
+    check(ok, f"macos_retry_check: genuine queue timeout retries: {reason}")
+    ok_none, reason = mod.should_retry(jobs_payload(runner_id=None), queue_ann, [], tag, attempt=7, max_attempts=24)
+    check(ok_none, f"macos_retry_check: runner_id=None queue timeout retries: {reason}")
+    # 2. Real compile failure (like macos-15 xboxkrnl_crypt.cpp) -> MUST NOT retry
+    compile_ann = {202: ["Process completed with exit code 1.", "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."]}
+    ok, reason = mod.should_retry(jobs_payload(build_conc="failure", runner_id=1000000780, steps=[{"name": "build"}]), compile_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok and "cancelled" in reason.lower(), f"macos_retry_check: real compile failure does not retry: {reason}")
+    # 3. Retired / unsupported runner label (like macos-14) -> MUST NOT retry
+    unsup_ann = {202: ["The configuration 'macos-14-arm64-us-default' is not supported"]}
+    ok, reason = mod.should_retry(jobs_payload(), unsup_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok and "annotation" in reason.lower(), f"macos_retry_check: unsupported runner does not retry: {reason}")
+    # 4. Manual human cancel (no 'not acquired by runner' annotation) -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), {202: []}, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: manual cancel without runner annotation does not retry: {reason}")
+    # 5. Runner was assigned or steps ran despite cancel -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(runner_id=999), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: assigned runner does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(steps=[{"name": "Set up job"}]), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: job with executed steps does not retry: {reason}")
+    # 6. Attempt cap reached -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], tag, attempt=24, max_attempts=24)
+    check(not ok and "max" in reason.lower(), f"macos_retry_check: attempt cap stops retries: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], tag, attempt=0, max_attempts=24)
+    check(not ok, f"macos_retry_check: invalid attempt 0 refused: {reason}")
+    # 7. Release already has macOS assets -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [want_archive, want_sums], tag, attempt=1, max_attempts=24)
+    check(not ok and "already" in reason.lower(), f"macos_retry_check: already-attached assets stop retries: {reason}")
+    # 8. resolve failed or attach failed or build succeeded -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(resolve_conc="failure"), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: resolve failure does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(attach_conc="failure"), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: attach failure does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(build_conc="success", runner_id=999, steps=[{"name": "ok"}]), {202: []}, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: succeeded build does not retry: {reason}")
+    # 9. Invalid tag refused
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], "not-a-tag", attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: invalid tag refused: {reason}")
+
+
+def test_ci_shard_ninja(root):
+    """tools/ci_shard_ninja.py partitions compile objects cleanly, merges shard logs/deps, and wires netplay-release.yml."""
+    mod = load("ci_shard_ninja")
+    # 1. Shard spec parsing & POSIX absolute path preservation
+    check(mod.parse_shard_spec("sdk-tp") == ("sdk-tp", 1, 1), "ci_shard_ninja: sdk-tp parses as 1/1")
+    check(mod.parse_shard_spec("host-2of3") == ("host", 2, 3), "ci_shard_ninja: host-2of3 parses as 2/3")
+    check(mod.norm_path("/home/runner/work/build/foo.h") == "/home/runner/work/build/foo.h",
+          "ci_shard_ninja: norm_path preserves leading slash on POSIX absolute paths")
+    check(mod.norm_path("./sub/a.o") == "sub/a.o", "ci_shard_ninja: norm_path strips leading ./")
+    check(mod.classify_output("CMakeFiles/doa4_fpu_dispatch.dir/src/doa4_fpu_v3.cpp.obj") == "host",
+          "ci_shard_ninja: doa4_fpu_dispatch compiles in host shard")
+    for bad in ("unknown", "host-0of2", "host-3of2", "host-1of0"):
+        got = None
+        try:
+            mod.parse_shard_spec(bad)
+        except ValueError:
+            got = "ValueError"
+        check(got == "ValueError", f"ci_shard_ninja: rejects invalid shard spec {bad!r}")
+    # 2. Target-grouped sdk-rex bin-packing keeps each target's objects together and disjoint
+    fake_groups = {
+        "sdk-tp": ["rexglue-sdk/thirdparty/a/CMakeFiles/a.dir/x.c.obj"],
+        "sdk-rex": [
+            "rexglue-sdk/src/kernel/CMakeFiles/rexkernel.dir/a.cpp.obj",
+            "rexglue-sdk/src/kernel/CMakeFiles/rexkernel.dir/b.cpp.obj",
+            "rexglue-sdk/src/base/CMakeFiles/rexbase.dir/c.cpp.obj",
+            "rexglue-sdk/src/base/CMakeFiles/rexbase.dir/d.cpp.obj",
+        ],
+        "host": [f"CMakeFiles/dead_or_alive_4_common.dir/src/f{i}.cpp.obj" for i in range(6)],
+        "recomp": [f"CMakeFiles/dead_or_alive_4_recompiled.dir/r{i}.cpp.obj" for i in range(4)],
+    }
+    s1 = set(mod.select_shard_objects(fake_groups, "sdk-rex-1of2"))
+    s2 = set(mod.select_shard_objects(fake_groups, "sdk-rex-2of2"))
+    check(s1.isdisjoint(s2) and (s1 | s2) == set(fake_groups["sdk-rex"]),
+          f"ci_shard_ninja: sdk-rex 2-way split is disjoint and complete: {s1}, {s2}")
+    t1 = {mod.target_key(p) for p in s1}
+    t2 = {mod.target_key(p) for p in s2}
+    check(t1.isdisjoint(t2), f"ci_shard_ninja: sdk-rex never splits a PCH target across shards: {t1}, {t2}")
+    # 3. Workflow wiring for sharded cloud CI (preserving self-hosted bypass)
+    t = workflow_text()
+    for job_name in ("build-win-compile", "build-linux-compile"):
+        m = re.search(rf"(?ms)^  {job_name}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+        check(m is not None, f"netplay-release: has {job_name} job")
+        jb = m.group(1) if m else ""
+        check("vars.USE_SELF_HOSTED_BUILD != 'true'" in jb, f"netplay-release {job_name}: skipped on self-hosted runners")
+        check("tools/ci_shard_ninja.py build" in jb, f"netplay-release {job_name}: runs ci_shard_ninja.py build")
+    m_win = re.search(r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_lin = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    wj = m_win.group(1) if m_win else ""
+    lj = m_lin.group(1) if m_lin else ""
+    check("tools/ci_shard_ninja.py merge" in wj and "shard-win-*" in wj,
+          "netplay-release build: downloads shard-win-* and runs ci_shard_ninja.py merge")
+    check("tools/ci_shard_ninja.py merge" in lj and "shard-linux-*" in lj,
+          "netplay-release build-linux: downloads shard-linux-* and runs ci_shard_ninja.py merge")
+    # 4. End-to-end synthetic multi-shard build + merge when ninja is available on this machine
+    ninja = shutil.which("ninja")
+    if not ninja and os.name == "nt":
+        vsw = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+        if os.path.isfile(vsw):
+            vs = subprocess.run([vsw, "-latest", "-products", "*", "-property", "installationPath"],
+                                capture_output=True, text=True).stdout.strip()
+            cand = os.path.join(vs, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "Ninja", "ninja.exe")
+            if os.path.isfile(cand):
+                ninja = cand
+    if ninja:
+        ws = os.path.join(root, "shard_ws")
+        shards_dir = os.path.join(root, "shards")
+        os.makedirs(shards_dir, exist_ok=True)
+        py = sys.executable.replace("\\", "/")
+        ext = ".obj" if os.name == "nt" else ".o"
+        deps_block = (
+            "  deps = msvc\n  msvc_deps_prefix = Note: including file: \n"
+            if os.name == "nt" else
+            "  depfile = $out.d\n  deps = gcc\n"
+        )
+        cc_cmd = (
+            f'"{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); '
+            f'open(sys.argv[1],\'wb\').write(b\'O\'); print(\'Note: including file: hdr.h\')" $out'
+            if os.name == "nt" else
+            f'"{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); '
+            f'open(sys.argv[1],\'wb\').write(b\'O\'); open(sys.argv[1]+\'.d\',\'w\').write(sys.argv[1]+\': hdr.h\\n\')" $out'
+        )
+        bn = (
+            f"rule CUSTOM_COMMAND\n"
+            f'  command = "{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); open(sys.argv[1],\'w\').write(\'g\')" $out\n'
+            f"rule CXX_COMPILER__dead_or_alive_4_common_unscanned_Release\n"
+            f"  command = {cc_cmd}\n  description = Building CXX object $out\n{deps_block}"
+            f"rule CXX_EXECUTABLE_LINKER__dead_or_alive_4_Release\n"
+            f'  command = "{py}" -c "import sys; open(sys.argv[1],\'wb\').write(b\'E\')" $out\n'
+            f"  description = Linking CXX executable $out\n"
+            f"build rollback_gen/gen.cpp: CUSTOM_COMMAND hdr.h\n"
+            f"build CMakeFiles/dead_or_alive_4_common.dir/a.cpp{ext}: CXX_COMPILER__dead_or_alive_4_common_unscanned_Release rollback_gen/gen.cpp\n"
+            f"build CMakeFiles/dead_or_alive_4_common.dir/b.cpp{ext}: CXX_COMPILER__dead_or_alive_4_common_unscanned_Release hdr.h\n"
+            f"build dead_or_alive_4: CXX_EXECUTABLE_LINKER__dead_or_alive_4_Release "
+            f"CMakeFiles/dead_or_alive_4_common.dir/a.cpp{ext} CMakeFiles/dead_or_alive_4_common.dir/b.cpp{ext}\n"
+        )
+        for sh in ("host-1of2", "host-2of2"):
+            shutil.rmtree(ws, ignore_errors=True)
+            os.makedirs(ws, exist_ok=True)
+            write(os.path.join(ws, "hdr.h"), b"// h\n")
+            write(os.path.join(ws, "build.ninja"), bn.encode("utf-8"))
+            rc, out = run(os.path.join(TOOLS, "ci_shard_ninja.py"), "build", "--ninja", ninja,
+                          "--build-dir", ws, "--shard", sh, "--jobs", "2",
+                          "--out", os.path.join(shards_dir, sh, "shard.tar"),
+                          "--targets", "dead_or_alive_4")
+            check(rc == 0, f"ci_shard_ninja build {sh}: rc={rc}\n{out}")
+        shutil.rmtree(ws, ignore_errors=True)
+        os.makedirs(ws, exist_ok=True)
+        write(os.path.join(ws, "hdr.h"), b"// h\n")
+        write(os.path.join(ws, "build.ninja"), bn.encode("utf-8"))
+        rc, out = run(os.path.join(TOOLS, "ci_shard_ninja.py"), "merge", "--ninja", ninja,
+                      "--build-dir", ws, "--shards-dir", shards_dir, "--fail-on-recompile",
+                      "--targets", "dead_or_alive_4")
+        check(rc == 0 and "(0 compiles," in out, f"ci_shard_ninja merge: 0 compiles expected: rc={rc}\n{out}")
+        p_link = subprocess.run([ninja, "-C", ws, "dead_or_alive_4"], capture_output=True, text=True)
+        check(p_link.returncode == 0 and "Building CXX" not in p_link.stdout and "Linking CXX" in p_link.stdout,
+              f"ci_shard_ninja link after merge: links with 0 compiles: rc={p_link.returncode}\n{p_link.stdout}")
 
 
 def main():

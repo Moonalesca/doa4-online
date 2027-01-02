@@ -618,10 +618,10 @@ static void TestBytesNeeded() {
   uint64_t refs = 0;
   for (const SuitRecipe& s : Suits()) refs += s.out_tpr_size + s.out_cat_size;
   const std::string manifest = ReferenceManifestText(Suits());
-  // All 367 suits (proto-4d): check BytesNeeded equals refs / 4 + manifest + 64 MiB and matches pinned manifest size.
+  // All 367 suits (proto-4h): check BytesNeeded equals refs / 4 + manifest + 64 MiB and matches pinned manifest size.
   CKF(manifest.size() == 62940, "manifest %zu", manifest.size());
-  CKF(BytesNeeded() == 1019869232ull, "BytesNeeded %llu", (unsigned long long)BytesNeeded());
-  CK(refs == 3810789712ull);
+  CKF(BytesNeeded() == 1019886640ull, "BytesNeeded %llu", (unsigned long long)BytesNeeded());
+  CK(refs == 3810859344ull);
   CK(BytesNeeded() == refs / 4 + manifest.size() + (uint64_t(64) << 20));
   CK(BytesNeeded() != refs / 4 + 2 * manifest.size() + (uint64_t(64) << 20));
   // What a full import really puts on the disk at its worst moment, measured on proto-4b (2026-12-23): the pack, the copy
@@ -667,7 +667,7 @@ static void TestDefaultsAreProduction() {
   const ImportResult r = job->result();
   CKF(Is(r, Outcome::kWrongDisc), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
   CK(!r.detail.empty());
-  CKF(r.bytes_needed == 1019869232ull, "bytes_needed %llu", (unsigned long long)r.bytes_needed);
+  CKF(r.bytes_needed == 1019886640ull, "bytes_needed %llu", (unsigned long long)r.bytes_needed);
   CK(r.bytes_free > 0);  // the production free_bytes ran
   CK_SAME(before, SnapTree(w.root), "the root after a refused default import");
   // 2. The fake tables with the production read and convert hooks: the real ReadSuitInputs cannot read the real entries out of

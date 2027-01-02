@@ -1,5 +1,6 @@
 // Guest audio safety hooks for Avatar TV spectating and all stages (see doa4_audio_guard.h).
 #include "doa4_audio_guard.h"
+#include "doa4_sdk.h"
 
 #include <atomic>
 #include <cmath>
@@ -69,26 +70,44 @@ std::atomic<uint64_t> g_init_fail_caught{0};
 std::atomic<uint64_t> g_pending_reap_marked{0};
 std::atomic<uint64_t> g_reverb_nan_caught{0};
 
-bool ValidPtr(uint32_t addr) {
-  return addr >= 0x00010000u && uint64_t(addr) < kGuestFlatEnd;
+bool ValidRange(uint32_t addr, uint32_t size, bool write = false) {
+  return addr >= 0x00010000u && size != 0u &&
+         uint64_t(addr) + size <= kGuestFlatEnd &&
+         doa4::sdk::IsGuestMapped(addr, size, write);
 }
 
-uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
-  return rex::memory::load_and_swap<uint32_t>(base + addr);
+bool ValidPtr(uint32_t addr) {
+  return ValidRange(addr, 1);
+}
+
+// Match the recompiler's address translation, which adds the physical alias
+// offset on ARM64 hosts with 16 KiB pages. On other hosts GuestPtr is base+addr.
+uint8_t* AudioGuestPtr(uint8_t* base, uint32_t addr) {
+  return rex::memory::GuestPtr(base, addr);
+}
+
+uint32_t LoadU32(uint8_t* base, uint32_t addr) {
+  if (!ValidRange(addr, 4)) return 0u;
+  return rex::memory::load_and_swap<uint32_t>(AudioGuestPtr(base, addr));
 }
 
 void StoreU32(uint8_t* base, uint32_t addr, uint32_t v) {
-  DOA4_RB_ANNOUNCE(base + addr, 4);
-  rex::memory::store_and_swap<uint32_t>(base + addr, v);
+  if (!ValidRange(addr, 4, true)) return;
+  auto* ptr = AudioGuestPtr(base, addr);
+  DOA4_RB_ANNOUNCE(ptr, 4);
+  rex::memory::store_and_swap<uint32_t>(ptr, v);
 }
 
-float LoadF32(const uint8_t* base, uint32_t addr) {
-  return rex::memory::load_and_swap<float>(base + addr);
+float LoadF32(uint8_t* base, uint32_t addr) {
+  if (!ValidRange(addr, 4)) return 0.0f;
+  return rex::memory::load_and_swap<float>(AudioGuestPtr(base, addr));
 }
 
 void StoreF32(uint8_t* base, uint32_t addr, float v) {
-  DOA4_RB_ANNOUNCE(base + addr, 4);
-  rex::memory::store_and_swap<float>(base + addr, v);
+  if (!ValidRange(addr, 4, true)) return;
+  auto* ptr = AudioGuestPtr(base, addr);
+  DOA4_RB_ANNOUNCE(ptr, 4);
+  rex::memory::store_and_swap<float>(ptr, v);
 }
 
 void SanitizeVoiceNodeSpread(uint8_t* base, uint32_t node) {
@@ -116,8 +135,10 @@ void CallLeaveCs(PPCContext& ctx, uint8_t* base, uint32_t cs_addr) {
 REX_HOOK_RAW(sub_8277A998) {
   const uint32_t voice_bank = ctx.r3.u32;
   const uint32_t req = ctx.r4.u32;
-  if (!base || !ValidPtr(voice_bank) || !ValidPtr(req)) {
-    __imp__sub_8277A998(ctx, base);
+  if (!base || !ValidRange(voice_bank, 0x20, true) || !ValidRange(req, 0x7C)) {
+    // The original routine dereferences both arguments too; a fallback
+    // would repeat the same invalid memory access.
+    ctx.r3.s64 = -1;
     return;
   }
 
@@ -127,17 +148,27 @@ REX_HOOK_RAW(sub_8277A998) {
   __imp__RtlEnterCriticalSection(ctx, base);
 
   uint32_t tail = LoadU32(base, voice_bank + kVoiceBankListHeadOff);
-  if (!ValidPtr(tail)) {
+  // Only a null next link marks a valid tail. Do not turn an invalid or
+  // cyclic link into a new voice, which would overwrite unrelated memory.
+  bool found_tail = false;
+  for (uint32_t guard = 0; guard < 4096u; ++guard) {
+    if ((tail & 3u) != 0u || !ValidRange(tail, kVoiceNodeNextOff + 4u, true)) break;
+    const uint32_t next = LoadU32(base, tail + kVoiceNodeNextOff);
+    if (next == 0u) {
+      found_tail = true;
+      break;
+    }
+    tail = next;
+  }
+  if (!found_tail) {
+    static std::atomic<uint32_t> invalid_voice_lists{0};
+    if (invalid_voice_lists.fetch_add(1, std::memory_order_relaxed) < 8u) {
+      REXLOG_WARN("[doa4][AUDIO] invalid or cyclic voice list at {:08X}; rejecting unsafe allocation", tail);
+    }
     CallLeaveCs(ctx, base, cs_addr);
     ctx.r3.s64 = -1;
     ctx.lr = saved_lr;
     return;
-  }
-  uint32_t guard = 0;
-  while (guard++ < 4096u) {
-    const uint32_t next = LoadU32(base, tail + kVoiceNodeNextOff);
-    if (!ValidPtr(next)) break;
-    tail = next;
   }
 
   // Allocate and construct primary voice node.
@@ -146,12 +177,12 @@ REX_HOOK_RAW(sub_8277A998) {
   ctx.r5.u64 = 2u;
   sub_8277C718(ctx, base);
   uint32_t n1 = ctx.r3.u32;
-  if (ValidPtr(n1)) {
+  if (ValidRange(n1, kVoiceNodeSize, true)) {
     ctx.r3.u64 = n1;
     sub_8277DAE0(ctx, base);
     n1 = ctx.r3.u32;
   }
-  if (!ValidPtr(n1)) {
+  if (!ValidRange(n1, kVoiceNodeSize, true)) {
     CallLeaveCs(ctx, base, cs_addr);
     ctx.r3.s64 = -1;
     ctx.lr = saved_lr;
@@ -192,7 +223,7 @@ REX_HOOK_RAW(sub_8277A998) {
   float reverb_send = 0.0f;
   if (LoadU32(base, req + 112u) != 0u) {
     const uint32_t ptr = LoadU32(base, req + 116u);
-    if (ValidPtr(ptr)) reverb_send = LoadF32(base, ptr);
+    if (ValidRange(ptr, 4)) reverb_send = LoadF32(base, ptr);
   } else {
     reverb_send = LoadF32(base, req + 120u);
   }
@@ -203,14 +234,14 @@ REX_HOOK_RAW(sub_8277A998) {
     ctx.r5.u64 = 2u;
     sub_8277C718(ctx, base);
     uint32_t n2 = ctx.r3.u32;
-    if (ValidPtr(n2)) {
+    if (ValidRange(n2, kVoiceNodeSize, true)) {
       ctx.r3.u64 = n2;
       sub_8277DAE0(ctx, base);
       n2 = ctx.r3.u32;
     }
     // If optional reverb-node allocation fails, keep the already-linked primary handle (rc1) rather than
     // returning -1 and orphaning the primary voice.
-    if (ValidPtr(n2)) {
+    if (ValidRange(n2, kVoiceNodeSize, true)) {
       StoreU32(base, n2 + kVoiceNodeNextOff, 0u);
       StoreU32(base, n2 + kVoiceNodePrevOff, 0u);
       ctx.r3.u64 = voice_bank;
@@ -292,8 +323,8 @@ REX_HOOK_RAW(sub_82541B80) {
 // preserving 0x3xxxxxxx, 0x7xxxxxxx, 0x9xxxxxxx, and 0xFxxxxxxx.
 REX_HOOK_RAW(sub_823EB380) {
   if (base && ValidPtr(ctx.r3.u32)) {
-    const uint8_t rec_phase = base[ctx.r3.u32] & 0x7u;
-    const uint8_t prev_phase = base[kPrevPhaseByteAddr];
+    const uint8_t rec_phase = *AudioGuestPtr(base, ctx.r3.u32) & 0x7u;
+    const uint8_t prev_phase = *AudioGuestPtr(base, kPrevPhaseByteAddr);
     const uint32_t tv_flag = LoadU32(base, kAvatarTvFlagAddr);
     if (ShouldStopAvatarTvStageVoices(rec_phase, prev_phase, tv_flag)) {
       const uint32_t eng = LoadU32(base, kSndEnginePtrAddr);
@@ -354,18 +385,31 @@ REX_HOOK_RAW(sub_8296C020) {
   const uint32_t reverb = ctx.r3.u32;
   const uint32_t out_arr = ctx.r5.u32;
   const uint32_t sample_count = ctx.r6.u32;
-  const bool have_out = base != nullptr && ValidPtr(out_arr) && sample_count > 0u && sample_count <= 4096u;
+  const bool have_out = base != nullptr && ValidRange(out_arr, 5u * 4u) && sample_count > 0u && sample_count <= 4096u;
   if (have_out) {
     for (int ch = 0; ch < 5; ++ch) {
       out_ptrs[ch] = LoadU32(base, out_arr + uint32_t(ch) * 4u);
     }
   }
   __imp__sub_8296C020(ctx, base);
-  if (have_out && SanitizeBigEndianReverbBuffers(base, out_ptrs, sample_count, kGuestFlatEnd)) {
-    if (ValidPtr(reverb) && uint64_t(reverb) + 0x68u <= kGuestFlatEnd) {
+  uint8_t* out_channels[5]{};
+  if (have_out) {
+    for (int ch = 0; ch < 5; ++ch) {
+      if (ValidRange(out_ptrs[ch], sample_count * 4u, true)) {
+        out_channels[ch] = AudioGuestPtr(base, out_ptrs[ch]);
+      }
+    }
+  }
+  if (have_out && SanitizeBigEndianReverbChannels(out_channels, sample_count,
+        [](uint8_t* ptr, size_t bytes) {
+          DOA4_RB_ANNOUNCE(ptr, bytes);
+          (void)ptr;
+          (void)bytes;
+        })) {
+    if (ValidRange(reverb, 0x68u, true)) {
       const uint32_t saved_vtable = LoadU32(base, reverb);
       uint8_t saved_params[kReverbParamsBytes]{};
-      std::memcpy(saved_params, base + reverb + kReverbParamsOff, kReverbParamsBytes);
+      std::memcpy(saved_params, AudioGuestPtr(base, reverb + kReverbParamsOff), kReverbParamsBytes);
       const float saved_sample_rate = LoadF32(base, reverb + kReverbSampleRateOff);
       const float saved_wet_mix = LoadF32(base, reverb + kReverbWetMixOff);
       const uint32_t saved_input_mode = LoadU32(base, reverb + kReverbInputModeOff);
@@ -394,7 +438,9 @@ REX_HOOK_RAW(sub_8296C020) {
       if (std::isfinite(saved_sample_rate) && saved_sample_rate > 0.0f && std::isfinite(saved_wet_mix)) {
         StoreF32(base, reverb + kReverbSampleRateOff, saved_sample_rate);
         StoreF32(base, reverb + kReverbWetMixOff, saved_wet_mix);
-        std::memcpy(base + reverb + kReverbParamsOff, saved_params, kReverbParamsBytes);
+        auto* params = AudioGuestPtr(base, reverb + kReverbParamsOff);
+        DOA4_RB_ANNOUNCE(params, kReverbParamsBytes);
+        std::memcpy(params, saved_params, kReverbParamsBytes);
         ctx.r3.u64 = reverb;
         ctx.r4.u64 = reverb + kReverbParamsOff;
         sub_829723B0(ctx, base);

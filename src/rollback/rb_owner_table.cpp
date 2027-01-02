@@ -254,6 +254,7 @@ const std::vector<uint32_t>& StaticRbD3dSurfaceSlots() {
       0x831A68F4u, 0x831A68F8u,  // sub_825CD398 (VS/PS)
       0x831A6B64u,               // sub_825D9FD8 (VS)
       0x831A71C4u, 0x831A71C8u, 0x831A71CCu, 0x831A71D0u, 0x831A71D4u, 0x831A71D8u,  // sub_826B5308 (VS/PS)
+      0x831A7914u, 0x831A791Cu,  // sub_827160F8 planar-reflection water VS/PS (patched via doa4_water_reflection_edge_hooks)
       0x831A79D8u, 0x831A79DCu, 0x831A79E0u,  // sub_82685E70 / sub_82595268 (VS/PS)
       0x831A7AB8u,               // sub_82765790 (D3DSurface*)
       0x8342DA48u, 0x8342DA4Cu,  // sub_8258EBE0 Stage 0x0C slot 0 (0x83421E70 + 0xBBD8 / +0xBBDC)

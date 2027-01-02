@@ -147,6 +147,12 @@ MakeReport MakeMissing(const SlotTable& slots, const std::array<MakeDef, kSlotCo
 // is not usable.
 size_t MakeInMemory(const std::array<MakeDef, kSlotCount>& defs, const std::filesystem::path& game_root,
                     const GuestBytes& guest, const Generator& generate, unsigned threads, Status* status);
+// Zero-disk-footprint lazy in-memory loader: verifies each slot's retail archive sources once at startup, installs a
+// thread-safe lazy afs::Source that reports the exact SlotDef::size immediately and runs `generate` on demand on the
+// first Read() of that slot (caching the SHA-1-verified bytes in memory and falling back to the retail stand-in if
+// generation fails). Writes nothing to disk and holds no files open under colour_costumes/.
+Status LoadLazyInMemory(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs,
+                        const std::filesystem::path& game_root, const GuestBytes& guest, Generator generate);
 std::string MakeTempTag();  // "<process id>-<steady clock ticks>"
 
 }  // namespace doa4::colour_costumes

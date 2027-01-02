@@ -94,6 +94,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_doa2u_stages.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "rollback/rb_announce.h"
 #include "rpo_economy.h"
@@ -101,6 +102,7 @@
 #include "rpo_max_ping_hooks.h"
 #include "rpo_promo_hooks.h"
 #include "rpo_promos.h"
+#include "rpo_wire.h"
 
 REX_EXTERN(__imp__sub_8239F198);
 REX_EXTERN(__imp__sub_8239F550);
@@ -189,6 +191,8 @@ struct ActiveMatchInfo {
   uint32_t match_seq = 0;
   uint8_t local_team = 0;
   bool unranked_alpha = false;
+  bool unranked_stage = false;
+  bool unranked_crossplay = false;
 };
 
 struct LocalOnlineStatsSnapshot {
@@ -201,7 +205,7 @@ struct LocalOnlineStatsSnapshot {
 
 std::mutex g_mu;
 ActiveMatchInfo g_active_match;
-bool g_last_match_unranked_alpha = false;
+bool g_last_match_unranked = false;
 std::array<uint8_t, 8> g_last_match_unranked_sid{};
 uint32_t g_next_match_seq = 0;
 bool g_has_last_equip = false;
@@ -458,10 +462,10 @@ void HandlePromoPresentAfterRun(PPCContext& ctx, uint8_t* base, const ShopPurcha
   TriggerProfileSave(ctx, base);
 }
 
-bool IsLastMatchUnrankedAlphaForCurrentRoom() {
+bool IsLastMatchUnrankedForCurrentRoom() {
   const auto cur_sid = live::CurrentRoomSid();
   std::lock_guard<std::mutex> lock(g_mu);
-  if (!cur_sid || !g_last_match_unranked_alpha || g_last_match_unranked_sid != *cur_sid) {
+  if (!cur_sid || !g_last_match_unranked || g_last_match_unranked_sid != *cur_sid) {
     return false;
   }
   return true;
@@ -588,7 +592,7 @@ bool PollButtonA(PPCContext& ctx, uint8_t* base) {
 void ResetHookState() {
   std::lock_guard<std::mutex> lock(g_mu);
   g_active_match = {};
-  g_last_match_unranked_alpha = false;
+  g_last_match_unranked = false;
   g_last_match_unranked_sid.fill(0);
   g_next_match_seq = 0;
   g_has_last_equip = false;
@@ -821,14 +825,17 @@ REX_HOOK_RAW(sub_823E95E0) {
   const bool tag_pre = (LoadU8(base, kMatchTagFlagAddr) != 0u);
   const bool unranked_alpha =
       doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag_pre);
+  const bool unranked_stage = doa4::doa2u_stages::IsDoa2uMatchStage(base);
+  const bool unranked_crossplay = doa4::rpo::live::CurrentRoomCrossplay();
+  const bool unranked = doa4::rpo::economy::IsUnrankedBout(unranked_alpha, unranked_stage, unranked_crossplay);
   LocalOnlineStatsSnapshot pre_stats{};
-  if (unranked_alpha) {
+  if (unranked) {
     pre_stats = SnapshotLocalOnlineStats(base);
   }
 
   __imp__sub_823E95E0(ctx, base);
 
-  if (unranked_alpha) {
+  if (unranked) {
     RestoreLocalOnlineStats(base, pre_stats);
   }
 
@@ -891,14 +898,17 @@ REX_HOOK_RAW(sub_823E95E0) {
       g_next_match_seq = 1u;
     }
     seq = g_next_match_seq;
-    g_active_match = {true, *sid, seq, local_team, unranked_alpha};
-    if (!unranked_alpha) {
-      g_last_match_unranked_alpha = false;
+    g_active_match = {true, *sid, seq, local_team, unranked_alpha, unranked_stage, unranked_crossplay};
+    if (!unranked) {
+      g_last_match_unranked = false;
       g_last_match_unranked_sid.fill(0);
     }
   }
 
-  if (unranked_alpha) {
+  // Send MatchStartEx only for client-attested Alpha-152 / DOA2U stage flags so wire
+  // MatchStartFlagsMask remains strictly 0x03; crossplay rooms send plain MatchStart (70)
+  // while the server enforces unrankedCrossplay authoritatively via s.rooms.IsCrossplay(sid).
+  if (unranked_alpha || unranked_stage) {
     doa4::rpo::wire::MatchStartEx msg{};
     msg.sid = *sid;
     msg.match_seq = seq;
@@ -907,7 +917,8 @@ REX_HOOK_RAW(sub_823E95E0) {
     msg.rounds = rounds;
     msg.team_a = std::move(team_a);
     msg.team_b = std::move(team_b);
-    msg.flags = doa4::rpo::wire::kMatchStartFlagUnrankedAlpha;
+    msg.flags = (unranked_alpha ? doa4::rpo::wire::kMatchStartFlagUnrankedAlpha : 0u) |
+                (unranked_stage ? doa4::rpo::wire::kMatchStartFlagUnrankedStage : 0u);
     doa4::rpo::live::SendMatchStartEx(msg);
   } else {
     doa4::rpo::wire::MatchStart msg{};
@@ -949,16 +960,21 @@ REX_HOOK_RAW(sub_823E98D8) {
       (active_flag != 0u) &&
       (match_info.unranked_alpha ||
        (doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag)));
+  const bool unranked_stage =
+      (active_flag != 0u) && (match_info.unranked_stage || doa4::doa2u_stages::IsDoa2uMatchStage(base));
+  const bool unranked_crossplay =
+      (active_flag != 0u) && (match_info.unranked_crossplay || doa4::rpo::live::CurrentRoomCrossplay());
+  const bool unranked = doa4::rpo::economy::IsUnrankedBout(unranked_alpha, unranked_stage, unranked_crossplay);
 
   LocalOnlineStatsSnapshot pre_stats{};
-  if (unranked_alpha) {
+  if (unranked) {
     pre_stats = SnapshotLocalOnlineStats(base);
     doa4::rpo::live::SetSuppressStatsWrite(true);
   }
 
   __imp__sub_823E98D8(ctx, base);
 
-  if (unranked_alpha) {
+  if (unranked) {
     doa4::rpo::live::SetSuppressStatsWrite(false);
     // On normal match endings (*(u8*)0x830ACFBE == 0), DOA4 calls sub_823EA018 immediately after
     // sub_823E98D8 returns. Run it before restoring local GP so the winner's predicted Zack Cash
@@ -968,11 +984,11 @@ REX_HOOK_RAW(sub_823E98D8) {
     RestoreLocalOnlineStats(base, pre_stats);
     const auto cur_sid = doa4::rpo::live::CurrentRoomSid();
     std::lock_guard<std::mutex> lock(g_mu);
-    g_last_match_unranked_alpha = true;
+    g_last_match_unranked = true;
     g_last_match_unranked_sid = match_info.valid ? match_info.sid : cur_sid.value_or(std::array<uint8_t, 8>{});
   } else if (active_flag != 0u) {
     std::lock_guard<std::mutex> lock(g_mu);
-    g_last_match_unranked_alpha = false;
+    g_last_match_unranked = false;
     g_last_match_unranked_sid.fill(0);
   }
 
@@ -1011,32 +1027,34 @@ REX_HOOK_RAW(sub_824B0298) {
   const uint8_t rounds =
       std::clamp<uint8_t>(static_cast<uint8_t>((LoadU8(base, kMatchRoundsRawAddr) & 0x7Fu) + 1u), 1u, 5u);
 
-  bool skip_bonus_for_unranked_alpha = false;
+  const bool is_crossplay = doa4::rpo::live::CurrentRoomCrossplay();
+  bool skip_bonus_for_unranked = false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!sid || g_last_match_unranked_sid != *sid) {
-      g_last_match_unranked_alpha = false;
+      g_last_match_unranked = false;
       g_last_match_unranked_sid.fill(0);
     }
-    skip_bonus_for_unranked_alpha = g_last_match_unranked_alpha;
+    skip_bonus_for_unranked = g_last_match_unranked || is_crossplay;
   }
 
   LocalOnlineStatsSnapshot pre_stats{};
-  if (skip_bonus_for_unranked_alpha) {
+  if (skip_bonus_for_unranked) {
     pre_stats = SnapshotLocalOnlineStats(base);
   }
 
   __imp__sub_824B0298(ctx, base);
 
-  if (skip_bonus_for_unranked_alpha) {
+  if (skip_bonus_for_unranked) {
     RestoreLocalOnlineStats(base, pre_stats);
   }
 
-  // Always send the claim to the server even when skip_bonus_for_unranked_alpha is true:
-  // ClaimRoomBonus refuses tainted Tournament/Team runs with StatusInvalid (zero GP) while
-  // atomically resetting tourneyTainted / teamTainted so the next clean run in the same room
-  // is not permanently poisoned, and refuses Survival-100 when survivalWins < 100.
-  if (pending != 0 && sid) {
+  // Always send the claim to the server in non-crossplay rooms even when skip_bonus_for_unranked
+  // is true: ClaimRoomBonus refuses tainted Tournament/Team runs with StatusInvalid (zero GP)
+  // while atomically resetting tourneyTainted / teamTainted so the next clean run in the same room
+  // is not permanently poisoned, and refuses Survival-100 when survivalWins < 100. Crossplay
+  // rooms are always unranked, so skip sending RoomBonusClaim entirely.
+  if (pending != 0 && sid && !is_crossplay) {
     doa4::rpo::wire::RoomBonusClaim msg{};
     msg.sid = *sid;
     msg.track = track;
@@ -1147,7 +1165,7 @@ REX_HOOK_RAW(sub_8239F198) {
     return;
   }
   using namespace doa4::rpo::economy_hooks;
-  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+  if (!IsLastMatchUnrankedForCurrentRoom()) {
     return;
   }
   const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
@@ -1175,7 +1193,7 @@ REX_HOOK_RAW(sub_8239F550) {
     return;
   }
   using namespace doa4::rpo::economy_hooks;
-  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+  if (!IsLastMatchUnrankedForCurrentRoom()) {
     __imp__sub_8239F550(ctx, base);
     return;
   }

@@ -21,7 +21,7 @@
 //           notification queued so far visible to the guest and counts the ones the guest dequeued since
 //           the last boundary (pr_notify); the fix itself is in np_det.cpp / sdk-np0 xnotifylistener.cpp.
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +35,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "../doa4_jukebox_runtime.h"
 
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
@@ -356,7 +358,7 @@ void CriPass(PPCContext& ctx, uint8_t* base) {
   if (!g_cri_ready.load(std::memory_order_acquire)) return;
   Count(kPrCriPasses);
   const PPCContext saved = ctx;  // a call inside a hook: every register as it was
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
 #if defined(DOA4_ROLLBACK)
   // Keep CRI server QPC/tick/filetime reads from perturbing the main thread's virtual clock, so
   // live passes (CriPass runs) and RerunHold re-sim passes (CriPass skipped) produce identical
@@ -373,7 +375,7 @@ void CriPass(PPCContext& ctx, uint8_t* base) {
   RestoreCurrentThreadClock(saved_clock);
 #endif
   ctx = saved;
-  _mm_setcsr(csr);  // the cached flush mode in ctx must match the hardware again
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);  // the cached flush mode in ctx must match the hardware again
 }
 
 #if defined(DOA4_ROLLBACK)
@@ -382,7 +384,7 @@ void CriPass(PPCContext& ctx, uint8_t* base) {
 // (2 and 6) untouched and preserves registers, MXCSR, virtual clock, and dead guest stack bytes.
 void AdxfServerPass(PPCContext& ctx, uint8_t* base) {
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const doa4::np::ThreadClock saved_clock = SaveCurrentThreadClock();
   uint8_t stack_below[4096];
   uint8_t stack_params[32];
@@ -403,7 +405,7 @@ void AdxfServerPass(PPCContext& ctx, uint8_t* base) {
   }
   RestoreCurrentThreadClock(saved_clock);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 #endif
 
@@ -717,6 +719,16 @@ REX_HOOK_RAW(sub_824F1360) {
 #else
   if (On(kAudio) && IsMainThread()) g_limiter_n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
 #endif
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Record transitions only. Keep the guest limiter and rollback schedule intact.
+  static thread_local uint32_t last_vblanks = 1;
+  const uint32_t requested = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
+  const uint32_t vblanks = requested > 1 ? requested : 1;
+  if (vblanks != last_vblanks) {
+    REXLOG_INFO("[doa4][PACING] guest limiter requested {} vblanks (previous {})", vblanks, last_vblanks);
+    last_vblanks = vblanks;
+  }
+#endif
   __imp__sub_824F1360(ctx, base);
   g_limiter_pending = 0;
   g_limiter_sched = false;
@@ -834,6 +846,7 @@ REX_HOOK_RAW(sub_8242A168) {
     return;
   }
   NoteMovieStart(base, index, lr, "plays");
+  doa4::jukebox::OnGuestMovieStart();
   __imp__sub_8242A168(ctx, base);
 }
 
@@ -972,11 +985,11 @@ REX_HOOK_RAW(sub_829C9958) {
   rex::memory::store_and_swap<uint32_t>(base + obj + 60, id);
   if (fn) {
     const PPCContext saved = ctx;
-    const unsigned csr = _mm_getcsr();
+    const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
     ctx.r3.u64 = arg;
     REX_CALL_INDIRECT_FUNC(fn);
     ctx = saved;
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   }
   static std::atomic<int> logged{0};
   if (logged.fetch_add(1) < 4) {

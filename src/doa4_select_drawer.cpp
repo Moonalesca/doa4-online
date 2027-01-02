@@ -40,7 +40,7 @@
 // ("main thread only", doa4_doa2u_select.h). Not covered by a host test (no runner builds this file): ListWindow and
 // RowSprites are (tests/host/select_window_host_test.cpp).
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <array>
 #include <atomic>
@@ -145,12 +145,12 @@ void PublishLiveBadge(PPCContext& __restrict ctx, uint8_t* base, uint32_t select
     return;
   }
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = select;
   sub_825261B8(ctx, base);
   const uint32_t panel = ctx.r3.u32;
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   if (panel >= 4u) {
     cf::HideOverlayBadge(player_idx);
     return;
@@ -262,10 +262,11 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);
   const uint32_t actual_count =
       random_slot ? doa4::random_costume_slot::ActualCountFromList(count) : count;
-  const bool can_filter = player_idx >= 0 && !open && cf::AnyFilteredCharacters() &&
+  const auto slot_cat = cf::CatalogForPlayer(player_idx);
+  const bool can_filter = player_idx >= 0 && !open && cf::AnyFilteredCharactersOrRemote() &&
                           character < doa4::costumes::kCharCount &&
                           doa4_costume_filter_slot_allowed(base, player_idx) &&
-                          cf::LiveCatalog().HasMultipleCategories(int(character), actual_count);
+                          slot_cat->HasMultipleCategories(int(character), actual_count);
   const bool random_blocked = random_slot && !open && player_idx >= 0 && character < doa4::costumes::kCharCount &&
                               doa4_costume_filter_random_blocked(ctx, base, select, player_idx, int(character));
   if (can_filter) {
@@ -275,9 +276,9 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
     PublishLiveBadge(ctx, base, select, player_idx, in_state2, cat);
     if (cat != cf::Category::kAll) {
       const uint32_t filtered_count =
-          cf::LiveCatalog().FilteredListCount(int(character), actual_count, cat, random_slot);
+          slot_cat->FilteredListCount(int(character), actual_count, cat, random_slot);
       const uint32_t filtered_cursor =
-          cf::LiveCatalog().RealToFilteredRow(int(character), actual_count, count, cat, random_slot, cursor);
+          slot_cat->RealToFilteredRow(int(character), actual_count, count, cat, random_slot, cursor);
       const uint32_t prev_f = known ? g_filter_previous[player].load(std::memory_order_relaxed) : 0u;
       const sw::ListView view = sw::ListWindow(false, 0, 0, 0, filtered_cursor, filtered_count, prev_f);
       window.first = view.first;
@@ -406,7 +407,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   const uint8_t pos_layer = base[kPosition + 34] != 0u ? uint8_t(0) : base[kPosition + 33];
   const uint8_t layer = uint8_t(pos_layer + base[draw + 20]);
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
   ctx.r1.u32 = sp;
   const uint32_t text_draw = sp + 16u;
@@ -434,7 +435,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   ctx.r4.u64 = 0u;
   sub_823BB568(ctx, base);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 // One drawn row, in place of the body's `bl 0x823bb470`: r31 is the costume, r3 the draw struct (r1 + 96), and the

@@ -92,6 +92,22 @@ inline __m128i PermuteBytes(__m128i a, __m128i b, __m128i c) {
   const __m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e), simde_mm_slli_epi32(c, 3));
 }
+inline simde__m128 DotProduct3(simde__m128 a, simde__m128 b, bool = true) {
+  return simde_mm_dp_ps(a, b, 0xEF);
+}
+inline simde__m128 MultiplyAdd(simde__m128 a, simde__m128 b, simde__m128 c, bool = true) {
+  return simde_mm_add_ps(simde_mm_mul_ps(a, b), c);
+}
+inline simde__m128 NegativeMultiplySubtract(simde__m128 a, simde__m128 b, simde__m128 c, bool = true) {
+  return simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(a, b), c),
+                         simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(0x80000000u))));
+}
+inline simde__m128 ReciprocalEstimate(simde__m128 v, bool = true) {
+  return simde_mm_div_ps(simde_mm_set1_ps(1.0f), v);
+}
+inline simde__m128 ReciprocalSqrtEstimate(simde__m128 v, bool = true) {
+  return simde_mm_div_ps(simde_mm_set1_ps(1.0f), simde_mm_sqrt_ps(v));
+}
 }  // namespace rex::ppc::simd
 
 // Row n: the bytes of a 16-byte block from offset n on, reversed into the high end (lvlx); row 0 is a whole vector.

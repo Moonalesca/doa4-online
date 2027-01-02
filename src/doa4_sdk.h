@@ -59,6 +59,7 @@ rex::kernel::TitleRuntime* Runtime();
 rex::kernel::GuestAddressSpace* GuestSpace();
 uint8_t* GuestBase();
 bool IsGuestMapped(uint32_t address, uint32_t size, bool require_write = false);
+uint64_t GuestMemoryAccessEpoch() noexcept;
 uint32_t CurrentThreadId();
 uint32_t CurrentThreadHandle();
 bool IsMainGuestThread();

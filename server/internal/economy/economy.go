@@ -27,8 +27,13 @@ const (
 	MaxZackCash = 999_999_999
 	// DefaultNewCash is DOA4's fresh-profile starting Zack Cash (Function_824BB948).
 	DefaultNewCash = 10_000
-	// MaxBuyNewBits bounds the newly set bits allowed in a single buy or milestone claim.
+	// MaxBuyNewBits bounds the newly set bits allowed in a single non-human buy or milestone claim.
 	MaxBuyNewBits = 32
+	// MaxHumanAvatarBuyNewBits bounds the newly set bits allowed in a single buy or milestone claim
+	// that unlocks a human avatar (Man=2, Woman=3, Boy=4, Girl=5): sub_824C2D80 + sub_824C25B0 sets
+	// 41 bits on a player's first human avatar (1 avatar type + 16 skin tones + 8 starter eyes/brows
+	// + 16 starter hair items).
+	MaxHumanAvatarBuyNewBits = 64
 	// MaxAvatarPresentNewBits bounds the newly set bits allowed in a single avatar present claim.
 	MaxAvatarPresentNewBits = 64
 	// MaxMigrationPlaytimeSec caps migrated online playtime (50 hours).
@@ -171,8 +176,12 @@ func diffOwnedBits(oldOwned, newOwned []byte) (int, error) {
 		}
 		added += bits.OnesCount8(newOwned[i] &^ oldOwned[i])
 	}
-	if added > MaxBuyNewBits {
-		return 0, fmt.Errorf("economy: %d newly set bits exceeds max %d", added, MaxBuyNewBits)
+	maxBits := MaxBuyNewBits
+	if (newOwned[0x0003]&^oldOwned[0x0003])&0x3C != 0 {
+		maxBits = MaxHumanAvatarBuyNewBits
+	}
+	if added > maxBits {
+		return 0, fmt.Errorf("economy: %d newly set bits exceeds max %d", added, maxBits)
 	}
 	return added, nil
 }

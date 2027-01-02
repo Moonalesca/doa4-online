@@ -26,12 +26,14 @@ set "OUT=%TEMP%\doa4_suitconv_test"
 if defined DOA4_SUITCONV_OUT set "OUT=%DOA4_SUITCONV_OUT%"
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 if not exist "%OUT%\testobj" mkdir "%OUT%\testobj"
+call "%~dp0build_zstd_host.bat" MT
+if errorlevel 1 exit /b 1
 set "SRC=%~dp0..\..\src"
 set FPFLAGS=/clang:-march=x86-64-v2 /clang:-mno-fma /clang:-ffp-contract=off /clang:-fno-fast-math /clang:-fno-math-errno
 rem The standard library's hardening mode is on for every translation unit (bounds-checked operator[] and the like): an
 rem out-of-range read in the archive reader then stops the run instead of reading whatever lies past the TOC (the
 rem mutation probe of its count guard survived without it). It adds checks only; the FP flags are unchanged.
-set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 %FPFLAGS%
+set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 %FPFLAGS% /I"%~dp0..\..\third_party\zstd"
 set "LOG=%OUT%\extras_build.log"
 for %%f in (suitconv_num suitconv_tpr suitconv_core suitconv_slimread suitconv_slimgrid suitconv_slimscan suitconv_slimwrite) do if exist "%OUT%\obj\doa4_%%f.obj" del /q "%OUT%\obj\doa4_%%f.obj"
 for %%f in (extras_copies_host_test doa4_extras_copies doa4_afs_overlay doa4_gamefiles doa4_xdvdfs doa4_colour_costumes doa4_library doa4_suit_pack doa4_suits doa4_suits_manifest doa4_tweaks doa4_costumes doa4_file_rows) do if exist "%OUT%\testobj\%%f.obj" del /q "%OUT%\testobj\%%f.obj"
@@ -45,7 +47,7 @@ for %%f in (doa4_extras_copies doa4_afs_overlay doa4_gamefiles doa4_xdvdfs doa4_
 )
 clang-cl %CXXFLAGS% /c "%~dp0extras_copies_host_test.cpp" /Fo"%OUT%\testobj\extras_copies_host_test.obj" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
-clang-cl /nologo "%OUT%\testobj\extras_copies_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_slimread.obj" "%OUT%\obj\doa4_suitconv_slimgrid.obj" "%OUT%\obj\doa4_suitconv_slimscan.obj" "%OUT%\obj\doa4_suitconv_slimwrite.obj" "%OUT%\testobj\doa4_extras_copies.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_colour_costumes.obj" "%OUT%\testobj\doa4_library.obj" "%OUT%\testobj\doa4_suit_pack.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_tweaks.obj" "%OUT%\testobj\doa4_costumes.obj" "%OUT%\testobj\doa4_file_rows.obj" bcrypt.lib /Fe"%OUT%\extras_copies_host_test.exe" >> "%LOG%" 2>&1
+clang-cl /nologo "%OUT%\testobj\extras_copies_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_slimread.obj" "%OUT%\obj\doa4_suitconv_slimgrid.obj" "%OUT%\obj\doa4_suitconv_slimscan.obj" "%OUT%\obj\doa4_suitconv_slimwrite.obj" "%OUT%\testobj\doa4_extras_copies.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_colour_costumes.obj" "%OUT%\testobj\doa4_library.obj" "%OUT%\testobj\doa4_suit_pack.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_tweaks.obj" "%OUT%\testobj\doa4_costumes.obj" "%OUT%\testobj\doa4_file_rows.obj" "%TEMP%\doa4_zstd_host_MT\doa4_zstd.lib" bcrypt.lib /Fe"%OUT%\extras_copies_host_test.exe" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
 rem The FP scan of every converter object comes first: any FMA instruction or C runtime math call (or a scan that
 rem cannot run) fails the runner with the default summary shape, as one failed check, and the test does not run.

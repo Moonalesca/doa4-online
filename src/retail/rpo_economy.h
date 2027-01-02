@@ -114,6 +114,11 @@ inline constexpr uint32_t kTagFighterSlotStride = 5u;
 bool IsAlpha152InBout(const std::function<uint8_t(uint32_t)>& read_u8, bool is_tag);
 bool IsAlpha152InBout(const uint8_t* base, bool is_tag);
 
+// Returns true when an online bout must settle as unranked (0 GP, 0 streak, Zack Cash still paid).
+constexpr bool IsUnrankedBout(bool unranked_alpha, bool unranked_stage, bool crossplay) noexcept {
+  return unranked_alpha || unranked_stage || crossplay;
+}
+
 // Computes the unscaled post-match Zack Cash base predicted for the result screen (sub_823EA018):
 // - On a win (gp_delta > 0): returns gp_delta.
 // - On a completed loss (completed_loss && win_delta > 0): returns win_delta / 2 (matching server 0.5x loss cash).

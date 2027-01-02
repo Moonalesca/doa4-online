@@ -197,21 +197,46 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     }
     ImGui::End();
   }
-  if (!content.notice.empty()) {
+  if (!content.notice.empty() || !content.import_notice.empty()) {
     // Centred between PRESS START and the copyright line, 1.3x Task 15's text and padding (Task 12 fix round 2; the
-    // arithmetic, host-tested: display::NoticeLayoutFor).
+    // arithmetic, host-tested: display::NoticeLayoutFor). When both a game update and outdated imports are active, both
+    // lines stack centred in the same box and shrink proportionally if needed to stay inside the band.
+    const int lines = (!content.notice.empty() ? 1 : 0) + (!content.import_notice.empty() ? 1 : 0);
     const ImGuiStyle& style = ImGui::GetStyle();
-    const display::NoticeLayout layout =
-        display::NoticeLayoutFor(io.DisplaySize.y, ImGui::GetFontSize(), style.WindowPadding.x, style.WindowPadding.y);
+    const display::NoticeLayout layout = display::NoticeLayoutFor(
+        io.DisplaySize.y, ImGui::GetFontSize(), style.WindowPadding.x, style.WindowPadding.y, lines,
+        style.ItemSpacing.y);
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, layout.center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowBgAlpha(0.7f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(layout.pad_x, layout.pad_y));
+    if (lines > 1) ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, layout.line_gap));
     if (ImGui::Begin("##doa4_update_notice", nullptr, flags)) {
       ImGui::SetWindowFontScale(layout.font_scale);
-      ImGui::TextUnformatted(content.notice.c_str());
+      float w1 = content.notice.empty() ? 0.0f : ImGui::CalcTextSize(content.notice.c_str()).x;
+      float w2 = content.import_notice.empty() ? 0.0f : ImGui::CalcTextSize(content.import_notice.c_str()).x;
+      float max_w = std::max(w1, w2);
+      const float fitted_scale =
+          display::FitNoticeScaleForWidth(layout.font_scale, max_w, layout.pad_x, io.DisplaySize.x * 0.94f);
+      if (fitted_scale != layout.font_scale) {
+        ImGui::SetWindowFontScale(fitted_scale);
+        w1 = content.notice.empty() ? 0.0f : ImGui::CalcTextSize(content.notice.c_str()).x;
+        w2 = content.import_notice.empty() ? 0.0f : ImGui::CalcTextSize(content.import_notice.c_str()).x;
+        max_w = std::max(w1, w2);
+      }
+      if (lines > 1) {
+        const float base_x = ImGui::GetCursorPosX();
+        if (w1 < max_w) ImGui::SetCursorPosX(base_x + (max_w - w1) * 0.5f);
+        ImGui::TextUnformatted(content.notice.c_str());
+        if (w2 < max_w) ImGui::SetCursorPosX(base_x + (max_w - w2) * 0.5f);
+        ImGui::TextUnformatted(content.import_notice.c_str());
+      } else {
+        const std::string& single = !content.notice.empty() ? content.notice : content.import_notice;
+        ImGui::TextUnformatted(single.c_str());
+      }
       ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();
+    if (lines > 1) ImGui::PopStyleVar();
     ImGui::PopStyleVar();
   }
   if (!content.match_box.empty()) {
@@ -269,6 +294,8 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
 
       switch (content.ready_mode) {
         case 1:  // kChallengerWait
+          ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "YOUR TURN!");
+          ImGui::SameLine(0.0f, 14.0f);
           draw_badge("A", kColorA);
           ImGui::TextUnformatted("Ready Up");
           ImGui::SameLine(0.0f, 18.0f);

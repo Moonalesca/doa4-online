@@ -58,6 +58,13 @@ std::string FormatMaxPingLabel(uint16_t ms) {
 
 std::string FormatAlpha152Label(bool enabled) { return enabled ? "Yes" : "No"; }
 
+std::string FormatDoa2uStagesLabel(bool required, bool has_local_stages) {
+  if (!has_local_stages) return "Off";
+  return required ? "Required" : "Off";
+}
+
+std::string FormatCrossplayLabel(bool enabled) { return enabled ? "On" : "Off"; }
+
 uint16_t ReadRecordMaxPing(const rp::meet::Record& rec) {
   const auto it = rec.find(kRecordKeyMaxPing);
   if (it == rec.end()) return 0;
@@ -88,6 +95,39 @@ void WriteRecordAlpha152(rp::meet::Record* rec, bool enabled) {
     return;
   }
   (*rec)[kRecordKeyAlpha152] = "1";
+}
+
+bool ReadRecordDoa2uStages(const rp::meet::Record& rec) {
+  const auto it = rec.find(kRecordKeyDoa2uStages);
+  return it != rec.end() && it->second == "1";
+}
+
+void WriteRecordDoa2uStages(rp::meet::Record* rec, bool enabled) {
+  if (!rec) return;
+  if (!enabled) {
+    rec->erase(kRecordKeyDoa2uStages);
+    return;
+  }
+  (*rec)[kRecordKeyDoa2uStages] = "1";
+}
+
+bool ReadRecordDoa2uCompat(const rp::meet::Record& rec) {
+  const auto it = rec.find(kRecordKeyDoa2uCompat);
+  return it == rec.end() || it->second != "0";
+}
+
+bool ReadRecordCrossplay(const rp::meet::Record& rec) {
+  const auto it = rec.find(kRecordKeyCrossplay);
+  return it != rec.end() && it->second == "1";
+}
+
+void WriteRecordCrossplay(rp::meet::Record* rec, bool enabled) {
+  if (!rec) return;
+  if (!enabled) {
+    rec->erase(kRecordKeyCrossplay);
+    return;
+  }
+  (*rec)[kRecordKeyCrossplay] = "1";
 }
 
 void PreJoinProbePlanner::Start(uint32_t now_ms) {
@@ -185,23 +225,36 @@ std::string FormatPingRefusalMessage(uint16_t measured_rtt_ms, uint16_t max_ping
   return msg;
 }
 
-void CreateLobbyMaxPingMenuState::Open(int32_t initial_raw_ms) {
+void CreateLobbyMaxPingMenuState::Open(int32_t initial_raw_ms, bool has_local_doa2u_stages) {
   const uint16_t sanitized = SanitizeMaxPing(initial_raw_ms);
   open_ = true;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  has_local_doa2u_stages_ = has_local_doa2u_stages;
+  last_bottom_col_ = 0;
   value_ms_ = sanitized;
   confirmed_ms_ = sanitized;
   alpha152_enabled_ = false;
   confirmed_alpha152_ = false;
+  doa2u_stages_required_ = false;
+  confirmed_doa2u_stages_ = false;
+  crossplay_enabled_ = false;
+  confirmed_crossplay_ = false;
+  edit_saved_ms_ = sanitized;
+  edit_saved_alpha152_ = false;
+  edit_saved_doa2u_stages_ = false;
+  edit_saved_crossplay_ = false;
 }
 
 void CreateLobbyMaxPingMenuState::Reset() {
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   value_ms_ = confirmed_ms_;
   alpha152_enabled_ = confirmed_alpha152_;
+  doa2u_stages_required_ = confirmed_doa2u_stages_;
+  crossplay_enabled_ = confirmed_crossplay_;
 }
 
 CreateLobbyMaxPingStepResult CreateLobbyMaxPingMenuState::HandleInput(uint8_t native_focused_row, bool up, bool down,
@@ -209,95 +262,242 @@ CreateLobbyMaxPingStepResult CreateLobbyMaxPingMenuState::HandleInput(uint8_t na
                                                                       bool cancel_b) {
   CreateLobbyMaxPingStepResult res;
   if (!open_) return res;
+  res.focus = focus_;
+  res.editing = editing_;
   res.value_ms = value_ms_;
   res.alpha152_enabled = alpha152_enabled_;
+  res.doa2u_stages_required = doa2u_stages_required_;
+  res.crossplay_enabled = crossplay_enabled_;
 
-  if (!row_16_focused_ && !row_17_focused_) {
-    if (native_focused_row == kCreateFlagRowIndex && down) {
-      row_16_focused_ = true;
+  if (focus_ == CustomFocus::kNone) {
+    if (native_focused_row == kCreateLanguageRowIndex && down) {
+      focus_ = CustomFocus::kMaxPing;
       res.handled = true;
-      res.entered_row_16 = true;
+      res.focus = focus_;
+      res.sfx_id = kCreateFocusMoveSfxId;
+    } else if (native_focused_row == kCreateFlagRowIndex && right) {
+      focus_ = CustomFocus::kMaxPing;
+      res.handled = true;
+      res.focus = focus_;
+      res.sfx_id = kCreateFocusMoveSfxId;
+    } else if (native_focused_row == kCreateFlagRowIndex && down) {
+      focus_ = CustomFocus::kAlpha152;
+      last_bottom_col_ = 0;
+      res.handled = true;
+      res.focus = focus_;
       res.sfx_id = kCreateFocusMoveSfxId;
     } else if (native_focused_row == kCreateConfirmRowIndex && up) {
-      row_17_focused_ = true;
+      focus_ = CustomFocus::kCrossplay;
       res.handled = true;
-      res.entered_row_17 = true;
+      res.focus = focus_;
       res.sfx_id = kCreateFocusMoveSfxId;
     }
     return res;
   }
 
-  // Row 16 ("Max Ping") or Row 17 ("Alpha-152") currently holds focus; consume input so native rows stay parked.
+  // A custom widget (Max Ping 16, Alpha-152 17, DOA2U Stages 18, or Xbox 360 Crossplay 19) currently holds focus.
   res.handled = true;
-  if (row_16_focused_) {
-    if (up) {
-      row_16_focused_ = false;
-      res.exited_to_flag = true;
-      res.sfx_id = kCreateFocusMoveSfxId;
-    } else if (down) {
-      row_16_focused_ = false;
-      row_17_focused_ = true;
-      res.entered_row_17 = true;
-      res.sfx_id = kCreateFocusMoveSfxId;
-    } else if (left) {
-      value_ms_ = StepMaxPing(value_ms_, -1);
-      res.value_changed = true;
-      res.sfx_id = kCreateMaxPingSfxId;
-      res.value_ms = value_ms_;
-    } else if (right || confirm_a) {
-      value_ms_ = StepMaxPing(value_ms_, 1);
-      res.value_changed = true;
-      res.sfx_id = kCreateMaxPingSfxId;
-      res.value_ms = value_ms_;
-    } else if (cancel_b) {
-      Cancel();
-      res.cancelled = true;
+  if (editing_) {
+    if (cancel_b) {
+      if (value_ms_ != edit_saved_ms_) {
+        value_ms_ = edit_saved_ms_;
+        res.value_changed = true;
+      }
+      if (alpha152_enabled_ != edit_saved_alpha152_) {
+        alpha152_enabled_ = edit_saved_alpha152_;
+        res.alpha152_changed = true;
+      }
+      if (doa2u_stages_required_ != edit_saved_doa2u_stages_) {
+        doa2u_stages_required_ = edit_saved_doa2u_stages_;
+        res.doa2u_stages_changed = true;
+      }
+      if (crossplay_enabled_ != edit_saved_crossplay_) {
+        crossplay_enabled_ = edit_saved_crossplay_;
+        res.crossplay_changed = true;
+      }
+      editing_ = false;
+      res.editing = false;
+      res.cancelled_page = false;
+      res.sfx_id = kCreateEditCancelSfxId;
       res.value_ms = value_ms_;
       res.alpha152_enabled = alpha152_enabled_;
+      res.doa2u_stages_required = doa2u_stages_required_;
+      res.crossplay_enabled = crossplay_enabled_;
+    } else if (confirm_a) {
+      editing_ = false;
+      res.editing = false;
+      res.sfx_id = kCreateEditEnterSfxId;
+    } else if (left || right) {
+      const int delta = right ? 1 : -1;
+      switch (focus_) {
+        case CustomFocus::kMaxPing:
+          value_ms_ = StepMaxPing(value_ms_, delta);
+          res.value_changed = true;
+          res.value_ms = value_ms_;
+          res.sfx_id = kCreateFocusMoveSfxId;
+          break;
+        case CustomFocus::kAlpha152:
+          alpha152_enabled_ = !alpha152_enabled_;
+          res.alpha152_changed = true;
+          res.alpha152_enabled = alpha152_enabled_;
+          if (alpha152_enabled_ && crossplay_enabled_) {
+            crossplay_enabled_ = false;
+            res.crossplay_changed = true;
+            res.crossplay_enabled = false;
+          }
+          res.sfx_id = kCreateFocusMoveSfxId;
+          break;
+        case CustomFocus::kDoa2uStages:
+          if (has_local_doa2u_stages_) {
+            doa2u_stages_required_ = !doa2u_stages_required_;
+            res.doa2u_stages_changed = true;
+            res.doa2u_stages_required = doa2u_stages_required_;
+            if (doa2u_stages_required_ && crossplay_enabled_) {
+              crossplay_enabled_ = false;
+              res.crossplay_changed = true;
+              res.crossplay_enabled = false;
+            }
+            res.sfx_id = kCreateFocusMoveSfxId;
+          }
+          break;
+        case CustomFocus::kCrossplay:
+          crossplay_enabled_ = !crossplay_enabled_;
+          res.crossplay_changed = true;
+          res.crossplay_enabled = crossplay_enabled_;
+          if (crossplay_enabled_) {
+            if (alpha152_enabled_) {
+              alpha152_enabled_ = false;
+              res.alpha152_changed = true;
+              res.alpha152_enabled = false;
+            }
+            if (doa2u_stages_required_) {
+              doa2u_stages_required_ = false;
+              res.doa2u_stages_changed = true;
+              res.doa2u_stages_required = false;
+            }
+          }
+          res.sfx_id = kCreateFocusMoveSfxId;
+          break;
+        case CustomFocus::kNone:
+          break;
+      }
     }
     return res;
   }
 
-  // Row 17 ("Alpha-152").
-  if (up) {
-    row_17_focused_ = false;
-    row_16_focused_ = true;
-    res.entered_row_16 = true;
-    res.sfx_id = kCreateFocusMoveSfxId;
-  } else if (down) {
-    row_17_focused_ = false;
-    res.exited_to_create = true;
-    res.sfx_id = kCreateFocusMoveSfxId;
-  } else if (left || right || confirm_a) {
-    alpha152_enabled_ = !alpha152_enabled_;
-    res.alpha152_changed = true;
-    res.sfx_id = kCreateMaxPingSfxId;
-    res.alpha152_enabled = alpha152_enabled_;
-  } else if (cancel_b) {
+  // Browsing mode on a custom widget: B cancels page, A enters edit (or rejects), directions navigate grid.
+  if (cancel_b) {
     Cancel();
-    res.cancelled = true;
+    res.focus = focus_;
+    res.editing = false;
+    res.cancelled_page = true;
     res.value_ms = value_ms_;
     res.alpha152_enabled = alpha152_enabled_;
+    res.doa2u_stages_required = doa2u_stages_required_;
+    res.crossplay_enabled = crossplay_enabled_;
+    return res;
   }
+  if (confirm_a) {
+    if (focus_ == CustomFocus::kDoa2uStages && !has_local_doa2u_stages_) {
+      res.rejected = true;
+      res.editing = false;
+      res.sfx_id = kCreateEditCancelSfxId;
+      return res;
+    }
+    edit_saved_ms_ = value_ms_;
+    edit_saved_alpha152_ = alpha152_enabled_;
+    edit_saved_doa2u_stages_ = doa2u_stages_required_;
+    edit_saved_crossplay_ = crossplay_enabled_;
+    editing_ = true;
+    res.editing = true;
+    res.sfx_id = kCreateEditEnterSfxId;
+    return res;
+  }
+
+  switch (focus_) {
+    case CustomFocus::kMaxPing:
+      if (left || right) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateFlagRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateLanguageRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kDoa2uStages;
+        last_bottom_col_ = 1;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kAlpha152:
+      if (left || right) {
+        focus_ = CustomFocus::kDoa2uStages;
+        last_bottom_col_ = 1;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateFlagRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kCrossplay;
+        last_bottom_col_ = 0;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kDoa2uStages:
+      if (left || right) {
+        focus_ = CustomFocus::kAlpha152;
+        last_bottom_col_ = 0;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kMaxPing;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kCrossplay;
+        last_bottom_col_ = 1;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kCrossplay:
+      if (up) {
+        focus_ = (last_bottom_col_ == 1) ? CustomFocus::kDoa2uStages : CustomFocus::kAlpha152;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateConfirmRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kNone:
+      break;
+  }
+  res.focus = focus_;
   return res;
 }
 
 uint16_t CreateLobbyMaxPingMenuState::Confirm() {
   confirmed_ms_ = SanitizeMaxPing(value_ms_);
   value_ms_ = confirmed_ms_;
-  confirmed_alpha152_ = alpha152_enabled_;
+  confirmed_crossplay_ = crossplay_enabled_;
+  confirmed_alpha152_ = !confirmed_crossplay_ && alpha152_enabled_;
+  confirmed_doa2u_stages_ = !confirmed_crossplay_ && has_local_doa2u_stages_ && doa2u_stages_required_;
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   return confirmed_ms_;
 }
 
 void CreateLobbyMaxPingMenuState::Cancel() {
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   value_ms_ = confirmed_ms_;
   alpha152_enabled_ = confirmed_alpha152_;
+  doa2u_stages_required_ = confirmed_doa2u_stages_;
+  crossplay_enabled_ = confirmed_crossplay_;
 }
 
 std::vector<uint8_t> EncodeUtf16BeNullTerminated(std::string_view text, size_t max_chars) {
@@ -373,6 +573,7 @@ std::vector<uint8_t> FormatPingRefusalUtf16Be(uint16_t measured_rtt_ms, uint16_t
 }
 
 std::vector<uint8_t> FormatJoinRefusalUtf16Be(const JoinRefusal& refusal, size_t max_chars) {
+  if (refusal.doa2u_stages_required) return EncodeUtf16BeNullTerminated(kDoa2uStagesRefusalText, max_chars);
   if (refusal.no_public_slot)
     return EncodeUtf16BeNullTerminated("No public slots are available in this lobby.", max_chars);
   if (refusal.lobby_full) return EncodeUtf16BeNullTerminated("This lobby is full.", max_chars);
@@ -387,20 +588,26 @@ bool ShouldSwapJoinRefusalDialog(bool online, uint32_t lr, uint32_t r3, uint32_t
 }
 
 std::vector<uint8_t> QuickMatchResults(std::span<const uint8_t> results, const std::function<bool(uint64_t)>& invited,
-                                       const std::function<bool(uint64_t)>& is_alpha152) {
+                                       const std::function<bool(uint64_t)>& is_alpha152,
+                                       const std::function<bool(uint64_t)>& is_doa2u_incompat,
+                                       const std::function<bool(uint64_t)>& is_doa2u_required,
+                                       const std::function<bool(uint64_t)>& is_crossplay) {
   // XSESSION_INFO first (the sid leads it), then the open public slots at +0x44 and the open private ones at +0x48.
   const auto number = [](std::span<const uint8_t> be) {
     uint64_t v = 0;
     for (const uint8_t b : be) v = v << 8 | b;
     return v;
   };
-  std::vector<uint8_t> open[2], full[2];  // [1]: Alpha-152 lobbies
+  std::vector<uint8_t> open[2], full[2];  // [1]: Alpha-152, DOA2U-required, or Crossplay lobbies
   for (size_t at = 0; at + kSearchResultBytes <= results.size(); at += kSearchResultBytes) {
     const std::span<const uint8_t> e = results.subspan(at, kSearchResultBytes);
     const uint64_t sid = number(e.first(8));
+    if (is_doa2u_incompat && is_doa2u_incompat(sid)) continue;
     const bool enter =
         number(e.subspan(0x44, 4)) != 0 || (number(e.subspan(0x48, 4)) != 0 && invited && invited(sid));
-    std::vector<uint8_t>& group = (enter ? open : full)[is_alpha152 && is_alpha152(sid) ? 1 : 0];
+    const bool special = (is_alpha152 && is_alpha152(sid)) || (is_doa2u_required && is_doa2u_required(sid)) ||
+                         (is_crossplay && is_crossplay(sid));
+    std::vector<uint8_t>& group = (enter ? open : full)[special ? 1 : 0];
     group.insert(group.end(), e.begin(), e.end());
   }
   for (const auto& group : {open[0], open[1], full[0]})

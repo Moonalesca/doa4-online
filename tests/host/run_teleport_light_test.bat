@@ -16,9 +16,11 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_teleport_light_test"
 if defined DOA4_TELEPORT_LIGHT_OUT set "OUT=%DOA4_TELEPORT_LIGHT_OUT%"
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
+call "%~dp0build_zstd_host.bat" MT
+if errorlevel 1 exit /b 1
 set "SRC=%~dp0..\..\src"
 set FPFLAGS=/clang:-march=x86-64-v2 /clang:-mno-fma /clang:-ffp-contract=off /clang:-fno-fast-math /clang:-fno-math-errno
-set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 %FPFLAGS%
+set CXXFLAGS=/nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 %FPFLAGS% /I"%~dp0..\..\third_party\zstd"
 set "LOG=%OUT%\teleport_light_build.log"
 if exist "%OUT%\obj\*.obj" del /q "%OUT%\obj\*.obj"
 if exist "%OUT%\teleport_light_host_test.exe" del /q "%OUT%\teleport_light_host_test.exe"
@@ -28,7 +30,7 @@ for %%f in (doa4_suitconv_num doa4_suitconv_tpr doa4_colourgen_alpha doa4_colour
 )
 clang-cl %CXXFLAGS% /c "%~dp0teleport_light_host_test.cpp" /Fo"%OUT%\obj\teleport_light_host_test.obj" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
-clang-cl /nologo "%OUT%\obj\*.obj" bcrypt.lib /Fe"%OUT%\teleport_light_host_test.exe" >> "%LOG%" 2>&1
+clang-cl /nologo "%OUT%\obj\*.obj" "%TEMP%\doa4_zstd_host_MT\doa4_zstd.lib" bcrypt.lib /Fe"%OUT%\teleport_light_host_test.exe" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
 "%OUT%\teleport_light_host_test.exe"
 exit /b %errorlevel%

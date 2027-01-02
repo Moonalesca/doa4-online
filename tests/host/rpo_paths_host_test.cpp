@@ -473,6 +473,38 @@ static void DirectTrafficLiveness() {
   CHECK("direct traffic: falls back at 1400 + 1500", p.Current() == Path::kRelay && p.FallBacks() == 1);
 }
 
+static void RttAwareDirectSwitch() {
+  // Missing RTT on either path allows direct switch as before.
+  CHECK("rtt prefer: missing both -> true", ShouldPreferDirectOverRelay(std::nullopt, std::nullopt));
+  CHECK("rtt prefer: missing relay -> true", ShouldPreferDirectOverRelay(220u, std::nullopt));
+  CHECK("rtt prefer: missing direct -> true", ShouldPreferDirectOverRelay(std::nullopt, 200u));
+  // Direct faster, equal, or within margin (< +15 ms) -> switch to direct.
+  CHECK("rtt prefer: direct faster -> true", ShouldPreferDirectOverRelay(120u, 136u));
+  CHECK("rtt prefer: equal -> true", ShouldPreferDirectOverRelay(100u, 100u));
+  CHECK("rtt prefer: +14 ms worse -> true", ShouldPreferDirectOverRelay(214u, 200u));
+  // Direct >= +15 ms worse than relay -> stay on relay (peers 906: 238 vs 223, 907: 224 vs 205).
+  CHECK("rtt prefer: +15 ms worse -> false", !ShouldPreferDirectOverRelay(238u, 223u));
+  CHECK("rtt prefer: +19 ms worse -> false", !ShouldPreferDirectOverRelay(224u, 205u));
+
+  // PathState::OnDirectAnswer(..., allow_switch=false) keeps kRelay while retaining answer history so a later
+  // answer once relay degrades promotes cleanly without waiting for 3 more probes.
+  PathState p;
+  p.OnIntroduced(kEp1, true, 0);
+  p.OnDirectAnswer(0, false);
+  p.OnDirectAnswer(250, false);
+  p.OnDirectAnswer(500, false);
+  CHECK("rtt gate: 3 answers with allow_switch=false stay on kRelay",
+        p.Current() == Path::kRelay && p.Switches() == 0);
+  p.OnDirectAnswer(750, true);
+  CHECK("rtt gate: next answer with allow_switch=true promotes to kDirect",
+        p.Current() == Path::kDirect && p.Switches() == 1);
+  // Once on kDirect, allow_switch=false still refreshes liveness (no forced fallback on stale relay).
+  p.OnDirectAnswer(1500, false);
+  p.OnTick(2900);
+  CHECK("rtt gate: on kDirect, answer refreshes liveness regardless of allow_switch",
+        p.Current() == Path::kDirect && p.FallBacks() == 0);
+}
+
 int main() {
   EndpointRule();
   Constants();
@@ -485,6 +517,7 @@ int main() {
   Switch();
   FallBack();
   DirectTrafficLiveness();
+  RttAwareDirectSwitch();
   Wrap();
   Cap();
   if (g_failures == 0) {

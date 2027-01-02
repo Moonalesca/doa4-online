@@ -42,7 +42,7 @@ bool IsRandomCursor(uint32_t costume, uint32_t list_count);
 // Lei Fang's Y+held confirm sites pass r5 in 4..9 and map to Y (2); out-of-range values fall back to 0.
 uint8_t UnderwearButtonFromConfirm(uint32_t lr, int r5);
 
-enum class PartsKind : uint8_t { kNone = 0, kHairstyle = 1, kAccessory = 2 };
+enum class PartsKind : uint8_t { kNone = 0, kHairstyle = 1, kAccessory = 2, kColor = 3 };
 
 struct PartsPolicy {
   PartsKind kind = PartsKind::kNone;
@@ -56,7 +56,10 @@ struct PartsPolicy {
 PartsPolicy PolicyFromOutfit(const library::Outfit& outfit);
 
 // Derives a remote peer's format 2 outfit policy from its client catalog entry.
-PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row);
+// `is_color_rows` is true for colour-grouped swimsuit rows (Category::kDoax2), which always roll colour variants
+// regardless of the random-accessories/hairstyles option.
+PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row,
+                                         bool is_color_rows = false);
 
 // Startup registry of local format 2 outfit policies keyed by (character, first_model).
 // Threading contract: written once on the startup thread before any guest code runs (InstallLobbyCostumes) and
@@ -80,6 +83,10 @@ struct RetailHairstyles {
 // Returns { {0}, 1 } for single-variant costumes and for retail accessory/mask/glasses/body-swap variants.
 RetailHairstyles RetailHairstyleVariants(uint8_t character, uint8_t costume, uint8_t var_count);
 
+// Verified retail DOA4 hairstyle AND accessory/mask/glasses variant indices for (character, costume) bounded by
+// `< var_count` (used when `random_accessories_and_hair` is enabled and no live guest-memory deduplication is supplied).
+RetailHairstyles RetailRandomVariants(uint8_t character, uint8_t costume, uint8_t var_count);
+
 struct RollInput {
   uint8_t character = 0;
   uint32_t actual_count = 0;
@@ -89,11 +96,20 @@ struct RollInput {
   // Optional subset of real costume indices (used when a Costume Set Filter category other than ALL is active).
   // Empty = roll uniformly from [0, min(actual_count, kMaxRealCostumes)).
   std::vector<uint8_t> allowed_costumes;
+  // When true, random select may roll alternate hairstyles and accessories (retail DOA4 hairstyles/masks/glasses,
+  // DOA2U/DOA3 hairstyles and Leon glasses). When false, only default variants/retail-default accessories are used
+  // (colour-grouped swimsuit rows still roll their colourway).
+  bool random_accessories_and_hair = false;
+  // Optional classifier returning true when a real costume index belongs to the DOAX2 set; used to cap DOAX2
+  // swimwear odds on Christie, Kokoro, and Lisa to match the other DOAX2 girls when rolling mixed pools.
+  std::function<bool(uint8_t)> is_doax2;
 };
 
 struct CostumeMeta {
   std::optional<PartsPolicy> doa2u;
   uint8_t retail_var_count = 1;
+  // Optional runtime-deduplicated retail variant indices read from guest kListTable/kVarTable.
+  std::optional<RetailHairstyles> distinct_retail_variants;
 };
 
 struct RollResult {
@@ -103,14 +119,22 @@ struct RollResult {
 };
 
 // Uniformly rolls a real costume in [0, min(actual_count, kMaxRealCostumes)) and its variant according to the DOA2U
-// parts policy or retail hairstyle table. Avoids `avoid_costume` deterministically (+1 mod pool) when pool > 1.
+// parts policy or retail variant table. Avoids `avoid_costume` deterministically (+1 mod pool) when pool > 1.
 RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<CostumeMeta(uint8_t)>& lookup_meta,
                                        const std::function<uint32_t()>& draw31);
 
-// Rolls a variant for Random Character (?) picks on multi-row hairstyle / colour-variant outfits: returns
-// UniformBelow(policy->rows, draw31) * max(policy->underwear, 1) when policy && policy->rows > 1 &&
-// policy->kind == PartsKind::kHairstyle (i.e. 0..rows-1 for underwear==1 colour-grouped swimsuits), else 0 with 0 draws.
-uint8_t RollRandomCharacterVariant(const std::optional<PartsPolicy>& policy, const std::function<uint32_t()>& draw31);
+// Rolls a variant for Random Character (?) picks:
+// - DOA2U/DOA3/DOAX2 format 2 outfits: colour-grouped rows (`kColor`) always roll uniformly; `kHairstyle` and
+//   `kAccessory` roll uniformly iff `random_accessories_and_hair` is true, else stay on `default_row * max(underwear, 1)`.
+// - Retail DOA4 costumes (`costume < retail_max`): roll uniformly from `distinct_retail_variants` (or
+//   `RetailRandomVariants`) iff `random_accessories_and_hair` is true, else 0.
+uint8_t RollRandomCharacterVariant(uint8_t character, uint8_t costume, uint8_t retail_max, const CostumeMeta& meta,
+                                   bool random_accessories_and_hair, const std::function<uint32_t()>& draw31);
+
+// Policy-only convenience overload for format 2 outfits (colour rows always roll; hairstyles/accessories roll iff
+// `random_accessories_and_hair` is true, else `default_row * max(underwear, 1)`).
+uint8_t RollRandomCharacterVariant(const std::optional<PartsPolicy>& policy, const std::function<uint32_t()>& draw31,
+                                   bool random_accessories_and_hair = false);
 
 // True exclusively for sub_82523120's Pass 2 Random Character (?) lookup call site (0x82523604); false for fixed /
 // pre-resolved 0xFE slots (0x825231DC) and all other callers.
@@ -137,6 +161,8 @@ struct SlotOwnerInfo {
   uint8_t retail_max = 0;
   std::function<CostumeMeta(uint8_t)> lookup_meta;
   std::vector<uint8_t> allowed_costumes;
+  bool random_accessories_and_hair = false;
+  std::function<bool(uint8_t)> is_doax2;
 };
 
 // Pure committed-slot resolver for sub_82523120 (initial match start + offline Versus Fight Again rematches +

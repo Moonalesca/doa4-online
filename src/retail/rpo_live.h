@@ -67,6 +67,7 @@
 #include <utility>
 #include <vector>
 
+#include "../doa4_doa2u_stage_ids.h"
 #include "rp_async.h"
 #include "rp_meet.h"
 #include "rp_session.h"
@@ -503,6 +504,9 @@ struct ListedRoom {
   uint16_t room_max_ping_ms = 0;  // the room's own Max Ping (an invited friend joins without a probe, the room keeps its cap)
   bool invited = false;           // listed by a lookup with an invitation (Friends menu), which the store then forgets
   bool alpha152 = false;          // true when the room record advertises rpo_alpha152="1"
+  bool doa2u_stages_required = false;  // true when the room record advertises rpo_doa2u_stages="1"
+  bool doa2u_incompat = false;         // true when the room record advertises rpo_doa2u_compat="0"
+  bool crossplay = false;              // true when the room record advertises rpo_crossplay="1"
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -573,6 +577,7 @@ struct RoomCounters {
   uint32_t rooms_cut = 0, rooms_dropped = 0;
   uint32_t members_dropped = 0, rooms_gone = 0;
   uint32_t catalogs_dropped = 0, catalogs_bad = 0;
+  uint32_t stages_dropped = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
   uint32_t reposts = 0, undelivered = 0;  // R106, R107
   uint32_t claims = 0, claim_retries = 0, claim_fallbacks = 0;
@@ -588,6 +593,16 @@ void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encode
 std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex();
 std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number);
 bool AnyRemoteOutfits();
+bool AnyRemoteMultiCategory();
+uint64_t CatalogGeneration();
+
+// DOA2U stages: thread-safe local stage digest list + room-scoped remote peer stage sets and intersection.
+void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages);
+bool HasLocalDoa2uStages();
+std::optional<std::vector<doa4::doa2u_stages::StageDigest>> MemberStagesCopy(uint32_t number);
+bool RoomHasSharedDoa2uStages();
+std::vector<std::string> RoomSharedDoa2uStages();
+std::vector<std::string> RoomSharedDoa2uStagesForMembers(std::span<const uint32_t> other_member_numbers);
 
 // The 8 bytes of a session id on the wire: the XNKID the game sees, big-endian; and back.
 wire::Sid SidBytes(uint64_t sid);
@@ -690,7 +705,7 @@ StatsCounters StatsCount();
 // count reaches 0, so OnFrame step 9 (c) sends it at the first frame after the write's ACK.
 uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
-inline constexpr std::array<uint32_t, 29> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314 + TA Tag All Stages + Popularity/Strength
+inline constexpr std::array<uint32_t, 24> kPrefetchViews = board_hold::kBoardViews;  // Online board views (Easy views are local-only)
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
                                         const std::vector<rp::stats::View>& views);
 struct BoardCounters {
@@ -729,11 +744,23 @@ bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
 
 // Lobby rollback capability signaling (0xFFB3 on chan 0; rpo_rollback.h): advertises this peer's
-// rollback window (0..8) to other room members and reads each remote member's advertised window.
+// rollback window (0..8) and feature flags to other room members and reads each remote member's capability.
 void SetLocalRollbackWindow(uint8_t window);
 uint8_t LocalRollbackWindow();
 uint8_t PeerRollbackWindow(uint32_t number);
+bool PeerSupportsSuggestions(uint32_t number);
 void BroadcastRbCap(std::span<const uint8_t> bytes);
+
+// Mid-frame input suggestion peer signaling (0xFFB5 on chan 0; rpo_rollback.h): plain POD record so rpo_live.h
+// stays independent of rpo_rollback.h.
+struct InboundRbSuggestion {
+  uint64_t sender_xuid = 0;
+  uint32_t match_key = 0;
+  uint32_t tick = 0;
+  uint32_t pad_buttons = 0;
+  uint8_t seq = 0;
+};
+size_t DrainRbSuggestions(std::vector<InboundRbSuggestion>& out);
 
 // The in-match desync check (0xFFB4 on chan 0; rpo_desync.h). OnFightRow: a confirmed tick of the running fight, on the
 // guest thread (rp_hash.h's row sink, rpo_match_hooks.cpp). Every kEveryTicks-th one goes to the other fighters and is
@@ -828,12 +855,30 @@ bool CreateAlpha152();
 bool CurrentRoomAlpha152();
 bool RoomHasAlpha152(uint64_t sid_be);
 
+// Create-lobby & current-room DOA2U stages flag (default false; never persisted across lobbies).
+void SetCreateDoa2uStages(bool required);
+bool CreateDoa2uStages();
+bool CurrentRoomDoa2uStagesRequired();
+bool RoomHasDoa2uStagesRequired(uint64_t sid_be);
+bool RoomIsDoa2uIncompat(uint64_t sid_be);
+
+// Create-lobby & current-room Xbox 360 Crossplay flag (default false; never persisted across lobbies).
+// Entering a crossplay room switches FPU math to exact Xbox 360 mode (via SetCrossplayModeCallback),
+// disables PC rollback and custom content, and switches back to fast PC mode immediately on exit.
+void SetCreateCrossplay(bool enabled);
+bool CreateCrossplay();
+bool CurrentRoomCrossplay();
+bool RoomHasCrossplay(uint64_t sid_be);
+bool PeerIsConsole(uint32_t number);
+void SetCrossplayModeCallback(std::function<void(bool active)> cb);
+
 // Suppresses online STATS_WRITE forwarding while ending an unranked Alpha-152 match.
 void SetSuppressStatsWrite(bool suppress);
 bool SuppressStatsWrite();
 
-// One-shot reason of the latest refused join, latched by FinishJoin for the statuses 4 (no slot free) and 11 (ping
-// too high) only. The next join, search or lobby of the player's own drops one nobody took; so does a lost connection.
+// One-shot reason of the latest refused join, latched by FinishJoin for the statuses 4 (no slot free), 11 (ping
+// too high), and 13 (DOA2U stages required) only. The next join, search or lobby of the player's own drops one nobody
+// took; so does a lost connection.
 std::optional<JoinRefusal> TakeJoinRefusal();
 
 // TEST SEAM: overrides OS outbound interface detection for later online starts. ResetForTest leaves it as it is.

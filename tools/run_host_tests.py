@@ -41,6 +41,7 @@ DEFAULT_TIMEOUT = 600  # seconds per runner
 # Longest runners submitted first when --jobs > 1 so slow tests do not become tail stragglers.
 SLOW_FIRST = (
     "np_online", "suitconv_job", "doa2u_runtime", "suitconv_convert", "extras_copies",
+    "doa2u_upscale_job", "teleport_light", "suitconv_inputs", "doa2u_import_swap", "rpo_economy",
     "rpo_live_stats", "rpo_live_rooms", "suitconv_golden", "rpo_live_start", "suitconv_fixes_posix",
     "colourgen", "rpo_live_qos", "rpo_client", "rpo_name_field", "rpo_carrier",
     "colour_costumes", "suitconv_slim", "np_exec", "np_link", "np_live",

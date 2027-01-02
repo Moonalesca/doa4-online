@@ -11,6 +11,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -60,9 +61,10 @@ std::string Sha1Of(const std::vector<uint8_t>& bytes) {
 
 // Whether `file` in the folder is the slot's good file; `checked` as in OpenChecked. The file is closed again before this
 // returns.
-bool Passes(const fs::path& folder, const SlotDef& d, const std::string& file, std::optional<CheckedFile>* checked) {
+bool Passes(const fs::path& folder, const SlotDef& d, const std::string& file, std::optional<CheckedFile>* checked,
+            const suits::SuitPack* pack = nullptr) {
   std::string why;
-  return OpenChecked(folder, d, file, checked, &why) != nullptr;
+  return OpenChecked(folder, d, file, checked, &why, pack) != nullptr;
 }
 
 // The manifest's usable lines. No line for any slot when there is no manifest, when it is over the size limit, or when
@@ -217,10 +219,81 @@ class Sources {
     return f.bytes;
   }
 
+  // Verifies the retail entry's size & SHA-1 once without retaining its uncompressed bytes in RAM, returning a
+  // lightweight EntrySource slice backed by the shared read-only FileSource.
+  std::shared_ptr<const afs::Source> GetVerifiedSlice(uint16_t file, uint64_t size, const char* sha1, bool* missing,
+                                                      bool* differs) {
+    *missing = *differs = false;
+    auto it = files_.find(file);
+    if (it == files_.end()) it = files_.emplace(file, Find(file)).first;
+    File& f = it->second;
+    if (!f.archive) {
+      *missing = true;
+      return nullptr;
+    }
+    if (f.size != size) {
+      *differs = true;
+      return nullptr;
+    }
+    auto slice = std::make_shared<EntrySource>(f.archive, f.offset, f.size);
+    if (f.sha1.empty()) {
+      const std::string hex = HashSource(*slice);
+      if (hex.empty()) {
+        f.archive = nullptr;
+        *missing = true;
+        return nullptr;
+      }
+      f.sha1 = hex;
+    }
+    if (sha1 == nullptr || f.sha1 != sha1) {
+      *differs = true;
+      return nullptr;
+    }
+    return slice;
+  }
+
+  // Returns an unhashed EntrySource slice for a stand-in entry (or nullptr with *why).
+  std::shared_ptr<const afs::Source> GetStandInSlice(uint16_t file, uint64_t max_size, std::string* why) {
+    const std::optional<costumes::FileLoc> loc = costumes::FileLocation(guest_, file);
+    if (!loc) {
+      *why = "file " + std::to_string(file) + " has no place in the game's file table";
+      return nullptr;
+    }
+    auto it = archives_.find(loc->archive);
+    if (it == archives_.end()) {
+      GameArchive a;
+      a.source = afs::FileSource::Open(game_root_ / loc->archive);
+      if (!a.source) {
+        a.why = "cannot open it in the game folder";
+      } else {
+        a.toc = afs::ReadToc(*a.source, &a.why);
+      }
+      it = archives_.emplace(loc->archive, std::move(a)).first;
+    }
+    const GameArchive& a = it->second;
+    if (!a.toc) {
+      *why = std::string(loc->archive) + ": " + a.why;
+      return nullptr;
+    }
+    if (loc->entry >= a.toc->count) {
+      *why = std::string(loc->archive) + " has " + std::to_string(a.toc->count) + " entries, no entry " +
+             std::to_string(loc->entry);
+      return nullptr;
+    }
+    if (a.toc->sizes[loc->entry] > max_size) {
+      *why = "its stand-in is " + std::to_string(a.toc->sizes[loc->entry]) + " bytes, more than " +
+             std::to_string(max_size);
+      return nullptr;
+    }
+    return Filled(std::make_shared<EntrySource>(a.source, a.toc->offsets[loc->entry], a.toc->sizes[loc->entry]),
+                  max_size);
+  }
+
  private:
   struct GameArchive {
     std::shared_ptr<afs::FileSource> source;
     std::optional<afs::Toc> toc;
+    std::string why;
   };
   struct File {
     std::shared_ptr<afs::FileSource> archive;  // null: not found, cannot open, no such entry
@@ -323,12 +396,15 @@ void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, c
   // passes, or when <slot>.tpr passes whatever its line says (then only the manifest is owed). A manifest that cannot
   // be read counts as no line here. Every file opened for this is closed again here.
   const Parsed first = ReadManifest(slots, folder, nullptr);
+  std::string pack_why;
+  const std::shared_ptr<const suits::SuitPack> existing_pack = suits::SuitPack::Open(folder, &pack_why);
   size_t to_make = 0, unnamed = 0;
   for (size_t i = 0; i < kSlotCount; ++i) {
     const std::string own = SlotFile(slots[i]);
     const bool line = !first.file[i].empty();
-    const bool by_line = line && Passes(folder, slots[i], first.file[i], &w.checked[i]);
-    const bool good = by_line || ((!line || first.file[i] != own) && Passes(folder, slots[i], own, &w.checked[i]));
+    const bool by_line = line && Passes(folder, slots[i], first.file[i], &w.checked[i], existing_pack.get());
+    const bool good = by_line ||
+                      ((!line || first.file[i] != own) && Passes(folder, slots[i], own, &w.checked[i], existing_pack.get()));
     if (good) w.state[i] = SlotState::kGood;
     to_make += good ? 0 : 1;
     unnamed += by_line ? 0 : 1;
@@ -436,9 +512,9 @@ void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, c
     for (size_t i = 0; i < kSlotCount; ++i) {
       const std::string own = SlotFile(slots[i]);
       std::string file;
-      if (!lines.file[i].empty() && Passes(folder, slots[i], lines.file[i], &w.checked[i])) {
+      if (!lines.file[i].empty() && Passes(folder, slots[i], lines.file[i], &w.checked[i], existing_pack.get())) {
         file = lines.file[i];
-      } else if (lines.file[i] != own && Passes(folder, slots[i], own, &w.checked[i])) {
+      } else if (lines.file[i] != own && Passes(folder, slots[i], own, &w.checked[i], existing_pack.get())) {
         file = own;
       }
       if (!file.empty()) {
@@ -594,6 +670,139 @@ size_t MakeInMemory(const std::array<MakeDef, kSlotCount>& defs, const std::file
     status->notes.push_back("in memory: stopped: unknown exception");
   }
   return made;
+}
+
+class LazyColourSource final : public afs::Source {
+ public:
+  LazyColourSource(std::string slot_name, uint64_t expected_size, std::string expected_sha1,
+                   std::shared_ptr<const afs::Source> src_slice, std::shared_ptr<const afs::Source> metal_slice,
+                   std::shared_ptr<const afs::Source> fallback, Generator generate)
+      : slot_name_(std::move(slot_name)),
+        expected_size_(expected_size),
+        expected_sha1_(std::move(expected_sha1)),
+        src_slice_(std::move(src_slice)),
+        metal_slice_(std::move(metal_slice)),
+        fallback_(std::move(fallback)),
+        generate_(std::move(generate)) {}
+
+  uint64_t size() const override { return expected_size_; }
+
+  bool Read(uint64_t offset, void* dst, size_t n) const override {
+    if (offset > expected_size_ || n > expected_size_ - offset) return false;
+    if (n == 0) return true;
+    if (!ready_.load(std::memory_order_acquire)) {
+      Materialize();
+    }
+    return materialized_ && materialized_->Read(offset, dst, n);
+  }
+
+ private:
+  void Materialize() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ready_.load(std::memory_order_relaxed)) return;
+    std::shared_ptr<const afs::Source> result;
+    try {
+      if (generate_ && src_slice_) {
+        std::vector<uint8_t> src_bytes(size_t(src_slice_->size()));
+        bool ok = src_bytes.empty() || src_slice_->Read(0, src_bytes.data(), src_bytes.size());
+        std::vector<uint8_t> metal_bytes;
+        if (ok && metal_slice_) {
+          metal_bytes.resize(size_t(metal_slice_->size()));
+          ok = metal_bytes.empty() || metal_slice_->Read(0, metal_bytes.data(), metal_bytes.size());
+        }
+        if (ok) {
+          std::string why;
+          std::span<const uint8_t> metal_span;
+          if (!metal_bytes.empty()) metal_span = metal_bytes;
+          std::optional<std::vector<uint8_t>> made = generate_(slot_name_, src_bytes, metal_span, &why);
+          if (made && made->size() == expected_size_ && Sha1Of(*made) == expected_sha1_) {
+            result = std::make_shared<afs::MemorySource>(std::move(*made));
+          }
+        }
+      }
+    } catch (...) {
+    }
+    materialized_ = result ? std::move(result) : fallback_;
+    ready_.store(true, std::memory_order_release);
+  }
+
+  std::string slot_name_;
+  uint64_t expected_size_ = 0;
+  std::string expected_sha1_;
+  std::shared_ptr<const afs::Source> src_slice_;
+  std::shared_ptr<const afs::Source> metal_slice_;
+  std::shared_ptr<const afs::Source> fallback_;
+  Generator generate_;
+  mutable std::mutex mu_;
+  mutable std::atomic<bool> ready_{false};
+  mutable std::shared_ptr<const afs::Source> materialized_;
+};
+
+Status LoadLazyInMemory(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs,
+                        const std::filesystem::path& game_root, const GuestBytes& guest, Generator generate) {
+  Status status;
+  for (const SlotDef& d : slots) status.slots.push_back(LoadedSlot{&d, nullptr, true, false});
+
+  for (const SlotDef& d : slots) {
+    if (!costumes::FileLocation(guest, d.tpr_file)) {
+      status.notes.push_back(std::string(d.name) + ": its file " + std::to_string(d.tpr_file) +
+                             " has no place in the game's file table; no colour slot is installed");
+      return status;  // usable stays false
+    }
+  }
+
+  Sources sources(game_root, guest);
+  for (size_t i = 0; i < kSlotCount; ++i) {
+    LoadedSlot& l = status.slots[i];
+    const SlotDef& d = slots[i];
+    std::string stand_in_why;
+    std::shared_ptr<const afs::Source> stand_in = sources.GetStandInSlice(d.stand_in_file, d.size, &stand_in_why);
+    bool missing = false, differs = false;
+    std::shared_ptr<const afs::Source> src_slice;
+    std::shared_ptr<const afs::Source> metal_slice;
+    std::string src_cause;
+    if (generate) {
+      src_slice = sources.GetVerifiedSlice(defs[i].source_file, defs[i].source_size, defs[i].source_sha1, &missing,
+                                           &differs);
+      if (src_slice && defs[i].metal_sha1) {
+        metal_slice = sources.GetVerifiedSlice(defs[i].metal_file, defs[i].metal_size, defs[i].metal_sha1, &missing,
+                                               &differs);
+      }
+      if (missing || differs) {
+        const std::string file =
+            src_slice ? std::to_string(defs[i].metal_file) + " (metal)" : std::to_string(defs[i].source_file);
+        src_cause = "source " + file + (missing ? " missing" : " differs");
+      }
+    } else {
+      src_cause = "no generator";
+    }
+    if (src_cause.empty()) {
+      l.tpr = std::make_shared<LazyColourSource>(d.name, d.size, d.sha1, std::move(src_slice), std::move(metal_slice),
+                                                 stand_in, generate);
+      l.stand_in = false;
+      l.in_memory = true;
+    } else {
+      status.notes.push_back(std::string(d.name) + ": not made in memory: " + src_cause);
+      if (stand_in) {
+        l.tpr = std::move(stand_in);
+      } else {
+        const std::string note = std::string(d.name) + ": its stand-in (file " + std::to_string(d.stand_in_file) +
+                                 ") cannot be read: " + stand_in_why;
+        const auto lender = std::find_if(status.slots.begin(), status.slots.end(), [&](const LoadedSlot& o) {
+          return !o.stand_in && o.tpr && o.def->character == d.character && o.tpr->size() <= d.size;
+        });
+        if (lender == status.slots.end()) {
+          status.notes.push_back(note + "; no colour slot is installed");
+          status.usable = false;
+          return status;
+        }
+        l.tpr = Filled(lender->tpr, d.size);
+        status.notes.push_back(note + "; it shows " + lender->def->name);
+      }
+    }
+  }
+  status.usable = true;
+  return status;
 }
 
 MakeReport MakeMissing(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs,

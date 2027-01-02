@@ -168,14 +168,36 @@ Parsed ParseManifest(const SlotTable& slots, std::string text, std::vector<std::
 // The slot's file, checked against the compiled-in size and SHA-1; null with *why.
 std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& folder, const SlotDef& d,
                                                const std::string& file, std::optional<CheckedFile>* checked,
-                                               std::string* why) {
+                                               std::string* why, const suits::SuitPack* pack) {
+  std::string packed_why;
+  if (pack) {
+    if (std::shared_ptr<const afs::Source> packed = pack->Find(file)) {
+      if (packed->size() != d.size) {
+        packed_why = file + " is " + std::to_string(packed->size()) + " bytes, not " + std::to_string(d.size);
+      } else {
+        const std::filesystem::path idx_path =
+            folder / (pack->is_zstd_pack() ? suits::kZPackIndexName : suits::kPackIndexName);
+        std::error_code ec, open_ec;
+        const std::filesystem::file_time_type time = std::filesystem::last_write_time(idx_path, ec);
+        if (!ec && *checked && (*checked)->name == file && (*checked)->time == time &&
+            std::filesystem::last_write_time(idx_path, open_ec) == time) {
+          return packed;
+        }
+        if (HashSource(*packed) == d.sha1) {
+          if (!ec) *checked = CheckedFile{file, time};
+          return packed;
+        }
+        packed_why = file + " is not the approved file (SHA-1)";
+      }
+    }
+  }
   const std::filesystem::path path = folder / PathFromUtf8(file);
   // Before the open: a file that takes this one's place while it is checked has another time than the one kept here.
   std::error_code ec, open_ec;
   const std::filesystem::file_time_type time = std::filesystem::last_write_time(path, ec);
   std::shared_ptr<afs::FileSource> source = afs::FileSource::Open(path);
   if (!source) {
-    *why = file + " is missing or in use";
+    *why = packed_why.empty() ? (file + " is missing or in use") : packed_why;
     return nullptr;
   }
   if (source->size() != d.size) {
@@ -263,13 +285,19 @@ Status Load(const SlotTable& slots, const std::filesystem::path& folder, const s
     status.notes.push_back("manifest.txt in " + Printable(Utf8(folder)) + " is missing, unreadable or over " +
                            std::to_string(kManifestLimit) + " bytes; every slot shows its stand-in");
   } else {
+    std::string pack_why;
+    const std::shared_ptr<const suits::SuitPack> pack = suits::SuitPack::Open(folder, &pack_why);
+    if (!pack_why.empty()) {
+      status.notes.push_back("colour pack in " + Printable(Utf8(folder)) + ": " + Printable(pack_why));
+    }
     const Parsed parsed = ParseManifest(slots, std::move(text), &status.notes);
     for (size_t i = 0; i < kSlotCount; ++i) {
       if (parsed.file[i].empty()) continue;
       std::string why;
       std::optional<CheckedFile> checked;
       if (made) checked = made->checked[i];
-      std::shared_ptr<const afs::Source> source = OpenChecked(folder, slots[i], parsed.file[i], &checked, &why);
+      std::shared_ptr<const afs::Source> source =
+          OpenChecked(folder, slots[i], parsed.file[i], &checked, &why, pack.get());
       if (!source) {
         status.notes.push_back(std::string(slots[i].name) + ": " + why + "; stand-in");
         continue;

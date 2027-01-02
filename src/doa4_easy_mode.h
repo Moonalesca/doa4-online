@@ -18,6 +18,11 @@
 //      unlock hooks (sub_82407FB8 / sub_82408198 / sub_824083F0) so offline
 //      Easy clears count toward Story/Time Attack unlocks and costumes without
 //      mutating state across sub_82407FB8's fiber-yield loop.
+//   4. ShouldBlockAchievementOnEasy(): called by the sub_82408F60 hook
+//      (ach_IsAchievementEarned) to block Time Attack (0x09..0x0E) and
+//      Survival (0x0F..0x16) medal/win achievements on offline Easy while
+//      preserving Collect All Survival Items (0x17), Story clears (0x06/0x07),
+//      All Costumes (0x08), and character/playtime achievements.
 
 #pragma once
 
@@ -64,6 +69,25 @@ inline constexpr uint8_t kProfileCharCount = 23;
 
 inline constexpr size_t kAiTableRows = 10;
 inline constexpr size_t kAiRowBytes = 0x21;
+
+// Achievement IDs blocked on offline Easy mode (sub_82408F60 / ach_IsAchievementEarned):
+//   0x09..0x0B: Time Attack (Single) Bronze / Silver / Gold
+//   0x0C..0x0E: Time Attack (Tag) Bronze / Silver / Gold
+//   0x0F..0x12: Survival (Single) Bronze (20) / Silver (50) / Gold (80) / 100 Wins
+//   0x13..0x16: Survival (Tag) Bronze (20) / Silver (50) / Gold (80) / 100 Wins
+// Allowed on Easy: 0x06/0x07 (Story clears), 0x08 (All Costumes), 0x17 (Collect All
+// Survival Items), 0x1A..0x1F (character unlocks), 0x20..0x22 (playtime).
+inline constexpr uint32_t kAchTimeAttackSingleBronze = 0x09;
+inline constexpr uint32_t kAchTimeAttackTagGold = 0x0E;
+inline constexpr uint32_t kAchSurvivalSingleBronze = 0x0F;
+inline constexpr uint32_t kAchSurvivalTag100Wins = 0x16;
+
+constexpr bool IsTimeAttackOrSurvivalMedalAchievement(uint32_t achievement_id) {
+  return achievement_id >= kAchTimeAttackSingleBronze && achievement_id <= kAchSurvivalTag100Wins;
+}
+
+// Returns true when `achievement_id` must be blocked from unlocking on offline Easy mode.
+bool ShouldBlockAchievementOnEasy(const GuestBytes& guest, uint32_t achievement_id);
 
 // Returns the dedicated 10-row x 33-byte beginner-friendly Easy AI behavior table.
 const std::array<std::array<uint8_t, kAiRowBytes>, kAiTableRows>& EasyAiTable();

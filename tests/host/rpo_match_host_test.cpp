@@ -3677,6 +3677,43 @@ int main() {
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0u));
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0xFFFFFFFFu));
   }
+  {  // Online unlocked FPS: SpectatorPacketJumped & SpectatorPlayTracker::ObserveStep discontinuity return
+    // Normal packet insertion: active playback cursor unchanged -> false.
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 3u, 5u, 7u, 10u, 3u));
+    // Retail +4 forced mid-chunk skip (cur_chunk +1 and sub_frame 3 -> 0) -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 3u, 5u, 7u, 11u, 0u));
+    // Retail +5 ring wipe (cur_chunk jumped +5, sub_frame 2 -> 0) -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 5u, 7u, 15u, 0u));
+    // Same chunk with mutated sub_frame -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 4u, 5u, 7u, 10u, 0u));
+    // Non-spectating state or stream_key change -> false.
+    CHECK(!mt::SpectatorPacketJumped(0u, 7u, 10u, 0u, 5u, 7u, 15u, 0u));
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 0u, 7u, 0u, 0u));
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 5u, 8u, 20u, 0u));
+
+    mt::SpectatorPlayTracker jt;
+    CHECK(!jt.ObserveStep(5u, 7u, 10u, 2u));  // first observed playing chunk
+    CHECK(!jt.ObserveStep(5u, 7u, 10u, 2u));  // same chunk across sub-frames
+    CHECK(!jt.ObserveStep(5u, 7u, 11u, 2u));  // normal +1 advance
+    CHECK(jt.ObserveStep(5u, 7u, 13u, 2u));   // forward skip (+2) -> jump!
+    CHECK(jt.ObserveStep(5u, 7u, 12u, 2u));   // backward jump (-1) -> jump!
+    // Non-playing slot does not corrupt last_chunk_; resuming after a skip still reports jump.
+    CHECK(!jt.ObserveStep(5u, 7u, 13u, 0u));
+    CHECK(!jt.ObserveStep(5u, 7u, 13u, 1u));
+    CHECK(jt.ObserveStep(5u, 7u, 15u, 2u));
+    // New stream_key resets cleanly without false jump.
+    CHECK(!jt.ObserveStep(5u, 8u, 100u, 2u));
+    // Leaving state 5 resets cleanly without false jump on re-entry.
+    CHECK(!jt.ObserveStep(0u, 8u, 0u, 0u));
+    CHECK(!jt.ObserveStep(5u, 8u, 200u, 2u));
+    // uint32_t wraparound: 0xFFFFFFFF -> 0 is consecutive (false); 0xFFFFFFFF -> 1 is a skip (true).
+    mt::SpectatorPlayTracker wt;
+    CHECK(!wt.ObserveStep(5u, 9u, 0xFFFFFFFFu, 2u));
+    CHECK(!wt.ObserveStep(5u, 9u, 0u, 2u));
+    mt::SpectatorPlayTracker wt2;
+    CHECK(!wt2.ObserveStep(5u, 9u, 0xFFFFFFFFu, 2u));
+    CHECK(wt2.ObserveStep(5u, 9u, 1u, 2u));
+  }
   {  // Lobby leave / host-migration fixes: ShouldUpdateMigratedHostAddr
     auto make_0c = [](uint8_t members, uint64_t sid) {
       const size_t len = 58u + size_t(members) * 62u;
@@ -3986,6 +4023,163 @@ int main() {
       const auto g = r.Next();
       CHECK(g && g->d[20] == 5);
     }
+  }
+  {  // Mid-match join-queue phase-query retry (sub_824AE640 / sub_8243C6E0): RoomPhaseQueryRetry
+    using Act = mt::RoomPhaseQueryRetry::Act;
+    constexpr uint64_t kMe = 0x0009000000000053ull;
+    constexpr uint64_t kLeader = 0x00090000000006AAull;
+    constexpr uint64_t kLeader2 = 0x00090000000006EAull;
+    constexpr uint64_t kOtherPeer = 0x0009000000000777ull;
+
+    // 1. Does not arm when not in roster or already in roster (e.g. post-match return to avatar lobby).
+    {
+      mt::RoomPhaseQueryRetry q;
+      q.ObserveAfterStep(1000, false, false, false, false, 1, 1, kMe, kLeader);
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1016, false, true, true, false, 1, 1, kMe, kLeader);
+      CHECK(!q.waiting());
+      CHECK(q.ShouldRetryBeforeStep(2000, false, true, false, 1, 1, kMe, kLeader) == Act::kNone);
+    }
+
+    // 2. Arms on 0 -> 1 edge, retries every kPhaseQueryRetryMs, preserves retry count across frames,
+    //    rejects clock regression and wrong-sender replies, and disarms on leader reply.
+    {
+      mt::RoomPhaseQueryRetry q;
+      // Unsolicited reply before arming is a no-op and does not poison a subsequent join.
+      CHECK(!q.OnPhaseReply(kLeader, kLeader).has_value());
+
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, kLeader);
+      CHECK(q.waiting() && q.retries() == 0);
+      CHECK(q.ShouldRetryBeforeStep(900, false, true, false, 1, 1, kMe, kLeader) == Act::kNone);
+      CHECK(q.ShouldRetryBeforeStep(1000 + mt::kPhaseQueryRetryMs - 1, false, true, false, 1, 1, kMe, kLeader) ==
+            Act::kNone);
+      CHECK(q.ShouldRetryBeforeStep(1000 + mt::kPhaseQueryRetryMs, false, true, false, 1, 1, kMe, kLeader) ==
+            Act::kRetry);
+      CHECK(q.waiting() && q.retries() == 1);
+      // Post-step after a retriggered call passes real prev_in_roster=true and must not reset retries.
+      q.ObserveAfterStep(1000 + mt::kPhaseQueryRetryMs, false, true, true, false, 1, 1, kMe, kLeader);
+      CHECK(q.waiting() && q.retries() == 1);
+
+      // Wrong-sender or zero-sender 0x02 reply must be ignored.
+      CHECK(!q.OnPhaseReply(kOtherPeer, kLeader).has_value());
+      CHECK(!q.OnPhaseReply(0, kLeader).has_value());
+      CHECK(q.waiting() && q.retries() == 1);
+
+      // Second retry after another kPhaseQueryRetryMs.
+      CHECK(q.ShouldRetryBeforeStep(1000 + 2 * mt::kPhaseQueryRetryMs - 1, false, true, false, 1, 1, kMe, kLeader) ==
+            Act::kNone);
+      CHECK(q.ShouldRetryBeforeStep(1000 + 2 * mt::kPhaseQueryRetryMs, false, true, false, 1, 1, kMe, kLeader) ==
+            Act::kRetry);
+      CHECK(q.retries() == 2);
+
+      // Leader reply resolves the wait and returns the number of retries performed.
+      const auto recovered = q.OnPhaseReply(kLeader, kLeader);
+      CHECK(recovered.has_value() && *recovered == 2u);
+      CHECK(!q.waiting() && q.retries() == 0);
+      CHECK(q.ShouldRetryBeforeStep(1000 + 5 * mt::kPhaseQueryRetryMs, false, true, false, 1, 1, kMe, kLeader) ==
+            Act::kNone);
+    }
+
+    // 3. Zero-loss reply before first retry returns 0 and disarms (e.g. idle lobby with phase == 1).
+    {
+      mt::RoomPhaseQueryRetry q;
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, kLeader);
+      CHECK(q.waiting());
+      const auto recovered = q.OnPhaseReply(kLeader, kLeader);
+      CHECK(recovered.has_value() && *recovered == 0u);
+      CHECK(!q.waiting());
+    }
+
+    // 4. Does not arm when leader, missing XUID, leaving, menu transitioning, or already non-phase-1.
+    {
+      mt::RoomPhaseQueryRetry q;
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, kMe);  // we are leader
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, 0);
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, 0, kLeader);
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, false, false, true, true, 1, 1, kMe, kLeader);  // leaving
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, true, false, true, false, 1, 1, kMe, kLeader);  // menu transition
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, false, false, true, false, 4, 4, kMe, kLeader);
+      CHECK(!q.waiting());
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 4, kMe, kLeader);
+      CHECK(!q.waiting());
+    }
+
+    // 5. Disarms cleanly on queue exit, leave request, menu transition, phase change, or promotion to leader.
+    {
+      const auto arm = [&] {
+        mt::RoomPhaseQueryRetry q;
+        q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, kLeader);
+        CHECK(q.waiting());
+        return q;
+      };
+      auto q1 = arm();
+      CHECK(q1.ShouldRetryBeforeStep(2000, false, false, false, 1, 1, kMe, kLeader) == Act::kNone && !q1.waiting());
+      auto q2 = arm();
+      CHECK(q2.ShouldRetryBeforeStep(2000, false, true, true, 1, 1, kMe, kLeader) == Act::kNone && !q2.waiting());
+      auto q3 = arm();
+      CHECK(q3.ShouldRetryBeforeStep(2000, true, true, false, 1, 1, kMe, kLeader) == Act::kNone && !q3.waiting());
+      auto q4 = arm();
+      CHECK(q4.ShouldRetryBeforeStep(2000, false, true, false, 1, 4, kMe, kLeader) == Act::kNone && !q4.waiting());
+      auto q5 = arm();
+      CHECK(q5.ShouldRetryBeforeStep(2000, false, true, false, 4, 4, kMe, kLeader) == Act::kNone && !q5.waiting());
+      auto q6 = arm();
+      CHECK(q6.ShouldRetryBeforeStep(2000, false, true, false, 1, 1, kMe, kMe) == Act::kNone && !q6.waiting());
+      // ObserveAfterStep also disarms when leaving/menu transition/phase change occurs during the step.
+      auto q7 = arm();
+      q7.ObserveAfterStep(1016, true, true, true, false, 1, 1, kMe, kLeader);
+      CHECK(!q7.waiting());
+      auto q8 = arm();
+      q8.ObserveAfterStep(1016, false, true, true, true, 1, 1, kMe, kLeader);
+      CHECK(!q8.waiting());
+      auto q9 = arm();
+      q9.ObserveAfterStep(1016, false, true, false, false, 1, 1, kMe, kLeader);
+      CHECK(!q9.waiting());
+      // Re-joining queue (0 -> 1) after leaving re-arms cleanly.
+      q9.ObserveAfterStep(1500, false, false, true, false, 1, 1, kMe, kLeader);
+      CHECK(q9.waiting() && q9.retries() == 0);
+    }
+
+    // 6. Leader handoff while waiting keeps retrying and accepts reply from the new leader.
+    {
+      mt::RoomPhaseQueryRetry q;
+      q.ObserveAfterStep(1000, false, false, true, false, 1, 1, kMe, kLeader);
+      CHECK(q.ShouldRetryBeforeStep(1000 + mt::kPhaseQueryRetryMs, false, true, false, 1, 1, kMe, kLeader2) ==
+            Act::kRetry);
+      CHECK(q.waiting() && q.retries() == 1);
+      CHECK(!q.OnPhaseReply(kLeader, kLeader2).has_value());
+      const auto recovered = q.OnPhaseReply(kLeader2, kLeader2);
+      CHECK(recovered.has_value() && *recovered == 1u && !q.waiting());
+    }
+
+    // 7. Gives up cleanly after kPhaseQueryMaxRetries and stops retrying.
+    {
+      mt::RoomPhaseQueryRetry q;
+      uint64_t t = 1000;
+      q.ObserveAfterStep(t, false, false, true, false, 1, 1, kMe, kLeader);
+      for (uint32_t i = 1; i <= mt::kPhaseQueryMaxRetries; ++i) {
+        t += mt::kPhaseQueryRetryMs;
+        CHECK(q.ShouldRetryBeforeStep(t, false, true, false, 1, 1, kMe, kLeader) == Act::kRetry);
+        CHECK(q.retries() == i);
+      }
+      t += mt::kPhaseQueryRetryMs;
+      CHECK(q.ShouldRetryBeforeStep(t, false, true, false, 1, 1, kMe, kLeader) == Act::kGaveUp);
+      CHECK(!q.waiting() && q.retries() == 0);
+      t += mt::kPhaseQueryRetryMs;
+      CHECK(q.ShouldRetryBeforeStep(t, false, true, false, 1, 1, kMe, kLeader) == Act::kNone);
+    }
+  }
+  {
+    // Crossplay input-bubble gate (sub_8242F558): active for PC <-> PC fight scenes only, off for crossplay.
+    CHECK(mt::ShouldRemoveInputBubble(true, false, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, true, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(false, false, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, false, 3u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, false, 0u));
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

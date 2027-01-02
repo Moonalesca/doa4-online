@@ -94,6 +94,8 @@ class Flow {
   // the last pick (the pick's folder for a folder, the file's folder for an image); empty before the first pick.
   void ChooseImage();
   void ChooseFolder();
+  void SetSource(const std::filesystem::path& source);
+  void SetLastDir(const std::filesystem::path& dir);
   void Clear();  // forget the chosen source (kChoose only)
   // Starts the import from kChoose or, to try again, from kResult. False (logged, nothing changed) with no source or while
   // running. Creates `user_data` first; when that fails the flow goes to kResult with kNoWriteAccess and returns true.

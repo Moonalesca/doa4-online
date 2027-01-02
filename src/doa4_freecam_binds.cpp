@@ -47,6 +47,7 @@ constexpr std::array<PadActionMeta, size_t(PadAction::kCount)> kPadActions = {{
     {"hud",        "Toggle Controls HUD",    PadToken::kB},
     {"game_hud",   "Hide / Show Game HUD",   PadToken::kL3},
     {"reset",      "Reset Camera View",      PadToken::kR3},
+    {"pin_cam",    "Set Camera & Play",      PadToken::kBack},
 }};
 
 struct KeyActionMeta {
@@ -78,6 +79,7 @@ constexpr std::array<KeyActionMeta, size_t(KeyAction::kCount)> kKeyActions = {{
     {"hud",        "Toggle Controls HUD",    "H"},
     {"game_hud",   "Hide / Show Game HUD",   "U"},
     {"reset",      "Reset Camera View",      "R"},
+    {"pin_cam",    "Set Camera & Play",      "L"},
 }};
 
 struct PadTokenMeta {
@@ -350,16 +352,22 @@ bool EvalPadTokenDigital(PadToken t, uint16_t buttons, uint8_t lt, uint8_t rt) {
 HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTable& keys,
                      std::string_view global_toggle_key, std::string_view global_photo_key,
                      bool paused, SpeedTier speed, float fov_deg, float roll_deg,
-                     bool game_hud_hidden) {
+                     bool game_hud_hidden, bool time_controls_allowed) {
   HudView v{};
   char buf[160];
   const int fov_i = int(std::lround(std::isfinite(fov_deg) ? fov_deg : 0.0f));
   const int roll_i = int(std::lround(std::isfinite(roll_deg) ? roll_deg : 0.0f));
-  std::snprintf(buf, sizeof(buf), "FREE CAM%s | %s | FOV %d deg | ROLL %+d deg%s",
-                paused ? " | PAUSED" : "", SpeedLabel(speed), fov_i, roll_i,
-                game_hud_hidden ? " | CLEAN" : "");
+  if (time_controls_allowed) {
+    std::snprintf(buf, sizeof(buf), "FREE CAM%s | %s | FOV %d deg | ROLL %+d deg%s",
+                  paused ? " | PAUSED" : "", SpeedLabel(speed), fov_i, roll_i,
+                  game_hud_hidden ? " | CLEAN" : "");
+  } else {
+    std::snprintf(buf, sizeof(buf), "FREE CAM (SPECTATOR) | FOV %d deg | ROLL %+d deg%s",
+                  fov_i, roll_i, game_hud_hidden ? " | CLEAN" : "");
+  }
   v.status_line = buf;
 
+  const char* pin_label = time_controls_allowed ? "Set Camera & Play" : "Set Camera & Watch";
   if (dev == InputDevice::kController) {
     auto P = [&](PadAction a) -> std::string { return PadTokenLabel(pad.bind[size_t(a)]); };
     v.rows.push_back({"L-Stick", "Move"});
@@ -369,12 +377,15 @@ HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTabl
     v.rows.push_back({PairLabel(P(PadAction::kZoomIn), P(PadAction::kZoomOut)), "Zoom (FOV)"});
     v.rows.push_back({P(PadAction::kBoost), "Fast Move (hold)"});
     v.rows.push_back({P(PadAction::kPhoto), "Take Photo"});
-    v.rows.push_back({P(PadAction::kPause), "Pause / Resume"});
-    v.rows.push_back({P(PadAction::kStepFrame), "Step +1 Frame"});
-    v.rows.push_back({PairLabel(P(PadAction::kSpeedDown), P(PadAction::kSpeedUp)), "Speed (0.25x-2x)"});
+    if (time_controls_allowed) {
+      v.rows.push_back({P(PadAction::kPause), "Pause / Resume"});
+      v.rows.push_back({P(PadAction::kStepFrame), "Step +1 Frame"});
+      v.rows.push_back({PairLabel(P(PadAction::kSpeedDown), P(PadAction::kSpeedUp)), "Speed (0.25x-2x)"});
+    }
     v.rows.push_back({P(PadAction::kToggleGameHud), "Hide / Show Game HUD"});
     v.rows.push_back({P(PadAction::kResetCam), "Reset Camera"});
     v.rows.push_back({P(PadAction::kToggleHud), "Hide / Show Controls HUD"});
+    v.rows.push_back({P(PadAction::kPinCam), pin_label});
     v.rows.push_back({P(PadAction::kToggleFreeCam), "Exit Free Cam"});
   } else {
     auto K = [&](KeyAction a) -> std::string { return KeyLabel(keys.bind[size_t(a)]); };
@@ -387,12 +398,15 @@ HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTabl
     v.rows.push_back({PairLabel(K(KeyAction::kZoomIn), K(KeyAction::kZoomOut)), "Zoom (FOV)"});
     v.rows.push_back({K(KeyAction::kBoost), "Fast Move (hold)"});
     v.rows.push_back({KeyLabel(global_photo_key), "Take Photo"});
-    v.rows.push_back({K(KeyAction::kPause), "Pause / Resume"});
-    v.rows.push_back({K(KeyAction::kStepFrame), "Step +1 Frame"});
-    v.rows.push_back({PairLabel(K(KeyAction::kSpeedDown), K(KeyAction::kSpeedUp)), "Speed (0.25x-2x)"});
+    if (time_controls_allowed) {
+      v.rows.push_back({K(KeyAction::kPause), "Pause / Resume"});
+      v.rows.push_back({K(KeyAction::kStepFrame), "Step +1 Frame"});
+      v.rows.push_back({PairLabel(K(KeyAction::kSpeedDown), K(KeyAction::kSpeedUp)), "Speed (0.25x-2x)"});
+    }
     v.rows.push_back({K(KeyAction::kToggleGameHud), "Hide / Show Game HUD"});
     v.rows.push_back({K(KeyAction::kResetCam), "Reset Camera"});
     v.rows.push_back({K(KeyAction::kToggleHud), "Hide / Show Controls HUD"});
+    v.rows.push_back({K(KeyAction::kPinCam), pin_label});
     v.rows.push_back({KeyLabel(global_toggle_key), "Exit Free Cam"});
   }
   return v;

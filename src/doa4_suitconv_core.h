@@ -152,11 +152,12 @@ struct Context {
   bool expand = false;                         // EXPAND[0] (--expand-formats)
   std::optional<Bytes> dummy_mesh;             // DUMMY_MESH
   bool mesh_passes = false;                    // MESH_PASSES (--mesh-passes)
-  // kX046: the objects of hang_model in hang_objs (cloth hanging from the pelvis) are placed through hang_maps (HangMaps)
-  // instead of the maps the caller passes. All three unset: no such object.
+  // kX046: the cloth-written vertices of hang_model in hang_verts ({obj_id, decl_index} -> vertex indices) — cloth
+  // hanging from the pelvis — are placed through hang_maps (HangMaps) instead of the maps the caller passes; non-cloth
+  // vertices sharing the same object or decl (e.g. rigid panties under a skirt) stay on base_maps. All three unset: none.
   const struct Model* hang_model = nullptr;
   const struct Maps* hang_maps = nullptr;
-  std::set<int64_t> hang_objs;
+  std::map<std::pair<int64_t, int64_t>, std::set<uint32_t>> hang_verts;
 };
 
 // ---------------------------------------------------------------- skeleton and bone map
@@ -203,6 +204,8 @@ struct TorsoFit {
   double yh2, yh4, ys2, ys4, zh2, zh4, zs2, zs4, xh, xs, a;
   bool neck_clamp = false;
   double yb2 = 0.0, yt2 = 0.0, a_neck = 1.0;
+  bool neck_z_clamp = false;
+  double dz_neck = 0.0;
   // HangMaps: below the hip joints (p.y < yh2) follow the legs instead of extrapolating the hip-to-shoulder fit: y by the
   // hip-knee (a_thigh) and knee-ankle (a_shin) scales, x by the hip joints' own shift, z by the hip shift.
   bool leg_hang = false;
@@ -228,7 +231,7 @@ struct Maps {
   const RetargetMap& At(int64_t bid) const { return maps.At(bid); }
 };
 Maps FitMaps(const Model& body, const Model& ref, const PyDict<int64_t, int64_t>& chan2id, bool leg_midline,
-             bool neck_clamp = false);
+             bool neck_clamp = false, bool neck_z_clamp = false);
 // FitMaps' result with the torso fit's leg_hang on: the same maps at and above the hip joints, the legs' scales below them.
 // For cloth that hangs from the pelvis over the legs (dresses, sarongs): the torso fit is 6 to 11 % longer than the legs'
 // and narrows below the hips, which set DOAX2's hems 3 to 10 cm too low.
@@ -339,10 +342,10 @@ std::vector<std::pair<Part*, size_t>> SnapSuitWeights(const std::vector<Part*>& 
                                                       const std::set<int64_t>& rigid_owners = {});
 
 // kX046: DOA4 draws the head from its own file, stored against the head bone, and the retail body's neck has the head's very
-// coordinates. Kokoro's and Hitomi's DOAX2 necks are that same mesh, but the torso fit leaves them up to 0.06 mm off it,
-// which shows as dots under the jaw. Every part vertex (skin and suit, on whichever object) within 0.1 mm of a vertex of
-// the reference's neck object goes exactly onto it; vertices that share a place move together, so no seam opens. The other
-// girls' necks are other meshes: next to nothing of theirs is that near. Returns the number of vertices moved.
+// coordinates. With TorsoFit's neck_z_clamp (proto-4g), every non-Cover girl's DOAX2 neck lands within 0.06 mm of retail's
+// neck edge (vco/vht/vhe/vls share 114-504 vertices; vcr/vle/vtn share their 6-8 top-ring vertices). Every part vertex (skin
+// and suit, on whichever object) within 0.1 mm of a vertex of the reference's neck object goes exactly onto it; vertices that
+// share a place move together, so no seam opens. Returns the number of vertices moved.
 size_t WeldToRetailNeck(const std::vector<Part*>& parts, const Model& ref, int64_t neck_id);
 
 std::vector<Part*> AttachAccessories(const Context& ctx, PartArena& arena, const Model& suit,

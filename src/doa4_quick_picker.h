@@ -17,10 +17,13 @@
 // - Portable: standard library only (no rex/OS headers), host-tested by tests/host/quick_picker_host_test.cpp.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
+#include "doa4_costume_filter.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_select_window.h"
 #include "retail/rpo_catalog.h"
@@ -59,6 +62,8 @@ struct State {
   uint32_t list_prev = 0;
   bool from_open_list = false;
   uint8_t confirm_button = 0;
+  costume_filter::Category category = costume_filter::Category::kAll;
+  std::array<std::optional<uint32_t>, costume_filter::kCategoryCount> saved_cursor{};
 };
 
 void Reset(State& s);
@@ -76,6 +81,12 @@ uint32_t PickerCountWithRandom(uint32_t actual_count);
 
 // Maps quick-picker pad pressed bits (A=0, X=1, Y=2, Start=3; fallback 0) via doa2u_select::ConfirmButton.
 uint8_t ConfirmButtonFromPressed(uint32_t pressed);
+
+// True when `pressed` contains a confirm (A/X/Y/Start) or cancel (B) button that sub_825399A8 acts on.
+// Used to ensure same-frame directional category/filter steps never swallow confirm or cancel.
+inline bool HasActionButton(uint32_t pressed) {
+  return doa2u_select::ConfirmButton(pressed).has_value() || (pressed & doa2u_select::kBack) != 0u;
+}
 
 // Uniformly rolls a character from the 23 open retail characters (never Alpha-152), then uniformly rolls a costume
 // from 0..CostumeCountFor(character) - 1 (including local custom costumes). Falls back to {5, 0} if no open characters
@@ -110,16 +121,22 @@ select_window::ListView DrawerWindow(State& s, uint32_t costume_cursor, uint32_t
 
 // Direction step decoders for quick picker pad records (0x831011E0 + 44 * pad):
 // - CostumeDirectionStep: Left (-1) / Right (+1), matching sub_825399A8's stick-vs-dpad selection.
+// - CategoryDirectionStep: Up (-1) / Down (+1) for cycling costume set categories while the 2nd list is closed.
 // - ListDirectionStep: Left/Up (-1) / Right/Down (+1) for scrolling the open DOA2U second list.
 int CostumeDirectionStep(uint32_t held, uint32_t dir_repeat);
+int CategoryDirectionStep(uint32_t held, uint32_t dir_repeat);
 int ListDirectionStep(uint32_t held, uint32_t dir_repeat);
 
 // Single-slot label renderer helpers for sub_8253A160:
-// NeedsCustomLabel is true when the DOA2U second list is open (rows > 1), when cursor is on the appended RANDOM row
+// NeedsCustomLabel is true when the DOA2U second list is open (rows > 1), when show_category is true (multi-set
+// character displaying its active category prefix), when cursor is on the appended RANDOM row
 // (`list_count >= 2 && costume == list_count - 1`), OR when costume >= kNativeSpriteLimit (10).
-// LabelText formats "STYLE <cursor+1>/<rows>" while open, "RANDOM" on the RANDOM row, or "COS. <costume+1>" otherwise.
-bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0);
-std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0);
+// LabelText formats "STYLE <cursor+1>/<rows>" while open, otherwise "<CAT>: RANDOM" / "<CAT>: COS. <costume+1>" when
+// `show_category` is true, or "RANDOM" / "COS. <costume+1>" when false.
+bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0,
+                      costume_filter::Category active_cat = costume_filter::Category::kAll, bool show_category = false);
+std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0,
+                      costume_filter::Category active_cat = costume_filter::Category::kAll, bool show_category = false);
 
 // Computes the initial costume index when entering costume select (state 2 -> 3) for `character` with `count`
 // selectable costumes: starts at `prev_saved_cos` when re-picking the same character and in range, else 0; if

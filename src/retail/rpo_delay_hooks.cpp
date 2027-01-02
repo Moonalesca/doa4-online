@@ -177,7 +177,7 @@ void EndReadyPhase() {
 // The ready message's send (V2): a copy on Manual puts its marker in its wish for the call (the room host MARK(N), a
 // fighter FighterMark(N, the game's wish); a wish of 0 is left alone), then restores it.
 REX_HOOK_RAW(sub_82430730) {
-  if (!doa4::rpo::live::Online()) {
+  if (!doa4::rpo::live::Online() || doa4::rpo::live::CurrentRoomCrossplay()) {
     __imp__sub_82430730(ctx, base);
     return;
   }

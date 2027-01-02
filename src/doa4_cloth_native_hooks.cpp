@@ -26,6 +26,7 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_cloth_native.h"
+#include "doa4_fpu_mode.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/savestate.h>
 #endif
@@ -91,10 +92,10 @@ struct CallGuest {
   }
   __attribute__((always_inline)) int operator()(uint32_t function, uint32_t r3, uint32_t r4, cn::Vec v1, cn::Vec v2) {
     if (__builtin_expect(!g_verify, 1)) {
-      if (function == 0x82361E58u && (g_mask >> kCylinderHit & 1u)) {
+      if (function == 0x82361E58u && cn::ShouldUseNative(g_mask, kCylinderHit, doa4::fpu_mode::IsExact())) {
         const int res = cn::ColliderUnitCylinderHit(base, ctx.r1.u32, r3, r4, v1, v2);
         if (__builtin_expect(res != cn::kRunOriginal, 1)) return res;
-      } else if (function == 0x82366CC0u && (g_mask >> kSphereSweep & 1u)) {
+      } else if (function == 0x82366CC0u && cn::ShouldUseNative(g_mask, kSphereSweep, doa4::fpu_mode::IsExact())) {
         const int res = cn::ColliderUnitSphereSweep(base, ctx.r1.u32, r3, r4, v1, v2);
         if (__builtin_expect(res != cn::kRunOriginal, 1)) return res;
       }
@@ -240,7 +241,7 @@ Counts g_counts[kFunctions];
 
 template <Function F, uint32_t Address>
 inline void Run(PPCFunc* original, PPCContext& ctx, uint8_t* base) {
-  if (!(g_mask >> F & 1)) return original(ctx, base);
+  if (!cn::ShouldUseNative(g_mask, F, doa4::fpu_mode::IsExact())) return original(ctx, base);
   if (g_verify) [[unlikely]] return Verify(F, Address, &Native<F>, original, ctx, base);
 #if defined(DOA4_ROLLBACK)
   if constexpr (F == kCylinderHit || F == kSphereSweep) {
@@ -264,7 +265,7 @@ REX_HOOK_RAW(sub_82366CC0) { Run<kSphereSweep, 0x82366CC0>(&__imp__sub_82366CC0,
 REX_HOOK_RAW(sub_82364700) { Run<kEllipsoidOverlap, 0x82364700>(&__imp__sub_82364700, ctx, base); }
 REX_HOOK_RAW(sub_8235D4A0) { Run<kCylinderOverlap, 0x8235D4A0>(&__imp__sub_8235D4A0, ctx, base); }
 REX_HOOK_RAW(sub_82358698) {
-  if (!(g_mask >> kParticles & 1)) return __imp__sub_82358698(ctx, base);
+  if (!cn::ShouldUseNative(g_mask, kParticles, doa4::fpu_mode::IsExact())) return __imp__sub_82358698(ctx, base);
   if (g_verify) [[unlikely]] return VerifyParticles(ctx, base);
   ctx.fpscr.SetFlushMode(ctx.vscr.nj);
   if (NativeParticles(ctx, base) == cn::kRunOriginal) [[unlikely]] __imp__sub_82358698(ctx, base);

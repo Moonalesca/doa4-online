@@ -229,6 +229,37 @@ void TestRollRandomPick() {
     CHECK(pick.costume == 0u);
     CHECK(draws == 0);
   }
+
+  // Christie (20) with 4 retail + 1 retail addition + 5 DOA3 + 13 DOAX2: RollRandomPick caps DOAX2 at exact 30%.
+  {
+    Fixture fc = f;
+    fc.max.by_character[20] = 4;
+    cat::Catalog chr_cat{};
+    chr_cat.entries.push_back({20, cat::EntryKind::kRetailAddition, 4, 5, 1, 1, {}, 5, 0, cat::EntryCategory::kDoa2u});
+    for (uint8_t k = 0; k < 5; ++k) {
+      auto e = MakeAppended(20, uint8_t(5 + k), uint8_t(20 + k));
+      e.category = cat::EntryCategory::kDoa3;
+      chr_cat.entries.push_back(e);
+    }
+    for (uint8_t k = 0; k < 13; ++k) {
+      auto e = MakeAppended(20, uint8_t(10 + k), uint8_t(40 + k));
+      e.category = cat::EntryCategory::kDoax2;
+      chr_cat.entries.push_back(e);
+    }
+    // Find open index of char 20 in fc.select (char 16 Alpha-152 is skipped, so 20 is at open index 19).
+    const uint32_t open_idx_20 = 19u;
+    const uint32_t total_w = 10u * 10u * 13u;
+    uint32_t doax2_hits = 0u;
+    for (uint32_t r = 0u; r < total_w; ++r) {
+      uint32_t step = 0u;
+      const gate::FixedPick pick = qp::RollRandomPick(fc.select, fc.max, &chr_cat, [&]() -> uint32_t {
+        return step++ == 0u ? open_idx_20 : r;
+      });
+      CHECK(pick.character == 20u && pick.costume < 23u);
+      if (pick.costume >= 10u) ++doax2_hits;
+    }
+    CHECK(doax2_hits * 10u == total_w * 3u);
+  }
 }
 
 void TestDoa2uSecondList() {
@@ -444,6 +475,8 @@ void TestResetAndDrawerWindow() {
   st.list_prev = 2;
   st.from_open_list = true;
   st.confirm_button = 3;
+  st.category = doa4::costume_filter::Category::kDoax2;
+  st.saved_cursor[size_t(doa4::costume_filter::Category::kDoax2)] = 12u;
   qp::Reset(st);
   CHECK(!st.doa2u.open);
   CHECK(st.doa2u.cursor == 0);
@@ -453,6 +486,8 @@ void TestResetAndDrawerWindow() {
   CHECK(st.list_prev == 0u);
   CHECK(!st.from_open_list);
   CHECK(st.confirm_button == 0u);
+  CHECK(st.category == doa4::costume_filter::Category::kAll);
+  CHECK(!st.saved_cursor[size_t(doa4::costume_filter::Category::kDoax2)].has_value());
 }
 
 void TestDirectionsAndLabels() {
@@ -489,6 +524,24 @@ void TestDirectionsAndLabels() {
   CHECK(qp::LabelText(17, st, nullptr) == "COS. 18");
   CHECK(qp::LabelText(254, st, nullptr) == "COS. 255");
 
+  // CategoryDirectionStep accepts Up (-1) / Down (+1) on D-pad and stick.
+  CHECK(qp::CategoryDirectionStep(0, 0x1) == -1);
+  CHECK(qp::CategoryDirectionStep(0, 0x2) == +1);
+  CHECK(qp::CategoryDirectionStep(0, 0x4) == 0);
+  CHECK(qp::CategoryDirectionStep(0, 0x8) == 0);
+  CHECK(qp::CategoryDirectionStep(0x10000, 0x10000) == -1);
+  CHECK(qp::CategoryDirectionStep(0x20000, 0x20000) == +1);
+  CHECK(qp::CategoryDirectionStep(0x10000, 0x1) == 0);  // stick active masks D-pad
+
+  // HasActionButton detects confirm (A/X/Y/Start) and cancel (B) so directional steps never swallow them.
+  CHECK(!qp::HasActionButton(0u));
+  CHECK(!qp::HasActionButton(0x1u | 0x4u | 0x10000u));
+  CHECK(qp::HasActionButton(sel::kA));
+  CHECK(qp::HasActionButton(sel::kX));
+  CHECK(qp::HasActionButton(sel::kY));
+  CHECK(qp::HasActionButton(sel::kStart));
+  CHECK(qp::HasActionButton(sel::kBack));
+
   // Open DOA2U second list triggers custom label even when costume < 10.
   const sel::Dims dims{2, 4};
   st.doa2u.open = true;
@@ -498,6 +551,15 @@ void TestDirectionsAndLabels() {
   CHECK(qp::LabelText(8, st, &dims) == "STYLE 1/4");
   st.doa2u.cursor = 2;
   CHECK(qp::LabelText(8, st, &dims) == "STYLE 3/4");
+  // Open DOA2U second list keeps STYLE label even when show_category is true.
+  CHECK(qp::LabelText(8, st, &dims, 15, doa4::costume_filter::Category::kDoa2u, true) == "STYLE 3/4");
+
+  // Multi-category quick picker prefix when closed (show_category = true).
+  st.doa2u.open = false;
+  CHECK(qp::NeedsCustomLabel(0, st, nullptr, 15, doa4::costume_filter::Category::kAll, true));
+  CHECK(qp::LabelText(0, st, nullptr, 15, doa4::costume_filter::Category::kAll, true) == "ALL: COS. 1");
+  CHECK(qp::LabelText(11, st, nullptr, 15, doa4::costume_filter::Category::kDoax2, true) == "DOAX2: COS. 12");
+  CHECK(qp::LabelText(14, st, nullptr, 15, doa4::costume_filter::Category::kDoa2u, true) == "DOA2U: RANDOM");
 }
 
 void TestInitialCostume() {

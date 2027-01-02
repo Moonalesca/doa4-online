@@ -72,6 +72,8 @@ const (
 	TypeRoomJoinPing       uint8 = 98
 	TypeRoomRejoin         uint8 = 99
 	TypeMatchStartEx       uint8 = 100
+	TypeStagesSet          uint8 = 101
+	TypeMemberStages       uint8 = 102
 )
 
 // Member.Flags bits, connection types, and room reply statuses (proto 3 additive).
@@ -79,13 +81,15 @@ const (
 	MemberFlagHost      uint8 = 1 << 0
 	MemberFlagConnMask  uint8 = 0x06
 	MemberFlagConnShift uint8 = 1
+	MemberFlagConsole   uint8 = 1 << 3
 
 	ConnUnknown uint8 = 0
 	ConnWired   uint8 = 1
 	ConnWifi    uint8 = 2
 
-	StatusPingTooHigh   uint8 = 11
-	StatusProbeRequired uint8 = 12
+	StatusPingTooHigh         uint8 = 11
+	StatusProbeRequired       uint8 = 12
+	StatusDoa2uStagesRequired uint8 = 13
 )
 
 // Promo flags and claim stages.
@@ -119,7 +123,8 @@ const (
 	EconomyFlagForceClearNewBadges uint8 = 1 << 2
 
 	MatchStartFlagUnrankedAlpha uint8 = 1 << 0
-	matchStartFlagsMask         uint8 = MatchStartFlagUnrankedAlpha
+	MatchStartFlagUnrankedStage uint8 = 1 << 1
+	MatchStartFlagsMask         uint8 = MatchStartFlagUnrankedAlpha | MatchStartFlagUnrankedStage
 )
 
 // Friends, presence, invites, and room-lookup flags and enums (types 80..93).
@@ -180,7 +185,8 @@ const (
 	RoomLookupStatusNoRoom     uint8 = 1
 	RoomLookupStatusFull       uint8 = 2
 	RoomLookupStatusInviteOnly uint8 = 3
-	RoomLookupStatusWrongBuild uint8 = 4
+	RoomLookupStatusWrongBuild          uint8 = 4
+	RoomLookupStatusDoa2uStagesRequired uint8 = 5
 
 	// RoomLookupResult.Flags bits.
 	LookupFlagHasRoom    uint8 = 1 << 0
@@ -219,6 +225,8 @@ const (
 	MaxFriendReqs         = 50    // FRIENDS_STATE n_in / n_out
 	MaxFriendInvites      = 32    // FRIENDS_STATE n_invites
 	MaxFriendSearch       = 20    // FRIEND_SEARCH_RESULT count
+	MaxStages             = 32    // STAGES_SET / MEMBER_STAGES count
+	MaxStageName          = 32    // stage name str32
 	maxU8Count            = 255   // a u8 count WIRE.md bounds by its width only
 )
 
@@ -2120,7 +2128,7 @@ func UnmarshalRoomRejoin(b []byte) (RoomRejoin, error) {
 }
 
 // MatchStartEx is MATCH_START_EX (type 100): additive proto-3 match attestation
-// with trailing u8 flags (bit 0 = MatchStartFlagUnrankedAlpha).
+// with trailing u8 flags (bit 0 = MatchStartFlagUnrankedAlpha, bit 1 = MatchStartFlagUnrankedStage).
 type MatchStartEx struct {
 	Sid      [8]byte  `wire:"sid"`
 	MatchSeq uint32   `wire:"match_seq"`
@@ -2140,8 +2148,8 @@ func (m MatchStartEx) encode(w *wr) {
 	w.u8(m.Rounds)
 	writeTeamXuids(w, "team_a", m.TeamA)
 	writeTeamXuids(w, "team_b", m.TeamB)
-	if m.Flags&^matchStartFlagsMask != 0 {
-		w.boundPanic("flags", "%#02x, allowed bit 0", m.Flags)
+	if m.Flags&^MatchStartFlagsMask != 0 {
+		w.boundPanic("flags", "%#02x, allowed bits 0..1", m.Flags)
 	}
 	w.u8(m.Flags)
 }
@@ -2158,9 +2166,143 @@ func UnmarshalMatchStartEx(b []byte) (MatchStartEx, error) {
 		m.TeamA = readTeamXuids(r, "team_a")
 		m.TeamB = readTeamXuids(r, "team_b")
 		m.Flags = r.u8()
-		if r.err == nil && m.Flags&^matchStartFlagsMask != 0 {
-			r.fail(ErrValue, "flags", "%#02x, allowed bit 0", m.Flags)
+		if r.err == nil && m.Flags&^MatchStartFlagsMask != 0 {
+			r.fail(ErrValue, "flags", "%#02x, allowed bits 0..1", m.Flags)
 		}
+		return
+	})
+}
+
+// ---- DOA2U stages (types 101..102) ------------------------------------------
+
+func isStageNameByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func validStageName(s string) bool {
+	if len(s) < 1 || len(s) > MaxStageName {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isStageNameByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// StageEntry is one imported DOA2U stage entry in STAGES_SET / MEMBER_STAGES:
+// str8(name, 1..32 [a-z0-9_]) | u32_le(stages_version > 0) | fixed32(fingerprint).
+type StageEntry struct {
+	Name          string   `wire:"name"`
+	StagesVersion uint32   `wire:"stages_version"`
+	Fingerprint   [32]byte `wire:"fingerprint"`
+}
+
+func writeStageEntries(w *wr, stages []StageEntry) {
+	w.count("stages", len(stages), 0, MaxStages)
+	for i, e := range stages {
+		if len(e.Name) < 1 || len(e.Name) > MaxStageName {
+			w.boundPanic("name", "%d bytes, allowed 1 to %d", len(e.Name), MaxStageName)
+		} else if !validStageName(e.Name) {
+			w.boundPanic("name", "invalid stage name %q", e.Name)
+		}
+		if i > 0 && stages[i-1].Name >= e.Name {
+			w.boundPanic("stages", "names must be strictly sorted ascending and unique (%q >= %q)", stages[i-1].Name, e.Name)
+		}
+		if e.StagesVersion == 0 {
+			w.boundPanic("stages_version", "must be > 0")
+		}
+		w.u8(uint8(len(e.Name)))
+		w.b = append(w.b, e.Name...)
+		w.u32(e.StagesVersion)
+		w.raw(e.Fingerprint[:])
+	}
+}
+
+func readStageEntries(r *rd) []StageEntry {
+	n := r.count("stages", 0, MaxStages)
+	if r.err != nil || n == 0 {
+		return nil
+	}
+	out := make([]StageEntry, n)
+	for i := 0; i < n && r.err == nil; i++ {
+		nl := int(r.u8())
+		if r.err != nil {
+			return nil
+		}
+		if nl < 1 || nl > MaxStageName {
+			r.fail(ErrBound, "name", "%d bytes, allowed 1 to %d", nl, MaxStageName)
+			return nil
+		}
+		p := r.take(nl)
+		if r.err != nil {
+			return nil
+		}
+		for _, c := range p {
+			if !isStageNameByte(c) {
+				r.fail(ErrValue, "name", "invalid byte %#02x", c)
+				return nil
+			}
+		}
+		name := string(p)
+		if i > 0 && out[i-1].Name >= name {
+			r.fail(ErrValue, "stages", "names must be strictly sorted ascending and unique (%q >= %q)", out[i-1].Name, name)
+			return nil
+		}
+		ver := r.u32()
+		if r.err != nil {
+			return nil
+		}
+		if ver == 0 {
+			r.fail(ErrValue, "stages_version", "must be > 0")
+			return nil
+		}
+		var fp [32]byte
+		r.fixed(fp[:])
+		if r.err != nil {
+			return nil
+		}
+		out[i] = StageEntry{Name: name, StagesVersion: ver, Fingerprint: fp}
+	}
+	return out
+}
+
+// StagesSet is STAGES_SET (type 101): u8 count | StageEntry × count.
+type StagesSet struct {
+	Stages []StageEntry `wire:"stages"`
+}
+
+func (m StagesSet) encode(w *wr)    { writeStageEntries(w, m.Stages) }
+func (m StagesSet) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalStagesSet(b []byte) (StagesSet, error) {
+	return decodeWith(b, func(r *rd) (m StagesSet) {
+		m.Stages = readStageEntries(r)
+		return
+	})
+}
+
+// MemberStages is MEMBER_STAGES (type 102): fixed8(sid) | u32_le(number) | u8 count | StageEntry × count.
+type MemberStages struct {
+	Sid    [8]byte      `wire:"sid"`
+	Number uint32       `wire:"number"`
+	Stages []StageEntry `wire:"stages"`
+}
+
+func (m MemberStages) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u32(m.Number)
+	writeStageEntries(w, m.Stages)
+}
+
+func (m MemberStages) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMemberStages(b []byte) (MemberStages, error) {
+	return decodeWith(b, func(r *rd) (m MemberStages) {
+		r.fixed(m.Sid[:])
+		m.Number = r.u32()
+		m.Stages = readStageEntries(r)
 		return
 	})
 }

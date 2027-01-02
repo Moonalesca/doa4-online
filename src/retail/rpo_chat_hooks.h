@@ -37,9 +37,14 @@ LiveSnapshot Snapshot();
 // Returns false if empty after trimming or if the outgoing queue is full.
 bool QueueOutgoingMessage(std::string_view utf8);
 
-// Lock-free: true on online Character/Stage Select screens so sub_82792040 masks Xbox Back
-// (0x0020) from the guest pad read (preventing Back from acting as Kick / B while toggling chat).
+// Lock-free: true on online Character/Stage Select and Ready-Up screens so sub_82792040 masks
+// Xbox Back (0x0020) from the guest pad read (preventing Back from acting as Kick / B Cancel /
+// Back to Lobby while toggling chat).
 bool ShouldMaskGuestBackButton();
+
+// Called while on DOA4's online ready-up screens (sub_824AFE60, sub_824AF790, sub_824AF148) so
+// Xbox Back (0x0020) only toggles chat and cannot back the user out into the lobby.
+void NoteReadyScreenFrame();
 
 // Called from REX_HOOK_RAW(sub_824F4498) on live main guest frames (never during rollback resim).
 void OnFrame(::PPCContext& ctx, uint8_t* base);

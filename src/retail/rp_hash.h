@@ -122,6 +122,7 @@ class Sink {
  public:
   virtual ~Sink() = default;
   virtual void FileLine(std::string_view line) = 0;
+  virtual void FileFlush() {}
   virtual void GameLog(std::string_view text) = 0;  // one line of the game's log, "[doa4][RP] ..."
   // The between record (rp_between.txt, diagnostics only): one whole line ending in LF, held until BetweenFlush; the
   // first call creates the file. BetweenFlush writes every held line in one write.
@@ -241,6 +242,8 @@ class Writer {
 };
 
 inline constexpr uint32_t kBetweenFlushLines = 60;
+inline constexpr uint32_t kOnlineHashFlushLines = 60;
+inline constexpr size_t kOnlineHashFlushBytes = 8192;
 
 // The bytes a region hashes into: XXH3_64bits, the hash np_session.cpp HashRows uses for its digest regions.
 uint64_t RegionHash(const uint8_t* bytes, size_t length);
@@ -268,6 +271,7 @@ class FileSink final : public Sink {
   ~FileSink() override;
   void OpenNow();  // Task 12: the file's open, made now instead of at the first line (kOnline: one start, one file)
   void FileLine(std::string_view line) override;
+  void FileFlush() override;
   void GameLog(std::string_view text) override;
   void BetweenLine(std::string_view line) override;
   void BetweenFlush() override;
@@ -278,6 +282,9 @@ class FileSink final : public Sink {
   std::filesystem::path online_file_;  // Task 12: the hash file when np_dir is empty (kOnline), else empty
   std::FILE* file_ = nullptr;
   bool tried_ = false;
+  std::string file_held_;         // buffered online h lines between periodic flushes (empty when np_dir_ is set)
+  uint32_t file_held_lines_ = 0;
+  bool first_h_flushed_ = false;  // flush the first h line of each match immediately so readers see live output
   std::FILE* between_ = nullptr;  // rp_between.txt, unbuffered: BetweenFlush's one fwrite is one write
   bool between_tried_ = false;
   std::string between_held_;      // whole lines since the last BetweenFlush

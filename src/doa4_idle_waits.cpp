@@ -81,6 +81,15 @@ extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp) {
   REXLOG_INFO("[doa4][CPU] idle waits: {}", on ? "on (loader and GPU fence waits sleep)" : "off (the game's spin loops)");
 }
 
+// Under doa4_native there is no Xenos command processor, so keep g_cp null (all GPU fence wait
+// paths stay inert) while enabling the loader thread's idle sleep when doa4_idle_waits is on.
+extern "C" void doa4_idle_waits_attach_native() {
+  const bool on = rex::cvar::Query<bool>("doa4_idle_waits");
+  g_cp.store(nullptr);
+  g_on.store(on);
+  REXLOG_INFO("[doa4][CPU] idle waits: {}", on ? "on (loader sleeps; doa4_native)" : "off (the game's spin loops)");
+}
+
 extern "C" bool doa4_idle_waits_on() { return g_on.load(std::memory_order_relaxed); }
 
 REX_HOOK_RAW(sub_8275A0B8) {

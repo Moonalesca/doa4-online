@@ -637,7 +637,8 @@ std::string ModelBytes(const File& f, const afs::Source& source) {
 
 // C45's checks in their order; "" and *out filled (identity set, files held) when every one passes.
 std::string CheckCostume(const std::filesystem::path& folder, const Costume& costume,
-                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, Checked* out) {
+                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, Checked* out,
+                         const suits::SuitPack* pack = nullptr) {
   std::string why = CheckCharacter(costume.character);
   if (!why.empty()) return why;
   if (costume.head != kOwnHead) {
@@ -656,7 +657,8 @@ std::string CheckCostume(const std::filesystem::path& folder, const Costume& cos
   for (size_t i = 0; i < 4; ++i) {
     const File* f = files[i];
     if (!f) continue;
-    std::shared_ptr<const afs::Source> source = suits::OpenChecked(folder, suits::SuitFile{f->name, f->size, f->sha1}, &why);
+    std::shared_ptr<const afs::Source> source =
+        suits::OpenChecked(folder, suits::SuitFile{f->name, f->size, f->sha1}, &why, pack);
     if (!source) return why;
     why = ModelBytes(*f, *source);
     if (!why.empty()) return why;
@@ -676,11 +678,12 @@ struct Opened {
 };
 using OpenCache = std::map<std::string, Opened>;
 
-const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenCache* cache) {
+const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenCache* cache,
+                       const suits::SuitPack* pack = nullptr) {
   auto it = cache->find(f.name);
   if (it == cache->end()) {
     Opened o;
-    o.source = suits::OpenChecked(folder, suits::SuitFile{f.name, f.size, f.sha1}, &o.why);
+    o.source = suits::OpenChecked(folder, suits::SuitFile{f.name, f.size, f.sha1}, &o.why, pack);
     it = cache->emplace(f.name, std::move(o)).first;
   }
   return it->second;
@@ -690,7 +693,8 @@ const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenC
 // OpenOnce finds it there. An outfit's refusal stays CheckOutfit's own: a file at or above the size limit is not opened here
 // (a model file that size refuses its outfit before any open, a package role file is left to OpenOnce), and what an outfit
 // refused earlier names is read for nothing.
-void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& outfits, OpenCache* cache) {
+void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& outfits, OpenCache* cache,
+               const suits::SuitPack* pack = nullptr) {
   std::vector<suits::SuitFile> files;
   std::set<std::string> named;
   const auto add = [&](const File& f) {
@@ -710,7 +714,7 @@ void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& o
       for (const auto& role : p.roles) add(role.second);
     }
   }
-  std::vector<suits::CheckedFile> opened = suits::OpenCheckedAll(folder, files);
+  std::vector<suits::CheckedFile> opened = suits::OpenCheckedAll(folder, files, pack);
   for (size_t i = 0; i < files.size(); ++i) {
     cache->emplace(files[i].name, Opened{std::move(opened[i].source), std::move(opened[i].why)});
   }
@@ -722,7 +726,7 @@ void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& o
 // that order (OpenOnce, then ModelBytes), then each package role file (OpenOnce), then its identity (not all zero).
 std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfit,
                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, OpenCache* cache,
-                        CheckedOutfit* out) {
+                        CheckedOutfit* out, const suits::SuitPack* pack = nullptr) {
   std::string why = CheckCharacter(uint32_t(outfit.character));
   if (!why.empty()) return why;
   std::optional<size_t> count;  // her head parts, asked once
@@ -748,7 +752,7 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
     HeldPair pair;
     if (m) {
       for (const auto& [f, slot] : {std::make_pair(&m->tpr, &pair.tpr), std::make_pair(&m->cat, &pair.cat)}) {
-        const Opened& o = OpenOnce(folder, *f, cache);
+        const Opened& o = OpenOnce(folder, *f, cache, pack);
         if (!o.source) return o.why;
         why = ModelBytes(*f, *o.source);
         if (!why.empty()) return why;
@@ -759,7 +763,7 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
   }
   for (const PackageRef& p : outfit.packages) {
     for (const auto& role : p.roles) {
-      const Opened& o = OpenOnce(folder, role.second, cache);
+      const Opened& o = OpenOnce(folder, role.second, cache, pack);
       if (!o.source) return o.why;
       out->package_files.push_back(o.source);
     }
@@ -774,11 +778,13 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
 
 }  // namespace
 
-Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads) {
+Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads,
+            const PrecheckedMap* prechecked_legacy) {
   Loaded loaded;
-  const auto check = [&](const std::filesystem::path& folder, const Costume& costume) {
+  const auto check = [&](const std::filesystem::path& folder, const Costume& costume,
+                         const suits::SuitPack* pack = nullptr) {
     Checked checked;
-    const std::string why = CheckCostume(folder, costume, heads, &checked);
+    const std::string why = CheckCostume(folder, costume, heads, &checked, pack);
     if (why.empty()) {
       loaded.costumes.push_back(std::move(checked));
     } else {
@@ -796,12 +802,8 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
     std::string text, why;
     if (ReadManifest(legacy, &text, &why)) {
       const suits::ParseResult parsed = suits::ParseManifest(text);
-      std::string pack_problem;
-      const std::shared_ptr<const suits::SuitPack> pack = suits::SuitPack::Open(legacy, &pack_problem);
       if (!parsed.manifest) {
         why = parsed.error;
-      } else if (!pack_problem.empty()) {
-        why = pack_problem;
       } else {
         struct AcceptedSuit {
           int colour = 0;
@@ -817,135 +819,171 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
         std::vector<SuitGroup> groups;
         std::map<std::pair<uint8_t, std::string>, size_t> group_index;
 
-        // Every file the checks below can come to, opened and checked at once on several threads: tpr and cat of each suit
-        // that is still offered and whose files are below the size limit. A suit refused before its files keeps its reason.
+        // Every file the checks below can come to: reuse any exact (name, size, sha1) match already verified by
+        // LoadImport, and open/check the remaining files at once on several threads.
+        constexpr size_t kNoAhead = ~size_t(0);
+        const size_t suit_count = parsed.manifest->suits.size();
         std::vector<suits::SuitFile> ahead;
-        std::vector<size_t> ahead_at;  // for each suit, where its tpr is in `ahead` (its cat follows)
-        for (const suits::Suit& s : parsed.manifest->suits) {
-          ahead_at.push_back(ahead.size());
+        std::vector<size_t> ahead_tpr(suit_count, kNoAhead), ahead_cat(suit_count, kNoAhead);
+        std::vector<std::shared_ptr<const afs::Source>> pre_tpr(suit_count), pre_cat(suit_count);
+        const auto find_prechecked = [&](const suits::SuitFile& f) -> std::shared_ptr<const afs::Source> {
+          if (!prechecked_legacy) return nullptr;
+          const auto it = prechecked_legacy->find(f.name);
+          if (it == prechecked_legacy->end()) return nullptr;
+          const PrecheckedFile& pf = it->second;
+          if (!pf.source || pf.size != f.size || pf.sha1 != f.sha1 || pf.source->size() != f.size) return nullptr;
+          return pf.source;
+        };
+        for (size_t i = 0; i < suit_count; ++i) {
+          const suits::Suit& s = parsed.manifest->suits[i];
           if (suits::picks::IsRetired(s.character, s.design, s.colour)) continue;
           if (s.tpr.size >= afs::kEntryLimit || s.cat.size >= afs::kEntryLimit) continue;
-          ahead.push_back(s.tpr);
-          ahead.push_back(s.cat);
+          pre_tpr[i] = find_prechecked(s.tpr);
+          if (!pre_tpr[i]) {
+            ahead_tpr[i] = ahead.size();
+            ahead.push_back(s.tpr);
+          }
+          pre_cat[i] = find_prechecked(s.cat);
+          if (!pre_cat[i]) {
+            ahead_cat[i] = ahead.size();
+            ahead.push_back(s.cat);
+          }
         }
-        std::vector<suits::CheckedFile> opened = suits::OpenCheckedAll(legacy, ahead, pack.get());
+        std::string pack_problem;
+        std::shared_ptr<const suits::SuitPack> pack;
+        if (!prechecked_legacy || !ahead.empty()) {
+          pack = suits::SuitPack::Open(legacy, &pack_problem);
+        }
+        if (!pack_problem.empty()) {
+          why = pack_problem;
+        } else {
+          std::vector<suits::CheckedFile> opened =
+              ahead.empty() ? std::vector<suits::CheckedFile>{} : suits::OpenCheckedAll(legacy, ahead, pack.get());
 
-        for (size_t suit_index = 0; suit_index < parsed.manifest->suits.size(); ++suit_index) {
-          const suits::Suit& s = parsed.manifest->suits[suit_index];
-          const std::string key = s.Key();
-          if (suits::picks::IsRetired(s.character, s.design, s.colour)) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": another girl's suit, no longer offered");
-            continue;
-          }
-          const std::string character = CheckCharacter(s.character);  // C45: the character before the head
-          if (!character.empty()) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + character);
-            continue;
-          }
-          PartRef part;
-          const std::vector<HeadPair> list = heads(s.character);
-          if (s.part_tpr == suits::kNoPart && s.part_cat == suits::kNoPart) {
-            if (!list.empty()) {
-              loaded.skipped.push_back(legacy_name + "/" + key + ": names no head part, but she has " +
-                                       std::to_string(list.size()));
+          for (size_t suit_index = 0; suit_index < suit_count; ++suit_index) {
+            const suits::Suit& s = parsed.manifest->suits[suit_index];
+            const std::string key = s.Key();
+            if (suits::picks::IsRetired(s.character, s.design, s.colour)) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": another girl's suit, no longer offered");
               continue;
             }
-            part.kind = PartRef::Kind::kNone;
-          } else {
-            const auto it = std::find(list.begin(), list.end(), HeadPair(s.part_tpr, s.part_cat));
-            if (it == list.end() || it - list.begin() >= kOwnHead) {
-              loaded.skipped.push_back(legacy_name + "/" + key + ": not one of her head parts");
+            const std::string character = CheckCharacter(s.character);  // C45: the character before the head
+            if (!character.empty()) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": " + character);
               continue;
             }
-            part.kind = PartRef::Kind::kRetail;
-            part.retail = uint8_t(it - list.begin());
-          }
-          const File tpr{s.tpr.name, s.tpr.size, s.tpr.sha1};
-          const File cat{s.cat.name, s.cat.size, s.cat.sha1};
-          if (tpr.size >= afs::kEntryLimit) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + tpr.name + " is above " +
-                                     std::to_string(afs::kEntryLimit - 1) + " bytes");
-            continue;
-          }
-          if (cat.size >= afs::kEntryLimit) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + cat.name + " is above " +
-                                     std::to_string(afs::kEntryLimit - 1) + " bytes");
-            continue;
-          }
-          suits::CheckedFile &open_tpr = opened[ahead_at[suit_index]], &open_cat = opened[ahead_at[suit_index] + 1];
-          std::shared_ptr<const afs::Source> held_tpr = std::move(open_tpr.source);
-          if (!held_tpr) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + open_tpr.why);
-            continue;
-          }
-          std::string file_err = ModelBytes(tpr, *held_tpr);
-          if (!file_err.empty()) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + file_err);
-            continue;
-          }
-          std::shared_ptr<const afs::Source> held_cat = std::move(open_cat.source);
-          if (!held_cat) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + open_cat.why);
-            continue;
-          }
-          file_err = ModelBytes(cat, *held_cat);
-          if (!file_err.empty()) {
-            loaded.skipped.push_back(legacy_name + "/" + key + ": " + file_err);
-            continue;
-          }
-          const auto gk = std::make_pair(s.character, s.design);
-          auto it = group_index.find(gk);
-          if (it == group_index.end()) {
-            it = group_index.emplace(gk, groups.size()).first;
-            groups.push_back(SuitGroup{s.character, s.design, {}});
-          }
-          groups[it->second].members.push_back(
-              AcceptedSuit{s.colour, FilePair{tpr, cat}, HeldPair{std::move(held_tpr), std::move(held_cat)}, part});
-        }
-
-        std::stable_sort(groups.begin(), groups.end(), [](const SuitGroup& a, const SuitGroup& b) {
-          return suits::picks::ListClassOf(a.design) < suits::picks::ListClassOf(b.design);
-        });
-        for (SuitGroup& g : groups) {
-          std::stable_sort(g.members.begin(), g.members.end(),
-                           [](const AcceptedSuit& a, const AcceptedSuit& b) { return a.colour < b.colour; });
-          if (g.members.size() > size_t(kMaxRows)) {
-            loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": has " +
-                                     std::to_string(g.members.size()) + " colours, max is " + std::to_string(kMaxRows));
-            continue;
-          }
-          const PartRef& shared_part = g.members[0].part;
-          bool mixed_heads = false;
-          for (size_t i = 1; i < g.members.size(); ++i) {
-            if (g.members[i].part.kind != shared_part.kind || g.members[i].part.retail != shared_part.retail) {
-              mixed_heads = true;
-              break;
+            PartRef part;
+            const std::vector<HeadPair> list = heads(s.character);
+            if (s.part_tpr == suits::kNoPart && s.part_cat == suits::kNoPart) {
+              if (!list.empty()) {
+                loaded.skipped.push_back(legacy_name + "/" + key + ": names no head part, but she has " +
+                                         std::to_string(list.size()));
+                continue;
+              }
+              part.kind = PartRef::Kind::kNone;
+            } else {
+              const auto it = std::find(list.begin(), list.end(), HeadPair(s.part_tpr, s.part_cat));
+              if (it == list.end() || it - list.begin() >= kOwnHead) {
+                loaded.skipped.push_back(legacy_name + "/" + key + ": not one of her head parts");
+                continue;
+              }
+              part.kind = PartRef::Kind::kRetail;
+              part.retail = uint8_t(it - list.begin());
             }
+            const File tpr{s.tpr.name, s.tpr.size, s.tpr.sha1};
+            const File cat{s.cat.name, s.cat.size, s.cat.sha1};
+            if (tpr.size >= afs::kEntryLimit) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": " + tpr.name + " is above " +
+                                       std::to_string(afs::kEntryLimit - 1) + " bytes");
+              continue;
+            }
+            if (cat.size >= afs::kEntryLimit) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": " + cat.name + " is above " +
+                                       std::to_string(afs::kEntryLimit - 1) + " bytes");
+              continue;
+            }
+            std::shared_ptr<const afs::Source> held_tpr = std::move(pre_tpr[suit_index]);
+            if (!held_tpr) {
+              suits::CheckedFile& open_tpr = opened[ahead_tpr[suit_index]];
+              held_tpr = std::move(open_tpr.source);
+              if (!held_tpr) {
+                loaded.skipped.push_back(legacy_name + "/" + key + ": " + open_tpr.why);
+                continue;
+              }
+            }
+            std::string file_err = ModelBytes(tpr, *held_tpr);
+            if (!file_err.empty()) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": " + file_err);
+              continue;
+            }
+            std::shared_ptr<const afs::Source> held_cat = std::move(pre_cat[suit_index]);
+            if (!held_cat) {
+              suits::CheckedFile& open_cat = opened[ahead_cat[suit_index]];
+              held_cat = std::move(open_cat.source);
+              if (!held_cat) {
+                loaded.skipped.push_back(legacy_name + "/" + key + ": " + open_cat.why);
+                continue;
+              }
+            }
+            file_err = ModelBytes(cat, *held_cat);
+            if (!file_err.empty()) {
+              loaded.skipped.push_back(legacy_name + "/" + key + ": " + file_err);
+              continue;
+            }
+            const auto gk = std::make_pair(s.character, s.design);
+            auto it = group_index.find(gk);
+            if (it == group_index.end()) {
+              it = group_index.emplace(gk, groups.size()).first;
+              groups.push_back(SuitGroup{s.character, s.design, {}});
+            }
+            groups[it->second].members.push_back(
+                AcceptedSuit{s.colour, FilePair{tpr, cat}, HeldPair{std::move(held_tpr), std::move(held_cat)}, part});
           }
-          if (mixed_heads) {
-            loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": colours do not share one head part");
-            continue;
+
+          std::stable_sort(groups.begin(), groups.end(), [](const SuitGroup& a, const SuitGroup& b) {
+            return suits::picks::ListClassOf(a.design) < suits::picks::ListClassOf(b.design);
+          });
+          for (SuitGroup& g : groups) {
+            std::stable_sort(g.members.begin(), g.members.end(),
+                             [](const AcceptedSuit& a, const AcceptedSuit& b) { return a.colour < b.colour; });
+            if (g.members.size() > size_t(kMaxRows)) {
+              loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": has " +
+                                       std::to_string(g.members.size()) + " colours, max is " + std::to_string(kMaxRows));
+              continue;
+            }
+            const PartRef& shared_part = g.members[0].part;
+            bool mixed_heads = false;
+            for (size_t i = 1; i < g.members.size(); ++i) {
+              if (g.members[i].part.kind != shared_part.kind || g.members[i].part.retail != shared_part.retail) {
+                mixed_heads = true;
+                break;
+              }
+            }
+            if (mixed_heads) {
+              loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": colours do not share one head part");
+              continue;
+            }
+            CheckedOutfit checked;
+            checked.outfit.character = int(g.character);
+            checked.outfit.label = g.design;
+            checked.outfit.source = legacy_name;
+            checked.outfit.underwear = 1;
+            checked.outfit.colour_rows = true;
+            checked.outfit.bodies.reserve(g.members.size());
+            checked.outfit.parts.assign(g.members.size(), shared_part);
+            checked.bodies.reserve(g.members.size());
+            checked.parts.resize(g.members.size());
+            for (AcceptedSuit& m : g.members) {
+              checked.outfit.bodies.push_back(std::move(m.files));
+              checked.bodies.push_back(std::move(m.held));
+            }
+            checked.outfit.identity = Identity(checked.outfit);
+            if (checked.outfit.identity == std::array<uint8_t, 20>{}) {
+              loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": its identity could not be computed");
+              continue;
+            }
+            loaded.outfits.push_back(std::move(checked));
           }
-          CheckedOutfit checked;
-          checked.outfit.character = int(g.character);
-          checked.outfit.label = g.design;
-          checked.outfit.source = legacy_name;
-          checked.outfit.underwear = 1;
-          checked.outfit.colour_rows = true;
-          checked.outfit.bodies.reserve(g.members.size());
-          checked.outfit.parts.assign(g.members.size(), shared_part);
-          checked.bodies.reserve(g.members.size());
-          checked.parts.resize(g.members.size());
-          for (AcceptedSuit& m : g.members) {
-            checked.outfit.bodies.push_back(std::move(m.files));
-            checked.bodies.push_back(std::move(m.held));
-          }
-          checked.outfit.identity = Identity(checked.outfit);
-          if (checked.outfit.identity == std::array<uint8_t, 20>{}) {
-            loaded.skipped.push_back(Doax2GroupKey(g.character, g.design) + ": its identity could not be computed");
-            continue;
-          }
-          loaded.outfits.push_back(std::move(checked));
         }
       }
     }
@@ -968,21 +1006,25 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
       why = "unsafe folder name";
     } else if (ReadManifest(folder, &text, &why)) {
       const ParseResult parsed = ParseLibraryManifest(text);
-      why = parsed.error;
-      for (Costume costume : parsed.costumes) {
-        costume.source = name;
-        check(folder, costume);
-      }
-      OpenCache opened;  // format 2: this source's files, each checked once
-      OpenAhead(folder, parsed.outfits, &opened);
-      for (Outfit outfit : parsed.outfits) {
-        outfit.source = name;
-        CheckedOutfit checked;
-        const std::string refused = CheckOutfit(folder, outfit, heads, &opened, &checked);
-        if (refused.empty()) {
-          loaded.outfits.push_back(std::move(checked));
-        } else {
-          loaded.skipped.push_back(name + "/" + outfit.label + ": " + refused);
+      std::string pack_problem;
+      const std::shared_ptr<const suits::SuitPack> pack = suits::SuitPack::Open(folder, &pack_problem);
+      why = !parsed.error.empty() ? parsed.error : pack_problem;
+      if (pack_problem.empty()) {
+        for (Costume costume : parsed.costumes) {
+          costume.source = name;
+          check(folder, costume, pack.get());
+        }
+        OpenCache opened;  // format 2: this source's files, each checked once
+        OpenAhead(folder, parsed.outfits, &opened, pack.get());
+        for (Outfit outfit : parsed.outfits) {
+          outfit.source = name;
+          CheckedOutfit checked;
+          const std::string refused = CheckOutfit(folder, outfit, heads, &opened, &checked, pack.get());
+          if (refused.empty()) {
+            loaded.outfits.push_back(std::move(checked));
+          } else {
+            loaded.skipped.push_back(name + "/" + outfit.label + ": " + refused);
+          }
         }
       }
     }

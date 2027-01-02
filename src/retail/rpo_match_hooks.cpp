@@ -53,11 +53,13 @@
 #include <cstring>
 #include <vector>
 
+#include "../doa4_doa2u_stages.h"
 #include "../doa4_freecam_runtime.h"
 #include <mutex>
 #include <optional>
 #include <string>
 
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
@@ -90,6 +92,7 @@ REX_EXTERN(__imp__sub_8242BD10);
 REX_EXTERN(sub_824060A8);
 REX_EXTERN(sub_8242D1B0);
 REX_EXTERN(__imp__sub_8242D1B0);
+REX_EXTERN(__imp__sub_823EACB8);
 REX_EXTERN(sub_8242EF30);
 REX_EXTERN(__imp__sub_8242CCD0);
 REX_EXTERN(__imp__sub_82447020);
@@ -102,6 +105,8 @@ REX_EXTERN(__imp__sub_824F5F48);
 REX_EXTERN(__imp__sub_824F60B8);
 REX_EXTERN(__imp__sub_824395E0);
 REX_EXTERN(__imp__sub_8243ADF8);
+REX_EXTERN(__imp__sub_8243C6E0);
+REX_EXTERN(__imp__sub_824AE640);
 REX_EXTERN(sub_823EB618);
 REX_EXTERN(sub_823EB758);
 REX_EXTERN(__imp__sub_82965258);
@@ -154,10 +159,15 @@ mt::SceneGenTracker g_scene_gen;
 // Spectator smoothness: per-stream playback high-water tracker (guarded by g_spec_mu; never held across guest calls).
 std::mutex g_spec_mu;
 mt::SpectatorPlayTracker g_spec_tracker;
+std::atomic<bool> g_spec_discontinuity{false};
 
 // Online lobby departure reconciliation (guarded by g_depart_mu; never held across guest calls).
 std::mutex g_depart_mu;
 mt::MemberDepartureTracker g_depart_tracker;
+
+// Mid-match join-queue phase-query retry (guarded by g_phase_query_mu; never held across guest calls or logs).
+std::mutex g_phase_query_mu;
+mt::RoomPhaseQueryRetry g_phase_query;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -230,6 +240,13 @@ void MwStore32(uint8_t* base, uint32_t address, uint32_t value) {
 uint64_t MwLocalId(const uint8_t* base) {
   const std::optional<uint32_t> at = mt::LocalIdAt(MwLoad32(base, mt::kLocalIdPointer));
   return at ? MwLoad64(base, *at) : 0;
+}
+
+// Room phase authority XUID: participants[0] when the participant queue is non-empty, else member table entry 0
+// (matches sub_8243C6E0 case 0x02 at recomp.131.cpp:4478-4530 and sub_824AE640 at recomp.138.cpp:6407-6449).
+uint64_t MwRoomLeaderXuid(const uint8_t* base) {
+  if (MwLoad32(base, 0x833FBFA2u) != 0u) return MwLoad64(base, 0x833FBFA6u);
+  return MwLoad32(base, 0x833F9A90u) != 0u ? MwLoad64(base, 0x833F81E2u) : 0u;
 }
 
 void MwLog(const std::string& text) { REXLOG_INFO("[doa4][RPO] {}", text); }
@@ -345,9 +362,11 @@ REX_HOOK_RAW(sub_8242FA90) {
 // into 0x831011E0 AFTER slot-0 input polling already copied the previous frame into 0x830366E0. Re-running the
 // idempotent pad-record copy sub_824060A8 immediately in active fight scenes (base[0x830AD1B2] == 4) removes the
 // hidden 1-frame retail latency bubble with zero edge/hold side effects.
+// Disabled in crossplay rooms so PC matches stock Xbox 360's exact per-tick input application timing.
 REX_HOOK_RAW(sub_8242F558) {
   __imp__sub_8242F558(ctx, base);
-  if (g_in_room.load(std::memory_order_relaxed) && base[0x830AD1B2u] == 4u) {
+  if (mt::ShouldRemoveInputBubble(g_in_room.load(std::memory_order_relaxed), live::CurrentRoomCrossplay(),
+                                  base[0x830AD1B2u])) {
     const PPCContext saved = ctx;
     const uint32_t host_csr = ctx.fpscr.GetCSR();
     sub_824060A8(ctx, base);
@@ -676,6 +695,22 @@ REX_HOOK_RAW(sub_824F59B0) {
   }
 }
 
+// Host spectator packet packer (stream_RecordFightFrame, 0x823EACB8): pack the 7-byte DOA2U stage/tier/camera
+// trailer into unused bytes 92..98 of g_match_StateRecord before retail copies it into the spectator ring.
+// Covers Singles, Survival, Kumite, and Phase 4 KO Replays (Tag re-packs via sub_824F5F48 below).
+REX_HOOK_RAW(sub_823EACB8) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kResNet, discard);
+  if (g_in_room.load(std::memory_order_relaxed)) {
+    doa4::doa2u_stages::PackOnlineSpectatorTrailer(base, 0x830AD358u);
+  }
+  __imp__sub_823EACB8(ctx, base);
+}
+
 // Tag spectator stage/camera sync (Host packer, sub_824F5F48; single caller sub_823EACB8 with r3 = record+76):
 // sub_823EAA68 already wrote Stage 6/8's 2-byte timer to buf+10..11 before sub_824F5F48 overwrites buf+0..11.
 // Pack the skipped stage-sync data into the unused 11-byte trailer at buf+12..22 (record+88..98).
@@ -709,6 +744,9 @@ REX_HOOK_RAW(sub_824F5F48) {
     base[buf + mt::kTagStageTrailerOffset + 2u] = saved_s8[1];
   } else if (magic == mt::kTagStageMagicStage6) {
     std::memcpy(base + buf + mt::kTagStageTrailerOffset + 1u, base + 0x830AD3E4u, 10u);
+  }
+  if (magic == mt::kTagStageMagicTier && buf >= 76u) {
+    doa4::doa2u_stages::PackOnlineSpectatorTrailer(base, buf - 76u);
   }
 }
 
@@ -761,44 +799,153 @@ REX_HOOK_RAW(sub_8243ADF8) {
   for (uint32_t i = 0; i < 4u; ++i) {
     r.slot_state[i] = MwLoad32(base, kSpectatorStream + 2420u + i * 4u);
   }
-  if (mt::RecoverSpectatorRing(&r)) {
+  const bool recovered = mt::RecoverSpectatorRing(&r);
+  if (recovered) {
     MwStore32(base, kSpectatorStream + 4u, r.cur_chunk);
     MwStore32(base, kSpectatorStream + 8u, r.sub_frame);
     MwStore32(base, kSpectatorStream + 12u, r.record_idx);
     MwStore32(base, kSpectatorStream + 2464u, r.stall_frames);
     MwStore32(base, kSpectatorStream + 2420u + (r.cur_chunk & 3u) * 4u, r.slot_state[r.cur_chunk & 3u]);
   }
-  std::lock_guard<std::mutex> lk(g_spec_mu);
-  g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+  bool jumped = false;
+  {
+    std::lock_guard<std::mutex> lk(g_spec_mu);
+    jumped = g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+  }
+  if ((recovered || jumped) && rex::gpu::unlocked::ActiveRate() != 60) {
+    rex::gpu::unlocked::MarkSceneDiscontinuity();
+  }
 }
 
 // Spectator smoothness (sub_824395E0): block retail's loc_82439720 backward rewind when a late duplicate of an
 // already-played or skipped chunk arrives while cur_chunk is not playing, preventing backward jerks and
 // preventing the stale packet from overwriting a buffered future slot sharing (pkt_seq & 3).
+// Also detects retail +4/+5 cursor mutations to arm a next-frame scene discontinuity for unlocked 120/240 FPS.
 REX_HOOK_RAW(sub_824395E0) {
   const uint32_t pkt = ctx.r4.u32;
-  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
-    const uint32_t state = MwLoad32(base, kSpectatorStream + 0u);
-    if (state == 5u) {
+  const bool in_room = g_in_room.load(std::memory_order_relaxed);
+  bool track_jump = false;
+  uint32_t state_before = 0;
+  uint32_t key_before = 0;
+  uint32_t chunk_before = 0;
+  uint32_t sub_before = 0;
+  if (in_room && pkt != 0) {
+    state_before = MwLoad32(base, kSpectatorStream + 0u);
+    if (state_before == 5u) {
+      key_before = MwLoad32(base, kSpectatorStream + 2440u);
+      chunk_before = MwLoad32(base, kSpectatorStream + 4u);
+      if (rex::gpu::unlocked::ActiveRate() != 60) {
+        sub_before = MwLoad32(base, kSpectatorStream + 8u);
+        track_jump = true;
+      }
       const uint32_t pkt_kind = MwLoad32(base, pkt + 29u);
       const uint32_t kind_masked = pkt_kind & 0x7FFFFFFFu;
       if (kind_masked == 4u || kind_masked == 5u) {
-        const uint32_t stream_key = MwLoad32(base, kSpectatorStream + 2440u);
-        const uint32_t cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
-        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (cur_chunk & 3u) * 4u);
+        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (chunk_before & 3u) * 4u);
         const uint32_t pkt_key = MwLoad32(base, pkt + 21u);
         const uint32_t pkt_seq = MwLoad32(base, pkt + 33u);
         bool drop = false;
         {
           std::lock_guard<std::mutex> lk(g_spec_mu);
-          drop = g_spec_tracker.ShouldDropLateRewind(state, stream_key, cur_chunk, cur_slot_state, pkt_kind, pkt_key,
-                                                     pkt_seq);
+          drop = g_spec_tracker.ShouldDropLateRewind(state_before, key_before, chunk_before, cur_slot_state, pkt_kind,
+                                                     pkt_key, pkt_seq);
         }
         if (drop) return;
       }
     }
   }
   __imp__sub_824395E0(ctx, base);
+  if (track_jump) {
+    const uint32_t state_after = MwLoad32(base, kSpectatorStream + 0u);
+    const uint32_t key_after = MwLoad32(base, kSpectatorStream + 2440u);
+    const uint32_t chunk_after = MwLoad32(base, kSpectatorStream + 4u);
+    const uint32_t sub_after = MwLoad32(base, kSpectatorStream + 8u);
+    if (mt::SpectatorPacketJumped(state_before, key_before, chunk_before, sub_before, state_after, key_after,
+                                  chunk_after, sub_after)) {
+      g_spec_discontinuity.store(true, std::memory_order_release);
+    }
+  }
+}
+
+// Generic type-8 packet handler (sub_8243C6E0, recomp.131.cpp:4336): observe accepted sub-kind 0x02 phase replies
+// from the current room leader to disarm RoomPhaseQueryRetry as soon as a response arrives.
+REX_HOOK_RAW(sub_8243C6E0) {
+  const uint32_t pkt = ctx.r3.u32;
+  std::optional<uint32_t> recovered_retries;
+  uint32_t reply_phase = 0;
+  uint64_t sender_xuid = 0;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0u && base[pkt + 21u] == 2u) {
+    sender_xuid = MwLoad64(base, pkt + 13u);
+    const uint64_t expected_leader = MwRoomLeaderXuid(base);
+    reply_phase = MwLoad32(base, pkt + 22u);
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    recovered_retries = g_phase_query.OnPhaseReply(sender_xuid, expected_leader);
+  }
+  __imp__sub_8243C6E0(ctx, base);
+  if (recovered_retries && *recovered_retries > 0u) {
+    REXLOG_INFO("[doa4][RPO] room phase query 0x03 recovered after {} retry(s) from {:#018x} (phase={})",
+                *recovered_retries, sender_xuid, reply_phase);
+  }
+}
+
+// Avatar room lobby per-frame step (sub_824AE640, recomp.138.cpp:5781): retail only sends its unacked type-8 sub-kind
+// 0x03 phase query on the single edge frame where page->localInRoster (+40) flips 0 -> 1. If 0x03 or the leader's
+// 0x02 reply drops on UDP, the player stays stuck in the avatar lobby instead of entering fullscreen spectate.
+// Periodically re-arming page+40 = 0 before __imp__sub_824AE640 (read only into r29 at recomp.138.cpp:5814 and
+// overwritten with live roster_Contains at :5844) makes retail resend its native 0x03 until 0x02 arrives.
+REX_HOOK_RAW(sub_824AE640) {
+  const uint32_t page = ctx.r3.u32;
+  if (!g_in_room.load(std::memory_order_relaxed) || page == 0u) {
+    __imp__sub_824AE640(ctx, base);
+    return;
+  }
+  const uint64_t now_ms = static_cast<uint64_t>(MwNowUs() / 1000);
+  const bool prev_transition = MwLoad32(base, 0x830CA810u) != 0u;
+  const bool prev_in_roster = base[page + 40u] != 0u;
+  const bool prev_leaving = MwLoad32(base, 0x833FC2F8u) == 2u;
+  const uint32_t prev_phase = MwLoad32(base, 0x833FC300u);
+  const uint32_t prev_prev_phase = MwLoad32(base, 0x833FC304u);
+  const uint64_t prev_local = MwLocalId(base);
+  const uint64_t prev_leader = MwRoomLeaderXuid(base);
+
+  mt::RoomPhaseQueryRetry::Act act = mt::RoomPhaseQueryRetry::Act::kNone;
+  uint32_t retry_num = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    act = g_phase_query.ShouldRetryBeforeStep(now_ms, prev_transition, prev_in_roster, prev_leaving, prev_phase,
+                                              prev_prev_phase, prev_local, prev_leader);
+    retry_num = g_phase_query.retries();
+  }
+  if (act == mt::RoomPhaseQueryRetry::Act::kRetry) {
+    if (retry_num == 1u) {
+      REXLOG_INFO("[doa4][RPO] room phase query 0x03 timed out; retrying against leader {:#018x}", prev_leader);
+    }
+    DOA4_RB_ANNOUNCE(base + page + 40u, 1);
+    base[page + 40u] = 0u;
+  } else if (act == mt::RoomPhaseQueryRetry::Act::kGaveUp) {
+    REXLOG_WARN("[doa4][RPO] room phase query 0x03 gave up after {} retries (leader {:#018x})",
+                mt::kPhaseQueryMaxRetries, prev_leader);
+  }
+
+  __imp__sub_824AE640(ctx, base);
+
+  const bool after_transition = MwLoad32(base, 0x830CA810u) != 0u;
+  if (act == mt::RoomPhaseQueryRetry::Act::kRetry && after_transition && base[page + 40u] == 0u) {
+    // sub_824A7E50 started a menu transition so sub_824AE640 returned at :5810 before rewriting page+40.
+    DOA4_RB_ANNOUNCE(base + page + 40u, 1);
+    base[page + 40u] = 1u;
+  }
+  const bool after_in_roster = base[page + 40u] != 0u;
+  const bool after_leaving = MwLoad32(base, 0x833FC2F8u) == 2u;
+  const uint32_t after_phase = MwLoad32(base, 0x833FC300u);
+  const uint32_t after_prev_phase = MwLoad32(base, 0x833FC304u);
+  const uint64_t after_local = MwLocalId(base);
+  const uint64_t after_leader = MwRoomLeaderXuid(base);
+  {
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    g_phase_query.ObserveAfterStep(now_ms, after_transition, prev_in_roster, after_in_roster, after_leaving,
+                                   after_phase, after_prev_phase, after_local, after_leader);
+  }
 }
 
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
@@ -1009,6 +1156,8 @@ REX_HOOK_RAW(sub_8242F6E0) {
 
 namespace doa4::rpo::match {
 
+bool TakeSpectatorDiscontinuity() { return g_spec_discontinuity.exchange(false, std::memory_order_acq_rel); }
+
 void OnFightMainMtReseeded(uint8_t* base) {
   const bool in_room = doa4::rpo::gate::InRoom();
   if (!in_room) return;
@@ -1063,6 +1212,11 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       std::lock_guard<std::mutex> lk(g_spec_mu);
       g_spec_tracker.Reset();
     }
+    {
+      std::lock_guard<std::mutex> lk(g_phase_query_mu);
+      g_phase_query.Reset();
+    }
+    g_spec_discontinuity.store(false, std::memory_order_relaxed);
     std::optional<SceneGenSummary> finished_scene_gen;
     {
       std::lock_guard<std::mutex> lk(g_scene_gen_mu);
@@ -1086,23 +1240,24 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   // (3) the view, the local id
   const int64_t now = MwNowUs();
   {
-    // Sync fight conn-type HUD liveness on every frame head: clear immediately when leaving kSceneFight, opening
-    // the online pause menu (0x83033A7B), or entering a replay; otherwise keep the live snapshot timestamp fresh
-    // across lag/slowdown frames so icons never blink out on stalls.
+    // Sync fight conn-type HUD liveness on every live frame head: clear immediately when leaving kSceneFight,
+    // leaving fight HUD mode (0x830318FB != 4, the gate in recomp.60.cpp:2456 for sub_823C6078), opening the
+    // online pause menu (0x83033A7B), or entering a replay. Otherwise refresh TTL only when DOA4's live gamertag
+    // drawer actually drew visible nameplates on the previous frame; if the previous live frame skipped it (e.g.
+    // victory/outro scene), let the snapshot hide instead of refreshing stale icons indefinitely.
     namespace uf = doa4::unlocked_fps;
     constexpr uint32_t kFightPauseMenuStateAddr = 0x83033A7Bu;
+    constexpr uint32_t kHudModeSceneAddr = 0x830318FBu;  // == 4 when recomp.60.cpp:2470 calls sub_823C6078
     const bool hud_online = live::Online() && MwLoad32(base, uf::kRetailOnlineFlagAddr) != 0u;
     const bool hud_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
+    const bool hud_mode_fight = base[kHudModeSceneAddr] == uf::kSceneFight;
     const bool hud_pause_menu = base[kFightPauseMenuStateAddr] != 0u;
     const bool hud_replay = base[uf::kReplayFlagAddr] != 0u;
-    if (!hud_online || !hud_fight || hud_pause_menu || hud_replay) {
-      doa4::rpo::fight_conn_hud::Clear();
-    } else {
-      const uint64_t steady_ms = static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-              .count());
-      doa4::rpo::fight_conn_hud::Touch(steady_ms);
-    }
+    const uint64_t steady_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    doa4::rpo::fight_conn_hud::OnLiveFrameTop(
+        hud_online && hud_fight && hud_mode_fight && !hud_pause_menu && !hud_replay, steady_ms);
   }
   const NetmatchView v = ReadNetmatch(base + kMwNetmatch);
   {

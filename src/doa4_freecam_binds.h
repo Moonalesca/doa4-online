@@ -31,6 +31,7 @@ enum class PadAction : uint8_t {
   kToggleHud,
   kToggleGameHud,
   kResetCam,
+  kPinCam,
   kCount
 };
 
@@ -57,6 +58,7 @@ enum class KeyAction : uint8_t {
   kToggleHud,
   kToggleGameHud,
   kResetCam,
+  kPinCam,
   kCount
 };
 
@@ -120,6 +122,6 @@ struct HudView {
 HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTable& keys,
                      std::string_view global_toggle_key, std::string_view global_photo_key,
                      bool paused, SpeedTier speed, float fov_deg, float roll_deg,
-                     bool game_hud_hidden);
+                     bool game_hud_hidden, bool time_controls_allowed = true);
 
 }  // namespace doa4::freecam

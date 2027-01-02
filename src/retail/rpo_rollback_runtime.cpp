@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include "../net/np_det.h"
 #include "../net/np_rules.h"
 #include "../net/np_session.h"
+#include "../render/doa4_native_driver.h"
 #include "../rollback/rb_announce.h"
 #include "../rollback/rb_changed.h"
 #include "../rollback/rb_driver.h"
@@ -45,6 +47,7 @@
 
 REXCVAR_DECLARE(bool, rpo_rollback);
 REXCVAR_DECLARE(int32_t, rpo_rollback_window);
+REXCVAR_DECLARE(bool, rpo_subframe_suggestions);
 
 extern "C" {
 REX_EXTERN(__imp__sub_8242F270);
@@ -77,6 +80,24 @@ constexpr uint32_t kMemberSilenceOff = 384u;
 constexpr uint32_t kMemberLastErrOff = 388u;
 constexpr uint32_t kMemberErrCountOff = 392u;
 
+// Guest pad manager & remap table (read strictly on the guest thread in OnMatchStepPre).
+constexpr uint32_t kPadMgrAddr = 0x8357C2D8u;
+constexpr uint32_t kPadUserStride = 600u;
+constexpr uint32_t kPadUserBlockOff = 0x58u;
+constexpr uint32_t kPadOctantModeOff = 0xD10u;
+constexpr uint32_t kPadLsDzOff = 0xD12u;
+constexpr uint32_t kPadRsDzOff = 0xD14u;
+constexpr uint32_t kPadTrigDzOff = 0xD16u;
+constexpr uint32_t kPadLsRadOff = 0x1F0u;
+constexpr uint32_t kPadRsRadOff = 0x1F4u;
+constexpr uint32_t kPadLtDz2Off = 0x1F8u;
+constexpr uint32_t kPadRtDz2Off = 0x1FAu;
+constexpr uint32_t kPadRemapTableAddr = 0x82C3B110u;
+constexpr uint32_t kPadFloatsBaseAddr = 0x831011F4u;
+constexpr uint32_t kPadFloatsStride = 0x2Cu;
+constexpr uint32_t kPauseMenuStateAddr = 0x83033A7Bu;
+constexpr std::array<int64_t, 3> kMidframeCheckpointsUs = {4500, 8500, 12000};
+
 struct KeepaliveSnapEntry {
   uint64_t xuid = 0;
   uint32_t silence_frames = 0;
@@ -98,17 +119,22 @@ struct RuntimeState {
   bool scene_discontinuity = false;
   bool buffering_armed = false;
   int64_t pace_deadline_us = 0;
+  int64_t frame_wake_us = 0;
   int64_t last_meter_us = 0;
   int64_t last_cap_broadcast_us = 0;
   int64_t resim_start_us = 0;
   float ahead_ema = 0.0f;
   int last_pace_us = 0;
+  double applied_vblank_rate_hz = 0.0;
+  double baseline_vblank_rate_hz = 0.0;
+  uint32_t last_paced_tick = 0;
   uint32_t last_known_rtt_ms = 0;
   uint32_t last_fight_state = 0;
   uint64_t no_pred_async = 0;
   uint64_t no_pred_cut = 0;
   rb_core::LoadRefuser refuser;  // DOA4_RPO_SIM_REFUSE_LOADS
   rb_core::SentInputs sent;
+  rb_core::PaceLeadTracker pace_lead_tracker;
   int scene_lead = 0;       // RoomSceneLead's state
   uint32_t lead_used = 0;   // the lead of the last step (the log's line at a change)
   uint32_t lead_lines = 0;  // such lines this match
@@ -124,11 +150,48 @@ struct RuntimeState {
   uint32_t stall_frames = 0;
   uint32_t stall_resends = 0;
   bool stall_was_gap = false;
+  std::vector<doa4::rpo::live::InboundRbSuggestion> sug_scratch;
 };
 
 RuntimeState& St() {
   static RuntimeState* s = new RuntimeState;
   return *s;
+}
+
+struct MidframePollContext {
+  uint64_t match_id = 0;
+  uint32_t match_key = 0;
+  uint32_t target_tick = 0;
+  uint32_t user_index = 0;
+  uint32_t canonical_buttons = 0;
+  uint16_t prev_raw_buttons = 0;
+  bool mask_chat_back = false;
+  int64_t window_start_us = 0;
+  int64_t arm_now_us = 0;
+  int64_t window_end_us = 0;
+  rb_core::PadMgrConfig cfg{};
+  rb_core::PadBitRemapTable remap{};
+  std::array<uint32_t, rb_core::kMaxParticipants> direct_targets{};
+  size_t direct_count = 0;
+  std::array<uint32_t, rb_core::kMaxParticipants> relay_targets{};
+  size_t relay_count = 0;
+};
+
+struct MidframePoller {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::thread thread;
+  bool stop = false;
+  bool armed = false;
+  uint64_t active_gen = 0;
+  PeekLocalPadFn peek_fn;
+  MidframePollContext ctx{};
+};
+
+// Leaf-locked poller state (never nests with RuntimeState::mu, and never held across peek_fn, send, or join).
+MidframePoller& Poller() {
+  static MidframePoller* p = new MidframePoller;
+  return *p;
 }
 
 std::atomic<bool> g_active{false};
@@ -145,8 +208,13 @@ int64_t NowUs() {
       .count();
 }
 
+uint16_t Load16(const uint8_t* base, uint32_t addr) { return rex::memory::load_and_swap<uint16_t>(base + addr); }
 uint32_t Load32(const uint8_t* base, uint32_t addr) { return rex::memory::load_and_swap<uint32_t>(base + addr); }
 uint64_t Load64(const uint8_t* base, uint32_t addr) { return rex::memory::load_and_swap<uint64_t>(base + addr); }
+uint32_t LoadBe32Bytes(const uint8_t* src) {
+  return (static_cast<uint32_t>(src[0]) << 24) | (static_cast<uint32_t>(src[1]) << 16) |
+         (static_cast<uint32_t>(src[2]) << 8) | static_cast<uint32_t>(src[3]);
+}
 void Store32(uint8_t* base, uint32_t addr, uint32_t val) {
   DOA4_RB_ANNOUNCE(base + addr, 4);
   rex::memory::store_and_swap<uint32_t>(base + addr, val);
@@ -307,13 +375,20 @@ void DrainCarrierInputsLocked(RuntimeState& s, uint64_t match_id) {
   if (!carrier || match_id == 0) return;
   std::vector<uint8_t> d;
   uint32_t from_num = 0;
+  int64_t now_us = 0;
   for (int i = 0; i < 64; ++i) {
     if (!carrier->RecvInputForGame(match_id, &d, &from_num)) break;
     const auto info = mt::ParseInput(d);
     if (!info || info->match_id != match_id || d.size() != 25 + rb_core::kInputBytes) continue;
+    if (now_us == 0) now_us = NowUs();
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), d.data() + 25, rb_core::kInputBytes);
-    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload);
+    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload, now_us);
+  }
+  if (doa4::rpo::live::DrainRbSuggestions(s.sug_scratch) > 0) {
+    for (const auto& item : s.sug_scratch) {
+      s.eng.OnRemoteSuggestion(item.match_key, item.sender_xuid, item.tick, item.pad_buttons, item.seq);
+    }
   }
 }
 
@@ -397,10 +472,45 @@ void ClearRemoteInputBits(uint8_t* base, uint32_t tick, uint32_t local_idx) {
   base[bits_addr] = static_cast<uint8_t>(base[bits_addr] & static_cast<uint8_t>(1u << local_idx));
 }
 
+void ApplyCatchupVblankRate(RuntimeState& s, double target_hz) {
+  double prev_applied = 0.0;
+  double restore_hz = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (target_hz == s.applied_vblank_rate_hz) return;
+    prev_applied = s.applied_vblank_rate_hz;
+    if (target_hz <= 0.0) {
+      restore_hz = s.baseline_vblank_rate_hz;
+      s.applied_vblank_rate_hz = 0.0;
+    } else {
+      if (prev_applied == 0.0) {
+        const double cur = rex::cvar::Query<double>("vblank_rate");
+        if (cur > 0.0 && (cur < 59.5 || cur > 60.5)) return;  // respect explicit non-60 user override
+        s.baseline_vblank_rate_hz = cur;
+      }
+      s.applied_vblank_rate_hz = target_hz;
+    }
+  }
+  char buf[24];
+  const double write_hz = target_hz > 0.0 ? target_hz : restore_hz;
+  if (write_hz <= 0.0) {
+    std::snprintf(buf, sizeof buf, "0");
+  } else {
+    std::snprintf(buf, sizeof buf, "%.2f", write_hz);
+  }
+  (void)rex::GetSettingsRegistry().SetText(rex::SettingLayer::kRuntime, "gpu.vblank_rate", buf);
+}
+
 void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
   const int64_t now = NowUs();
   const int64_t rem = rb_core::AdvancePaceDeadlineUs(now, target_us, next_deadline_us);
   if (rem > 0) {
+    // M3: During rollback braking (target_us > 16667), shift the native swap pacer by the same
+    // braking delay so inter-frame idle time stays before OnFrameHead (while the mid-frame
+    // suggestion poller is armed) instead of accumulating inside PaceLiveFrame after disarm.
+    if (target_us > 16667) {
+      doa4::native_render::AdjustActiveSwapPacerPhaseNs(rem * 1000LL);
+    }
     const int64_t target_end = now + rem;
     if (rem > 1500) {
       std::this_thread::sleep_for(std::chrono::microseconds(rem - 1000));
@@ -409,6 +519,172 @@ void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
       std::this_thread::yield();
     }
   }
+}
+
+void DisarmMidframePoller() {
+  MidframePoller& p = Poller();
+  std::lock_guard<std::mutex> lk(p.mu);
+  if (p.armed) {
+    p.armed = false;
+    ++p.active_gen;
+    p.cv.notify_one();
+  }
+}
+
+bool HasPeekLocalPad() {
+  MidframePoller& p = Poller();
+  std::lock_guard<std::mutex> lk(p.mu);
+  return !p.stop && static_cast<bool>(p.peek_fn);
+}
+
+uint32_t DerivePadUserIndex(uint32_t pad_floats_addr) {
+  if (pad_floats_addr >= kPadFloatsBaseAddr) {
+    const uint32_t diff = pad_floats_addr - kPadFloatsBaseAddr;
+    if ((diff % kPadFloatsStride) == 0u && (diff / kPadFloatsStride) < 4u) {
+      return diff / kPadFloatsStride;
+    }
+  }
+  return 0u;
+}
+
+rb_core::PadMgrConfig SnapshotPadConfig(const uint8_t* base, uint32_t user) {
+  rb_core::PadMgrConfig cfg{};
+  cfg.octant_mode = base[kPadMgrAddr + kPadOctantModeOff];
+  cfg.ls_dz = static_cast<int16_t>(Load16(base, kPadMgrAddr + kPadLsDzOff));
+  cfg.rs_dz = static_cast<int16_t>(Load16(base, kPadMgrAddr + kPadRsDzOff));
+  cfg.trig_dz = static_cast<int16_t>(Load16(base, kPadMgrAddr + kPadTrigDzOff));
+  const uint32_t ub = kPadMgrAddr + kPadUserBlockOff + user * kPadUserStride;
+  cfg.ls_rad = static_cast<int16_t>(Load16(base, ub + kPadLsRadOff));
+  cfg.rs_rad = static_cast<int16_t>(Load16(base, ub + kPadRsRadOff));
+  cfg.lt_dz2 = static_cast<int16_t>(Load16(base, ub + kPadLtDz2Off));
+  cfg.rt_dz2 = static_cast<int16_t>(Load16(base, ub + kPadRtDz2Off));
+  return cfg;
+}
+
+rb_core::PadBitRemapTable SnapshotPadRemapTable(const uint8_t* base) {
+  rb_core::PadBitRemapTable remap{};
+  for (size_t i = 0; i < rb_core::kPadBitRemapPairs; ++i) {
+    const uint32_t addr = kPadRemapTableAddr + static_cast<uint32_t>(i * 8u);
+    remap[i].in_mask = Load32(base, addr);
+    remap[i].out_mask = Load32(base, addr + 4u);
+  }
+  return remap;
+}
+
+void MidframePollerLoop() {
+  MidframePoller& p = Poller();
+  rb_core::MidframeTapMirror tap_mirror;
+  rb_core::RelaySuggestionBudget relay_budget;
+  uint64_t last_match_id = 0;
+
+  for (;;) {
+    uint64_t gen = 0;
+    MidframePollContext ctx{};
+    PeekLocalPadFn peek_fn;
+    {
+      std::unique_lock<std::mutex> lk(p.mu);
+      p.cv.wait(lk, [&p] { return p.stop || p.armed; });
+      if (p.stop) return;
+      gen = p.active_gen;
+      ctx = p.ctx;
+      peek_fn = p.peek_fn;
+    }
+    if (!peek_fn) {
+      std::lock_guard<std::mutex> lk(p.mu);
+      if (p.active_gen == gen) p.armed = false;
+      continue;
+    }
+
+    if (ctx.match_id != last_match_id) {
+      relay_budget.Reset();
+      last_match_id = ctx.match_id;
+    }
+    tap_mirror.Reset(ctx.prev_raw_buttons);
+    uint32_t last_sent_buttons = ctx.canonical_buttons;
+    uint8_t sends_this_tick = 0;
+    uint8_t seq = 0;
+
+    for (const int64_t offset_us : kMidframeCheckpointsUs) {
+      const int64_t cp_us = ctx.window_start_us + offset_us;
+      if (cp_us <= ctx.arm_now_us + 1000) continue;
+      if (cp_us > ctx.window_end_us) break;
+      const int64_t wait_us = cp_us - NowUs();
+      if (wait_us > 0) {
+        std::unique_lock<std::mutex> lk(p.mu);
+        const bool interrupted = p.cv.wait_for(
+            lk, std::chrono::microseconds(wait_us),
+            [&p, gen] { return p.stop || !p.armed || p.active_gen != gen; });
+        if (interrupted) break;
+      } else {
+        std::lock_guard<std::mutex> lk(p.mu);
+        if (p.stop || !p.armed || p.active_gen != gen) break;
+      }
+
+      rb_core::RawPadSnapshot raw{};
+      if (!peek_fn(ctx.user_index, &raw)) continue;
+
+      raw.buttons = tap_mirror.Step(raw.buttons);
+      doa4::np::rules::NormalizeRollbackPadAxes(&raw.lt, &raw.rt, &raw.lx, &raw.ly, &raw.rx, &raw.ry,
+                                                /*snap_sticks=*/true);
+      if (ctx.mask_chat_back) raw.buttons &= static_cast<uint16_t>(~0x0020u);
+      const uint32_t encoded = rb_core::EncodeDoa4PadButtons(raw, ctx.cfg, ctx.remap);
+
+      if (encoded != last_sent_buttons && sends_this_tick < rb_core::kMaxSuggestionsPerTick) {
+        bool still_armed = false;
+        {
+          std::lock_guard<std::mutex> lk(p.mu);
+          still_armed = !p.stop && p.armed && p.active_gen == gen;
+        }
+        if (!still_armed) break;
+        // Lifetime invariant: rpo_live never deletes p.carrier in production; Shutdown() joins before teardown.
+        doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
+        if (!carrier) break;
+
+        const bool want_direct = ctx.direct_count > 0u;
+        const bool want_relay = (ctx.relay_count == 1u) && relay_budget.Allow(NowUs(), 1u);
+        if (!want_direct && !want_relay) continue;
+
+        const uint8_t next_seq = static_cast<uint8_t>(seq + 1u);
+        const auto pkt =
+            rb_core::PackRbSuggestion(rb_core::RbSuggestion{ctx.match_key, ctx.target_tick, encoded, next_seq});
+        uint32_t sent_count = 0;
+        if (want_direct) {
+          for (size_t i = 0; i < ctx.direct_count; ++i) {
+            if (carrier->SendFromGame(ctx.direct_targets[i], pkt)) ++sent_count;
+          }
+        }
+        if (want_relay) {
+          if (carrier->SendFromGame(ctx.relay_targets[0], pkt)) ++sent_count;
+        }
+        if (sent_count > 0u) {
+          seq = next_seq;
+          ++sends_this_tick;
+          last_sent_buttons = encoded;
+          RuntimeState& s = St();
+          std::lock_guard<std::mutex> lk(s.mu);
+          if (s.eng.Active() && s.eng.MatchId() == ctx.match_id) {
+            s.eng.NoteSuggestionsSent(sent_count);
+          }
+        }
+      }
+    }
+
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (p.active_gen == gen) p.armed = false;
+  }
+}
+
+void ArmMidframePoller(const MidframePollContext& ctx) {
+  MidframePoller& p = Poller();
+  std::lock_guard<std::mutex> lk(p.mu);
+  if (p.stop || !p.peek_fn) return;
+  if (!p.thread.joinable()) {
+    p.thread = std::thread(MidframePollerLoop);
+  }
+  p.ctx = ctx;
+  ++p.active_gen;
+  p.armed = true;
+  p.cv.notify_one();
 }
 
 }  // namespace
@@ -426,6 +702,51 @@ uint8_t ConfiguredWindow() {
 }
 
 bool Enabled() { return ConfiguredWindow() > 0; }
+
+bool SubframeSuggestionsEnabled() {
+  bool env_on = false;
+  if (ParseEnvBool("DOA4_RPO_SUBFRAME_SUGGESTIONS", &env_on)) return env_on;
+  return REXCVAR_GET(rpo_subframe_suggestions);
+}
+
+bool LatchPadFreshRead() {
+  static const bool kLatched = rex::cvar::Query<bool>("pad_fresh_read");
+  return kLatched;
+}
+
+void SetPeekLocalPad(PeekLocalPadFn fn) {
+  if (fn) (void)LatchPadFreshRead();
+  MidframePoller& p = Poller();
+  PeekLocalPadFn old_fn;
+  {
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (p.stop) return;
+    old_fn = std::move(p.peek_fn);
+    p.peek_fn = std::move(fn);
+  }
+  old_fn = {};
+}
+
+void Shutdown() {
+  MidframePoller& p = Poller();
+  std::thread to_join;
+  PeekLocalPadFn old_fn;
+  {
+    std::lock_guard<std::mutex> lk(p.mu);
+    p.stop = true;
+    p.armed = false;
+    ++p.active_gen;
+    old_fn = std::move(p.peek_fn);
+    p.peek_fn = {};
+    p.cv.notify_all();
+    if (p.thread.joinable()) {
+      to_join = std::move(p.thread);
+    }
+  }
+  old_fn = {};
+  if (to_join.joinable()) to_join.join();
+}
+
 bool Active() { return g_active.load(std::memory_order_acquire); }
 bool ResimActive() { return g_resim_active.load(std::memory_order_acquire); }
 bool GpuDiscardActive() { return g_gpu_discard_active.load(std::memory_order_acquire); }
@@ -455,9 +776,10 @@ HudState HudSnapshot() {
 }
 
 FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
+  DisarmMidframePoller();
   if (doa4::np::Online()) return FrameHeadAction::kInactive;
 
-  const uint8_t win = ConfiguredWindow();
+  const uint8_t win = doa4::rpo::live::CurrentRoomCrossplay() ? uint8_t{0} : ConfiguredWindow();
   doa4::rpo::live::SetLocalRollbackWindow(win);
 
   RuntimeState& s = St();
@@ -478,12 +800,14 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       }
       s.ahead_ema = 0.0f;
       s.pace_deadline_us = 0;
+      s.frame_wake_us = 0;
       s.last_meter_us = 0;
       s.last_known_rtt_ms = 0;
       s.last_fight_state = 0;
     }
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_active.store(false, std::memory_order_release);
     g_resim_active.store(false, std::memory_order_release);
     g_current_cut_key.store(-1, std::memory_order_release);
@@ -499,7 +823,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   const int64_t now_us = NowUs();
   if (now_us - s.last_cap_broadcast_us >= 2000000) {
     s.last_cap_broadcast_us = now_us;
-    const auto cap = rb_core::PackRbCap(win);
+    const uint8_t cap_flags = (win > 0 && SubframeSuggestionsEnabled()) ? rb_core::kRbCapFlagSuggestions : 0u;
+    const auto cap = rb_core::PackRbCap(win, cap_flags);
     doa4::rpo::live::BroadcastRbCap(cap);
   }
 
@@ -596,6 +921,12 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     active_now = s.eng.Active();
     if (!active_now || finished_summary.has_value()) {
       stall_end_line = TakeStallLogLocked(s, now_us, /*answered=*/false, /*clear=*/true);
+      s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
+      s.pace_deadline_us = 0;
+      s.frame_wake_us = 0;
+      s.pace_lead_tracker.Reset();
     }
     if (!active_now) {
       EndGpuDiscardLocked(s);
@@ -605,7 +936,11 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.buffering_armed = false;
       }
       s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.pace_deadline_us = 0;
+      s.frame_wake_us = 0;
+      s.pace_lead_tracker.Reset();
       s.last_meter_us = 0;
       s.last_known_rtt_ms = 0;
       s.last_fight_state = fight_state;
@@ -661,6 +996,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   if (!active_now) {
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_current_cut_key.store(-1, std::memory_order_release);
     g_current_sim_tick_key.store(-1, std::memory_order_release);
     return FrameHeadAction::kInactive;
@@ -696,8 +1032,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       if (const auto again = doa4::rpo::live::LobbyReplayRewind(plan->load_cut_tick); !again.empty()) {
         std::string types;
         for (const uint8_t t : again) types += (types.empty() ? "" : " ") + std::to_string(t);
-        REXLOG_INFO("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
-                    again.size(), current_tick, plan->load_cut_tick, types);
+        REXLOG_DEBUG("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
+                     again.size(), current_tick, plan->load_cut_tick, types);
       }
       uint32_t local_sent_max = 0;
       bool after_hold = false;
@@ -797,26 +1133,50 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       should_cut = s.eng.ShouldSaveCut(cut_key);
     }
 
-    // Time-sync pacing (per-peer RTT + max frame) and proactive resend during active fight rounds (ticks >= 10).
-    if (fight_active && current_tick >= 10u) {
+    // Time-sync pacing (per-peer RTT + max frame): runs during active fights (ticks >= 10, at match delay) AND
+    // non-fight lockstep scenes (intros, round resets, KO breaks, ticks >= 4, at active scene lead with a wider
+    // deadband + lead-transition settle window so round-reset peer hitches converge instead of stalling WaitForOthers).
+    // Proactive resends remain strictly gated to active fight rounds (ticks >= 10).
+    const bool pace_active = (fight_active && current_tick >= 10u) || (!fight_active && current_tick >= 4u);
+    if (pace_active) {
       std::array<rb_core::PeerPaceSample, rb_core::kMaxParticipants> peer_samples{};
       std::optional<uint32_t> max_rtt_opt;
       const size_t peer_count = CollectPeerPaceSamples(v, me.index, s.eng, &peer_samples, &max_rtt_opt);
       if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-      pace_us = rb_core::ComputeFramePaceUs(
-          current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
-          &s.ahead_ema);
+      const uint32_t rtt_for_lead = max_rtt_opt.value_or(s.last_known_rtt_ms);
+      const uint32_t active_scene_lead =
+          (s.lead_match == v.match_id) ? std::max<uint32_t>(v.delay, s.lead_used) : v.delay;
+      const uint32_t pace_lead = fight_active ? v.delay : active_scene_lead;
+      if (!s.stall_active && current_tick > s.last_paced_tick) {
+        if (s.pace_lead_tracker.Step(pace_lead, rtt_for_lead, &s.ahead_ema)) {
+          pace_us = 16667;
+        } else {
+          const auto sample_span = std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count);
+          pace_us = fight_active ? rb_core::ComputeFramePaceUs(current_tick, sample_span, pace_lead, &s.ahead_ema)
+                                 : rb_core::ComputeSceneFramePaceUs(current_tick, sample_span, pace_lead, &s.ahead_ema);
+        }
+        s.last_paced_tick = current_tick;
+      } else {
+        // Hold exact 60 Hz during stalls or non-advancing ticks without feeding duplicate stalled samples into
+        // ahead_ema (avoids EMA poisoning and post-stall braking).
+        pace_us = (s.last_pace_us > 0) ? 16667 : 0;
+      }
       s.last_pace_us = pace_us;
-      const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
-      const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
-      const uint32_t gap_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/true);
-      const uint32_t stall_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/false);
-      send_proactive_resend =
-          s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
+      if (fight_active && current_tick >= 10u) {
+        const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
+        const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
+        const uint32_t gap_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/true);
+        const uint32_t stall_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/false);
+        send_proactive_resend =
+            s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
+      }
     } else {
       s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.ahead_ema = 0.0f;
       s.pace_deadline_us = 0;
+      s.frame_wake_us = 0;
+      s.pace_lead_tracker.Reset();
     }
 
     // Per-second rb-meter telemetry.
@@ -825,7 +1185,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     } else if (now_us - s.last_meter_us >= 1000000) {
       s.last_meter_us = now_us;
       const rb_core::MeterDelta md = s.eng.TakeMeterDelta();
-      if (fight_active || md.rollbacks > 0 || md.pred_hits > 0 || md.pred_misses > 0 || md.window_stalls > 0) {
+      if (fight_active || md.rollbacks > 0 || md.pred_hits > 0 || md.pred_misses > 0 || md.window_stalls > 0 ||
+          md.sug_sent > 0 || md.sug_recv > 0 || md.sug_used > 0) {
         meter_line = rb_core::MeterLine(v.match_id, v.delay, win, md, s.ahead_ema, s.last_pace_us);
       }
     }
@@ -856,7 +1217,12 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   }
   g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, current_tick), std::memory_order_release);
 
+  ApplyCatchupVblankRate(s, rb_core::CatchupVblankRateHz(pace_us));
   PaceLiveFrame(pace_us, &s.pace_deadline_us);
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.frame_wake_us = NowUs();
+  }
 
   return FrameHeadAction::kNormalLive;
 }
@@ -875,8 +1241,9 @@ bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr) {
     // Plain type-9 input data frame: record into 128-tick history even if raw_frame < tick + 1.
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), base + pkt_addr + 25u, rb_core::kInputBytes);
+    const int64_t recv_us = NowUs();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload);
+    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload, recv_us);
     return false;
   }
 
@@ -1091,6 +1458,68 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
     Store32(base, kNetmatch + 60u, saved_written);
   }
 
+  // Snapshot guest pad config strictly on the guest thread and arm the mid-frame suggestion poller.
+  if (!span.Empty() && SubframeSuggestionsEnabled() && fight_act &&
+      fight_state == doa4::unlocked_fps::kFightStateRound && v.end_armed == 0u && v.tick >= 10u &&
+      base[kPauseMenuStateAddr] != 1u && LatchPadFreshRead() && !rex::cvar::Query<bool>("mnk_mouse") &&
+      !doa4::np::det::AsyncLoadActive(base) && HasPeekLocalPad()) {
+    int last_pace_us = 0;
+    int64_t frame_wake_us = 0;
+    uint32_t local_sent_max_tick = 0;
+    rb_core::InputBytes canonical_bytes{};
+    bool eligible = false;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      if (s.eng.Active() && v.match_id == s.eng.MatchId() && !s.eng.RoundFallback() && !s.eng.LoadHeld()) {
+        local_sent_max_tick = s.eng.LocalSentMaxTick();
+        if (local_sent_max_tick > 0u && s.eng.GetLocalInput(local_sent_max_tick, &canonical_bytes)) {
+          last_pace_us = s.last_pace_us;
+          frame_wake_us = s.frame_wake_us;
+          eligible = true;
+        }
+      }
+    }
+    if (eligible) {
+      const int64_t arm_now_us = NowUs();
+      const rb_core::MidframePollWindow poll_win =
+          rb_core::ComputeMidframePollWindow(frame_wake_us, arm_now_us, last_pace_us);
+      if (poll_win.arm) {
+        MidframePollContext arm_ctx{};
+        doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
+        if (carrier) {
+          for (uint32_t i = 0; i < members && i < rb_core::kMaxParticipants; ++i) {
+            if (i == local_idx) continue;
+            const auto num = doa4::rpo::NumberOfXuid(v.ids[i]);
+            if (!num || !doa4::rpo::live::PeerSupportsSuggestions(*num)) continue;
+            const auto path = carrier->PeerPath(*num);
+            if (!path) continue;
+            if (*path == doa4::rpo::Path::kDirect) {
+              arm_ctx.direct_targets[arm_ctx.direct_count++] = *num;
+            } else {
+              arm_ctx.relay_targets[arm_ctx.relay_count++] = *num;
+            }
+          }
+        }
+        if (arm_ctx.direct_count > 0u || arm_ctx.relay_count == 1u) {
+          const uint32_t user_index = DerivePadUserIndex(pad_floats_addr);
+          arm_ctx.match_id = v.match_id;
+          arm_ctx.match_key = rb_core::SuggestionMatchKey(v.match_id);
+          arm_ctx.target_tick = local_sent_max_tick + 1u;
+          arm_ctx.user_index = user_index;
+          arm_ctx.canonical_buttons = LoadBe32Bytes(canonical_bytes.data());
+          arm_ctx.prev_raw_buttons = Load16(base, kPadMgrAddr + user_index * kPadUserStride);
+          arm_ctx.mask_chat_back = (user_index == 0u) && doa4::rpo::chat::ShouldMaskGuestBackButton();
+          arm_ctx.window_start_us = poll_win.anchor_us;
+          arm_ctx.arm_now_us = arm_now_us;
+          arm_ctx.window_end_us = poll_win.window_end_us;
+          arm_ctx.cfg = SnapshotPadConfig(base, user_index);
+          arm_ctx.remap = SnapshotPadRemapTable(base);
+          ArmMidframePoller(arm_ctx);
+        }
+      }
+    }
+  }
+
   // Drain any freshly arrived remote inputs AND absorb any early inputs DOA4 already placed into its 32-slot
   // ring before RollbackEngine activated (e.g., frame 0 + delay packed on consumed == 0 or early peer inputs).
   // Note: sub_8242F270 writes local inputs to kInputRing without setting kNmBits, so local bootstrap uses kLastSentFrameAt.
@@ -1107,6 +1536,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
       s.eng.RecordLocalInput(t, packed);
     }
+    int64_t ring_now_us = 0;
     for (uint32_t t = start_t; t <= next_tick; ++t) {
       const uint32_t slot = t & 0x1Fu;
       const uint8_t bits = base[kNetmatch + mt::kNmBits + slot];
@@ -1114,10 +1544,11 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
         if (i == local_idx) continue;
         if ((bits & static_cast<uint8_t>(1u << i)) == 0u) continue;
         if (s.eng.HasRealInput(i, t)) continue;
+        if (ring_now_us == 0) ring_now_us = NowUs();
         rb_core::InputBytes packed{};
         const uint32_t addr = kInputRing + i * kRingPlayerStride + slot * kRingSlotStride;
         std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
-        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed);
+        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed, ring_now_us);
       }
     }
   }
@@ -1146,9 +1577,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       } else if (!fallback) {
         const int64_t cur_cut = rb_core::MakeCutKey(epoch, v.tick);
         const int64_t old_cut = rb_core::MakeCutKey(epoch, confirmed);
-        const bool cur_ok = doa4::rb::CanRollbackToRpoCut(cur_cut);
-        const bool old_ok = (old_cut >= cur_cut) || doa4::rb::CanRollbackToRpoCut(old_cut);
-        allow_predict = cur_ok && old_ok;
+        allow_predict = doa4::rb::CanRollbackToRpoCuts(cur_cut, old_cut);
         if (!allow_predict) {
           std::lock_guard<std::mutex> lk(s.mu);
           ++s.no_pred_cut;

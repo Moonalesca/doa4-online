@@ -58,6 +58,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "../doa4_easy_leaderboard.h"
 #include "../doa4_intro_skip.h"
 #include "../doa4_sdk.h"
 #include "../doa4_ta_tag_all.h"
@@ -825,25 +826,31 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
           rep.code = kNotEnoughMemory;
           rep.why = "no system heap block";
         } else {
+          const bool is_easy_view = (rep.views->size() == 1 && doa4::easy_lb::IsEasyView((*rep.views)[0].id));
+          const uint64_t own_xuid = rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index);
           stats::ReadRecord read;
-          if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
-            read = OnlineReadRecord();                      // wiring, compiled by t16a, run first by Task 18 (R130)
-          } else if (store) {
-            read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
-              AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
-              return store->ReadStats(id, view, miss);
-            };
+          if (!is_easy_view) {
+            if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
+              read = OnlineReadRecord();                      // wiring, compiled by t16a, run first by Task 18 (R130)
+            } else if (store) {
+              read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+                AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
+                return store->ReadStats(id, view, miss);
+              };
+            }
           }
           // R130 (CARRY R84): the own row's id is the start's xuid under online, as OwnXuid at the storage path does
-          const uint64_t row =
-              stats_enum::RowId(r, rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index));  // wiring
+          const uint64_t row = stats_enum::RowId(r, own_xuid);  // wiring
           const stats::Shape shape = stats_enum::ShapeFor(s.answers);
           // Task 16b (R151): under online, this create's board page from the cache (rpo_live.h BoardFor: memory only,
           // one rpo.log line); a page -> rp_enum BuildPageResults over rpo_stats GuestRows, none -> the own-row page
-          // as before. Wiring, compiled by t16d, run first by Task 18.
+          // as before. Easy views are served 100% locally via doa4::easy_lb::BuildBoardPage with zero online traffic.
           std::optional<rpo::wire::BoardPage> page;                                                 // wiring (t16d)
-          if (g_online.load(std::memory_order_relaxed)) {                                           // wiring (t16d)
-            page = rpo::live::BoardFor(r.type, r.pivot, r.rows, *rep.views);                       // wiring (t16d)
+          if (is_easy_view) {
+            page = doa4::easy_lb::BuildBoardPage((*rep.views)[0].id, r.type, r.pivot, r.rows, own_xuid,
+                                                 !doa4::ta_tag_all::InWorldRanking());
+          } else if (g_online.load(std::memory_order_relaxed)) {                                    // wiring (t16d)
+            page = rpo::live::BoardFor(r.type, r.pivot, r.rows, *rep.views);                        // wiring (t16d)
           }
           uint32_t skipped = 0;                                                                     // wiring (t16d)
           const rpo::stats::GuestPage guest = page ? rpo::stats::GuestRows(*page, &skipped)        // wiring (t16d)
@@ -859,9 +866,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
           } else {
             // the line's texts first: nothing that can throw runs once the block is kept
             std::string stored_text =                                                          // wiring (t16d)
-                page ? " from_board=" + std::to_string(page->rows.size()) + " rows, " +           // wiring (t16d)
-                           std::to_string(skipped) + " props skipped"                             // wiring (t16d)
-                     : stats::DescribeStored(hits, none_why, misses);
+                page ? (is_easy_view ? " from_local_easy=" : " from_board=") + std::to_string(page->rows.size()) +
+                           " rows, " + std::to_string(skipped) + " props skipped"
+                     : stats::DescribeStored(hits, is_easy_view ? "local easy: empty" : none_why, misses);
             std::string cut_text = stats::DescribeCut(reply);
             std::vector<uint8_t> item_bytes = reply.bytes;
             if (remap_ta_tag_all) {
@@ -914,7 +921,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->guest_view_ids = guest_view_ids;
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
-                hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
+                hold->ready = is_easy_view || !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
                 // World-aggregate views 0x12-0x15 (Popularity / Strength) are fetched from the server like other
                 // boards; an older server returning an empty page falls back to FailKind::kNoWorld in Decide.
                 hold->no_world = false;
@@ -1161,16 +1168,37 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
         code = stats::kInvalidArg;
         why = "result buffer not writable";
       } else {
-        // Task 11: the store's rows (it is called here with neither State lock held, R92)
-        stats::ReadRecord read;
+        // Task 11: the store's rows (it is called here with neither State lock held, R92).
+        // Easy Mode views are served strictly locally via doa4::easy_lb::ReadForStatsRead (threshold check when
+        // columns are empty, #1 personal best when columns are requested).
+        std::vector<uint32_t> easy_threshold_views;
+        for (const stats::View& v : views) {
+          if (doa4::easy_lb::IsEasyView(v.id) && v.columns.empty()) {
+            easy_threshold_views.push_back(v.id);
+          }
+        }
+        const uint64_t own_xuid = rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index);
+        stats::ReadRecord inner_read;
         if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
-          read = OnlineReadRecord(true);  // wiring (t16a, item 10(b)); R298: a made-up own 0x0D row when none came
+          inner_read = OnlineReadRecord(true);  // wiring (t16a, item 10(b)); R298: a made-up own 0x0D row when none came
         } else if (store) {
-          read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+          inner_read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
             AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
             return store->ReadStats(id, view, miss);
           };
         }
+        stats::ReadRecord read = [inner_read = std::move(inner_read), own_xuid,
+                                  easy_threshold_views = std::move(easy_threshold_views)](
+                                     uint64_t id, uint32_t view, meet::StatsMiss* miss) -> std::optional<meet::Record> {
+          if (doa4::easy_lb::IsEasyView(view)) {
+            if (miss) *miss = meet::StatsMiss::kNone;
+            if (id != own_xuid) return std::nullopt;
+            const bool threshold_check =
+                std::find(easy_threshold_views.begin(), easy_threshold_views.end(), view) != easy_threshold_views.end();
+            return doa4::easy_lb::ReadForStatsRead(view, threshold_check);
+          }
+          return inner_read ? inner_read(id, view, miss) : std::optional<meet::Record>{};
+        };
         stats::StoreOutcome outcome = stats::StoreOutcome::kAnswer;
         stats::Reply reply =
             stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses, &outcome));
@@ -1284,6 +1312,16 @@ uint32_t StatsWrite(uint32_t buffer) {
           meet::Record record = stats::ViewRecord(properties);
           if (std::string not_stored = stats::NotStoredWhy(r.xuid, record); !not_stored.empty()) {
             result = {stats::StoreResult::Kind::kNotAttempted, std::move(not_stored)};
+          } else if (doa4::easy_lb::IsEasyView(v.id)) {
+            // Issue #80: record Easy Mode runs strictly locally; never upload to d4ro or the online meeting store.
+            std::string tag = online ? rpo::live::Name() : St().name;
+            if (tag.empty()) {
+              tag = doa4::ta_tag_all::EffectiveLocalPlayerName(doa4::ta_tag_all::GetLocalPlayerName());
+            }
+            uint32_t local_rank = 0;
+            const bool kept = doa4::easy_lb::RecordRun(v.id, tag, record, &local_rank);
+            result = kept ? stats::StoreResult{stats::StoreResult::Kind::kStored, {}, false}
+                          : stats::StoreResult{stats::StoreResult::Kind::kNotAttempted, "local easy: outside top 100"};
           } else if (online) {  // wiring, compiled by t16a, run first by Task 18
             online_views.emplace_back(v.id, std::move(record));  // wiring, compiled by t16a, run first by Task 18
             view_lines.push_back({v, std::move(properties), {}, {}, true});

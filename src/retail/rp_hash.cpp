@@ -321,6 +321,7 @@ void Writer::OnSessionFrame(uint32_t session_frame, Memory& memory) {
 
 void Writer::FlushBetween() {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (sink_) sink_->FileFlush();
   if (!Between() || between_unflushed_ == 0) return;  // the record off, or nothing held since the last flush
   sink_->BetweenFlush();
   between_unflushed_ = 0;
@@ -436,9 +437,18 @@ std::filesystem::path FileFor(const Switch& s, const std::string& np_dir, const 
 }
 
 FileSink::~FileSink() {
+  FileFlush();
   if (file_) std::fclose(file_);
   BetweenFlush();  // the held between lines (fewer than 60, none of them a last line)
   if (between_) std::fclose(between_);
+}
+
+void FileSink::FileFlush() {
+  if (!file_ || file_held_.empty()) return;
+  std::fwrite(file_held_.data(), 1, file_held_.size(), file_);
+  std::fflush(file_);
+  file_held_.clear();
+  file_held_lines_ = 0;
 }
 
 void FileSink::FileLine(std::string_view line) {
@@ -490,9 +500,25 @@ void FileSink::FileLine(std::string_view line) {
       return;
     }
   }
-  // One fwrite of the whole line into the empty buffer, then one flush: the line reaches the file whole in one write.
-  std::fwrite(line.data(), 1, line.size(), file_);
-  std::fflush(file_);
+  if (line.empty()) return;
+  // Harness runs (DOA4_NP_DIR set) tail rp_fight_hash.txt live line-by-line: keep immediate single-line flush.
+  if (!np_dir_.empty()) {
+    std::fwrite(line.data(), 1, line.size(), file_);
+    std::fflush(file_);
+    return;
+  }
+  // Real online play (<user_data>/online/rp_fight_hash.txt): buffer steady-state 60 Hz `h ` lines in memory and flush
+  // every ~1 s (kOnlineHashFlushLines / kOnlineHashFlushBytes), while flushing headers, the first `h ` line of each
+  // match, round `end`, and `match-end` lines immediately. Avoids ~60 synchronous main-thread fflush() calls/sec.
+  const bool is_h = line.size() >= 2 && line[0] == 'h' && line[1] == ' ';
+  const bool is_match_end = line.rfind("match-end ", 0) == 0;
+  if (is_match_end) first_h_flushed_ = false;
+  file_held_.append(line.data(), line.size());
+  ++file_held_lines_;
+  const bool flush_now = !is_h || !first_h_flushed_ || file_held_lines_ >= kOnlineHashFlushLines ||
+                         file_held_.size() >= kOnlineHashFlushBytes;
+  if (is_h && !first_h_flushed_) first_h_flushed_ = true;
+  if (flush_now) FileFlush();
 }
 
 void FileSink::GameLog(std::string_view text) {

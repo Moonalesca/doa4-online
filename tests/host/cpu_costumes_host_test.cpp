@@ -374,6 +374,119 @@ void TestStoryAndStoryTimeAttackIncludingAlphaColours() {
   CHECK(fg.Read(cc::kStoryBoutsAddr + 1 * 20 + 12) == 0xCC);
 }
 
+void TestDoax2CapForLisaKokoroChristie() {
+  namespace cc = doa4::cpu_costumes;
+  FakeGuest fg;
+  // Lisa (15): 5 DOA4 (models 0..4) + 13 DOAX2 (models 5..17), each 1 variant.
+  std::vector<std::vector<uint8_t>> lisa_cos;
+  for (uint8_t m = 0; m < 18; ++m) lisa_cos.push_back({m});
+  fg.SetCharCostumes(15, lisa_cos);
+  auto is_doax2 = [](uint8_t ch, uint8_t cos) -> bool { return ch == 15 && cos >= 5; };
+
+  const uint32_t total_w = 10u * 5u * 13u;
+  uint32_t doax2_hits = 0u;
+  for (uint32_t r = 0u; r < total_w; ++r) {
+    uint32_t step = 0u;
+    const auto m = cc::PickModel(
+        fg.Bytes(), 15, {}, nullptr, [&]() -> uint32_t { return step++ == 0u ? r : 0u; }, is_doax2);
+    CHECK(m.has_value() && *m < 18u);
+    if (*m >= 5u) ++doax2_hits;
+  }
+  CHECK(doax2_hits * 10u == total_w * 3u);
+}
+
+void TestSurvivalSinglePreloadedModelReuse() {
+  namespace cc = doa4::cpu_costumes;
+  FakeGuest fg;
+  fg.SetCharCostumes(5, {{0}, {1}, {2}, {3}, {4}});
+  fg.SetCharCostumes(9, {{0}, {1}, {2}, {3}});
+
+  // Survival Single, P1 on side 0 (char 5 model 0) -> opponent side is 1.
+  fg.Write(cc::kTagFlagAddr, 0);
+  fg.Write(cc::kPlayersAddr, 1);
+  fg.Write(cc::kSinglePlayerRecAddr + 1, 5);
+  fg.Write(cc::kSinglePlayerRecAddr + 2, 0);
+
+  auto set_standby = [&](uint32_t opp_side, uint8_t ch, uint8_t model, uint8_t load_slot) {
+    const uint32_t entry = cc::kTeamTableAddr + opp_side * cc::kTeamSideStride + cc::kTeamStandbyOffset;
+    fg.Write(entry + 0, ch);
+    fg.Write(entry + 1, model);
+    fg.Write(entry + 2, 0);
+    fg.Write(entry + 3, load_slot);
+  };
+  auto set_load_slot = [&](uint32_t slot, uint8_t status, uint8_t req_ch, uint8_t req_m, uint8_t loaded_ch,
+                           uint8_t loaded_m) {
+    const uint32_t addr = cc::kLoadSlotsAddr + slot * cc::kLoadSlotStride;
+    fg.Write(addr + 0, status);
+    fg.Write(addr + 3, req_ch);
+    fg.Write(addr + 4, req_m);
+    fg.Write(addr + 5, loaded_ch);
+    fg.Write(addr + 6, loaded_m);
+  };
+
+  // Case 1: Preloaded opponent (char 9, model 3) finished loading (status == 0xFF) in load slot 2.
+  set_standby(1u, 9, 3, 2);
+  set_load_slot(2u, 0xFF, 0xFF, 0xFF, 9, 3);
+  uint32_t draws = 0;
+  auto counting_draw = [&]() -> uint32_t {
+    ++draws;
+    return 0u;  // Would otherwise always pick model 0.
+  };
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 9, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 3);
+  CHECK(draws == 0);
+
+  // Case 2: Preloaded opponent still actively loading (status != 0xFF, matches pending +3/+4).
+  set_load_slot(2u, 1u, 9, 3, 0xFF, 0xFF);
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 9, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 3);
+  CHECK(draws == 0);
+
+  // Case 3: reuse_preloaded == false (e.g. sub_823F4B08 background preload) must ignore standby and roll fresh.
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 9, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/false) == 0);
+  CHECK(draws > 0);
+
+  // Case 4: Load slot status != 0xFF with mismatched pending model must NOT fall through to loaded +5/+6
+  // (matches retail sub_823FE9D0 semantics).
+  set_load_slot(2u, 1u, 9, 1, 9, 3);
+  draws = 0;
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 9, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 0);
+  CHECK(draws > 0);
+
+  // Case 5: P1 on side 1 (kPlayersAddr == 0) -> opponent side is 0.
+  fg.Write(cc::kPlayersAddr, 0);
+  set_standby(0u, 5, 4, 1);
+  set_load_slot(1u, 0xFF, 0xFF, 0xFF, 5, 4);
+  draws = 0;
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 5, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 4);
+  CHECK(draws == 0);
+
+  // Case 6: Guard marks standby model unselectable -> falls back to rolling a selectable model.
+  doa4::costumes::GuardState guard{};
+  guard.empty_slot[5].insert(4);
+  draws = 0;
+  const uint8_t guarded =
+      cc::RandomizeSurvivalPick(fg.Bytes(), 5, 0, &guard, counting_draw, nullptr, /*reuse_preloaded=*/true);
+  CHECK(guarded != 4 && guarded != 0);
+  CHECK(draws > 0);
+
+  // Case 7: Survival Tag (kTagFlagAddr != 0) never uses Single Survival standby reuse.
+  fg.Write(cc::kTagFlagAddr, 1);
+  draws = 0;
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 5, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) != 4);
+  CHECK(draws > 0);
+
+  // Case 8: Mismatched standby char or out-of-range load slot falls back to rolling fresh.
+  fg.Write(cc::kTagFlagAddr, 0);
+  set_standby(0u, 9, 3, 1);  // char 9 in standby, but asking for char 5
+  draws = 0;
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 5, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 1);
+  CHECK(draws > 0);
+
+  set_standby(0u, 5, 4, 4);  // load slot 4 is out of range (only 0..3 exist)
+  draws = 0;
+  CHECK(cc::RandomizeSurvivalPick(fg.Bytes(), 5, 0, nullptr, counting_draw, nullptr, /*reuse_preloaded=*/true) == 1);
+  CHECK(draws > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +496,8 @@ int main() {
   TestSurvivalSingleAndTag();
   TestTimeAttackSingleAndTag();
   TestStoryAndStoryTimeAttackIncludingAlphaColours();
+  TestDoax2CapForLisaKokoroChristie();
+  TestSurvivalSinglePreloadedModelReuse();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

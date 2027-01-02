@@ -21,6 +21,7 @@ struct Content {
   std::string fps;                 // the F7 line, alone in the top right corner box; "" = none
   std::string match_box;           // the match box's text (match-box plan Task 2); "" = not drawn
   std::string notice;              // the start-up "Update available: <a.b.c>" (Task 15), under PRESS START; "" = none
+  std::string import_notice;       // the start-up "Re-import available: ..." under PRESS START; "" = none
   // DOA ONLINE post-match ready-up HUD (rpo_ready.h HudMode: 0=none, 1=wait, 2=ready, 3=backing_out, 4=leader_wait).
   uint8_t ready_mode = 0;
   std::string ready_peer;

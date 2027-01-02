@@ -28,7 +28,7 @@ void FreeCamOverlayDialog::OnDraw(ImGuiIO& io) {
 
   const freecam::HudView view = freecam::BuildHudView(
       snap.last_device, pad, keys, toggle_key, photo_key, snap.paused, snap.speed,
-      snap.fov_deg, snap.roll_deg, snap.game_hud_hidden);
+      snap.fov_deg, snap.roll_deg, snap.game_hud_hidden, snap.time_controls_allowed);
 
   constexpr ImGuiWindowFlags kFlags =
       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |

@@ -337,6 +337,7 @@ struct Rig {
   // Match-wait Task 4: set before Up (empty = the carrier's defaults: K 4, no simulator)
   std::function<int()> repeats;
   std::function<void(uint32_t, std::span<const uint8_t>)> on_rb_cap;
+  std::function<void(uint32_t, std::span<const uint8_t>)> on_rb_sug;
   std::function<bool(uint32_t, uint64_t)> owns_sender;
   std::string sim;
   // Task 24b: the direct tests pass allow_private (loopback members usable), block_direct, their own number and a log
@@ -353,6 +354,7 @@ struct Rig {
     c.block_direct = block_direct;
     c.repeats = repeats;
     c.on_rb_cap = on_rb_cap;
+    c.on_rb_sug = on_rb_sug;
     c.owns_sender = owns_sender;
     c.sim = sim;
     c.now_ms = [this] {
@@ -3928,6 +3930,57 @@ void PreJoinProbeGroup() {
   }
 }
 
+void RbSuggestionInterceptAndPeerPath() {
+  Rig r;
+  Fake peer;
+  std::mutex sug_mu;
+  std::vector<std::pair<uint32_t, Bytes>> got_sug;
+  r.on_rb_sug = [&](uint32_t from, std::span<const uint8_t> payload) {
+    std::lock_guard<std::mutex> l(sug_mu);
+    got_sug.emplace_back(from, Bytes(payload.begin(), payload.end()));
+  };
+  CHECK(peer.u.Open() && r.Up(true));
+  CHECK(!r.car.PeerPath(kMwFrom).has_value());
+
+  const wire::Token tok = Tok(0xB5);
+  const uint32_t t0 = 500000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {kMwFrom, peer.u.Ep()}}));
+  CHECK(!r.car.PeerPath(99u).has_value());
+  CHECK(r.car.PeerPath(kMwFrom) == Path::kRelay);
+
+  // Feed an 18-byte 0xFFB5 suggestion packet from kMwFrom.
+  const Bytes sug = {0xFFu, 0xB5u, 0x53u, 1u, 0x11u, 0x22u, 0x33u, 0x44u, 0u, 0u, 0u, 5u, 0x00u, 0x00u, 0x10u, 0x00u,
+                     1u,    0u};
+  CHECK(sug.size() == 18u);
+  const CarrierCounters before = r.car.counters();
+  r.To(RelayB(tok, kMwFrom, kMe, 0, sug));
+  CHECK(W([&] {
+    std::lock_guard<std::mutex> l(sug_mu);
+    return got_sug.size() == 1;
+  }));
+  {
+    std::lock_guard<std::mutex> l(sug_mu);
+    CHECK(got_sug.size() == 1 && got_sug[0].first == kMwFrom && got_sug[0].second == sug);
+  }
+  CHECK(GameDrain(r).empty());
+  const CarrierCounters after = r.car.counters();
+  CHECK(after.delivered == before.delivered && after.DroppedTotal() == before.DroppedTotal());
+
+  // Send 0xFFB5 via SendFromGame between In(1) and In(2): sug leaves plain, In(2) bundles only {In(1)}.
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(SendWire(r, kMwFrom, sug) == sug);
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+
+  // Switch peer 2 (kMwFrom) to Path::kDirect via 3 direct probe answers.
+  CHECK(ToDirect(r, peer, tok, 2u, t0));
+  CHECK(r.car.PeerPath(2u) == Path::kDirect);
+
+  r.car.ClearRoom();
+  CHECK(!r.car.PeerPath(2u).has_value());
+  r.car.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -4260,6 +4313,7 @@ int main() {
     g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "send both paths"});
   }
   PreJoinProbeGroup();
+  RbSuggestionInterceptAndPeerPath();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

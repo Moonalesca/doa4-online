@@ -20,4 +20,8 @@ void OnFrameTop(uint8_t* base, uint32_t now_ms);
 // (0x8357B5C0) from kMainMt and netmatch_frame and updates per-match counters; in retail-only rooms writes nothing.
 void OnFightMainMtReseeded(uint8_t* base);
 
+// Consumes a pending spectator stream discontinuity (armed by sub_824395E0 on retail +4/+5 cursor jumps before the
+// next frame's sub_824F4498). Used by unlocked 120/240 FPS so spectators never extrapolate across a chunk jump.
+bool TakeSpectatorDiscontinuity();
+
 }  // namespace doa4::rpo::match

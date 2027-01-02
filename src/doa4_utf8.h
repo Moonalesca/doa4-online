@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -15,6 +17,16 @@ namespace doa4 {
 inline std::string Utf8(const std::filesystem::path& path) {
   const std::u8string text = path.u8string();
   return std::string(text.begin(), text.end());
+}
+
+// Utf8 of a name read from the player's disk. Windows allows names that are no
+// valid text (half of a surrogate pair), and Utf8 throws for those.
+inline std::optional<std::string> TryUtf8(const std::filesystem::path& path) {
+  try {
+    return Utf8(path);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
 }
 
 // Utf8 with forward slashes (the generic form; Windows accepts both).

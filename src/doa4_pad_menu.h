@@ -29,10 +29,11 @@ constexpr int kStickThreshold = 16384;
 // One per pad slot. Step is called once per poll.
 class GuideWatch {
  public:
-  // true on a press edge seen with focus; a press that began without focus is spent (no toggle until released).
-  // A release re-arms, with focus or without. The first Step counts as following a "down": a Guide held when the
-  // watch is made (at start-up, at plug-in) never toggles until it has been released.
-  bool Step(bool guide_down, bool has_focus);
+  // true on a press edge seen with focus while enabled; a press that began without focus is spent (no toggle until
+  // released). When enabled is false, ignores presses and disarms so re-enabling while held never toggles until
+  // released and pressed again. A release re-arms, with focus or without. The first Step counts as following a "down":
+  // a Guide held when the watch is made (at start-up, at plug-in) never toggles until it has been released.
+  bool Step(bool guide_down, bool has_focus, bool enabled = true);
 
  private:
   bool armed_ = false;  // the next down Step is a fresh press; false at the start (HK42)

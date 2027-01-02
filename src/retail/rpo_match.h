@@ -765,12 +765,19 @@ struct SpectatorRingView {
 // when no future slot is filled (preserving retail's stall_frames > 60 end-of-stream timeout).
 bool RecoverSpectatorRing(SpectatorRingView* ring);
 
+// True when sub_824395E0 mutated the active spectator playback cursor (retail +4 forced mid-chunk skip, +5 ring wipe,
+// or rewind) while remaining in state 5 on the same stream_key. Normal packet insertion leaves cur_chunk and sub_frame
+// untouched. Used to arm a next-frame scene discontinuity for unlocked 120/240 FPS before frame F renders.
+bool SpectatorPacketJumped(uint32_t state_before, uint32_t key_before, uint32_t chunk_before, uint32_t sub_before,
+                           uint32_t state_after, uint32_t key_after, uint32_t chunk_after, uint32_t sub_after);
+
 // Tracks the highest chunk sequence that has actively played for the current spectator stream so sub_824395E0
 // cannot rewind playback backward onto an already-played or skipped chunk when a late duplicate arrives.
+// Also tracks the last played chunk so ObserveStep returns true on any non-consecutive chunk jump.
 class SpectatorPlayTracker {
  public:
   void Reset();
-  void ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
+  bool ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
   bool ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state,
                             uint32_t pkt_kind, uint32_t pkt_key, uint32_t pkt_seq) const;
 
@@ -779,6 +786,7 @@ class SpectatorPlayTracker {
   bool has_played_ = false;
   uint32_t stream_key_ = 0;
   uint32_t max_played_ = 0;
+  uint32_t last_chunk_ = 0;
 };
 
 // 7. Online lobby leave / host-migration stall fixes (sub_8242CCD0, sub_8242D1B0, sub_82447020):
@@ -911,5 +919,62 @@ bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay);
 // Non-blocking drain of already-arrived inputs sitting in the carrier ring before the match step runs:
 // safe in both fight and select scenes whenever cap_ms > 0 and end_armed == 0 (never blocks).
 bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms);
+
+// 11. Mid-match join-queue phase-query retry (sub_824AE640 / sub_8243C6E0):
+//     When a follower joins the room participant queue (page->localInRoster 0 -> 1), retail
+//     ui_RoomLobbyPerFrameStep (sub_824AE640) stops the Lobby TV and sends ONE unacked, unretried
+//     type-8 sub-kind 0x03 phase query to participants[0] (expecting a single unretried sub-kind
+//     0x02 reply carrying g_net_RoomPhase). If either UDP datagram is dropped, g_net_RoomPhase and
+//     g_net_RoomPrevPhase stay 1 and the player remains stuck in the avatar lobby instead of
+//     transitioning to fullscreen spectate (or char select / match start).
+//     Retrying sub-kind 0x03 every kPhaseQueryRetryMs while still waiting in the avatar lobby
+//     recovers unilaterally even against unpatched room leaders (each 0x03 elicits a fresh 0x02
+//     carrying the leader's current phase, avoiding any stale-phase overwrite).
+inline constexpr uint64_t kPhaseQueryRetryMs = 500u;
+inline constexpr uint32_t kPhaseQueryMaxRetries = 40u;  // 20s ceiling matching DOA4's peer timeout
+
+class RoomPhaseQueryRetry {
+ public:
+  enum class Act : uint8_t { kNone = 0, kRetry = 1, kGaveUp = 2 };
+
+  void Reset();
+
+  // Called before __imp__sub_824AE640. Returns kRetry when the hook should clear page->localInRoster
+  // for this call so retail executes its native type-8 sub-kind 0x03 send path again.
+  Act ShouldRetryBeforeStep(uint64_t now_ms, bool menu_transition, bool in_roster, bool leaving,
+                            uint32_t room_phase, uint32_t room_prev_phase, uint64_t local_xuid,
+                            uint64_t leader_xuid);
+
+  // Called after __imp__sub_824AE640. Arms when localInRoster just flipped 0 -> 1 without an
+  // immediate phase change, and disarms if the player left the roster, started leaving, became
+  // leader, transitioned phase, or started a menu transition.
+  void ObserveAfterStep(uint64_t now_ms, bool menu_transition, bool prev_in_roster, bool after_in_roster,
+                        bool leaving, uint32_t room_phase, uint32_t room_prev_phase, uint64_t local_xuid,
+                        uint64_t leader_xuid);
+
+  // Called from sub_8243C6E0 when a type-8 sub-kind 0x02 reply arrives from the room leader.
+  // Returns the number of retries performed if this reply resolved an active wait (0 if zero-loss).
+  std::optional<uint32_t> OnPhaseReply(uint64_t sender_xuid, uint64_t expected_leader_xuid);
+
+  bool waiting() const { return waiting_; }
+  uint32_t retries() const { return retries_; }
+
+ private:
+  static bool Eligible(bool menu_transition, bool in_roster, bool leaving, uint32_t room_phase,
+                       uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid);
+
+  bool waiting_ = false;
+  uint64_t last_send_ms_ = 0;
+  uint32_t retries_ = 0;
+};
+
+// 12. Retail DOA ONLINE -1 frame input bubble fix (sub_8242F558 -> sub_824060A8):
+//     Re-running sub_824060A8 immediately after sub_8242F558 applies each lockstep tick's virtual-pad inputs
+//     1 frame earlier in active fight scenes (scene_state == 4). Both peers must agree on this timing: PC <-> PC
+//     rooms enable it, while crossplay rooms against stock Xbox 360 consoles must disable it so both sides apply
+//     every fight input on the exact same lockstep tick.
+inline bool ShouldRemoveInputBubble(bool in_room, bool crossplay, uint8_t scene_state) {
+  return in_room && !crossplay && scene_state == 4u;
+}
 
 }  // namespace doa4::rpo::match

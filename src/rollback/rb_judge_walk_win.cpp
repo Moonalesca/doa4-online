@@ -30,7 +30,12 @@
 #else
 #include <cerrno>
 #include <cstdio>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#else
 #include <sys/uio.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -73,6 +78,21 @@ struct PosixRegion {
 };
 
 bool QueryRegion(uintptr_t addr, PosixRegion* out) {
+#if defined(__APPLE__)
+  mach_vm_address_t start = addr;
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info{};
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  const auto task = mach_task_self();
+  const auto result = mach_vm_region(task, &start, &size, VM_REGION_BASIC_INFO_64,
+                                     reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+  if (object != MACH_PORT_NULL) mach_port_deallocate(task, object);
+  if (result != KERN_SUCCESS || start > addr || addr - start >= size) return false;
+  *out = {start, start + size, bool(info.protection & VM_PROT_READ),
+          bool(info.protection & VM_PROT_WRITE)};
+  return true;
+#else
   FILE* f = std::fopen("/proc/self/maps", "r");
   if (f == nullptr) return false;
   char line[512];
@@ -93,6 +113,7 @@ bool QueryRegion(uintptr_t addr, PosixRegion* out) {
   }
   std::fclose(f);
   return found;
+#endif
 }
 #endif
 
@@ -130,13 +151,19 @@ bool PageCommitted(const uint8_t* p) {
   MEMORY_BASIC_INFORMATION info{};
   if (VirtualQuery(p, &info, sizeof info) == 0) return false;
   return Readable(info);
+#elif defined(__APPLE__)
+  PosixRegion region{};
+  return QueryRegion(reinterpret_cast<uintptr_t>(p), &region) && region.readable;
 #else
   uint8_t byte = 0;
   struct iovec local{&byte, 1};
   struct iovec remote{const_cast<uint8_t*>(p), 1};
-  const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  ssize_t got = 0;
+  do {
+    got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  } while (got < 0 && errno == EINTR);
   if (got == 1) return true;
-  if (got < 0 && errno == EPERM) {
+  if (got < 0 && (errno == EPERM || errno == ENOSYS)) {
     PosixRegion r{};
     return QueryRegion(reinterpret_cast<uintptr_t>(p), &r) && r.readable;
   }
@@ -187,25 +214,21 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
   return queries;
 }
 
-bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow) {
+bool RangesCommitted(uint8_t* (*page_ptr)(uint32_t), const CommittedRange* ranges, size_t count, uint32_t* slow) {
   uint32_t queries = 0;
   if (slow != nullptr) *slow = 0;
-  const uint64_t end = uint64_t(address) + n;
-  if (n == 0 || end > 0x100000000ull) return false;
+  if (count == 0) return true;
+  if (ranges == nullptr) return false;
 #if defined(_WIN32)
-  constexpr size_t kBatch = 32;
+  constexpr size_t kBatch = 64;
+  PSAPI_WORKING_SET_EX_INFORMATION pages[kBatch];
+  size_t batch = 0;
   uintptr_t lo = 0, hi = 0;  // the last region VirtualQuery answered readable
-  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end;) {
-    PSAPI_WORKING_SET_EX_INFORMATION pages[kBatch];
-    size_t count = 0;
-    for (; count < kBatch && at < end; at += kPageBytes, ++count) {
-      uint8_t* const p = page_ptr(uint32_t(at));
-      if (p == nullptr) return false;
-      pages[count].VirtualAddress = p;
-      pages[count].VirtualAttributes.Flags = 0;
-    }
-    const bool answered = K32QueryWorkingSetEx(GetCurrentProcess(), pages, DWORD(count * sizeof pages[0])) != 0;
-    for (size_t i = 0; i < count; ++i) {
+  const HANDLE proc = GetCurrentProcess();
+  auto flush = [&]() -> bool {
+    if (batch == 0) return true;
+    const bool answered = K32QueryWorkingSetEx(proc, pages, DWORD(batch * sizeof pages[0])) != 0;
+    for (size_t i = 0; i < batch; ++i) {
       if (answered && pages[i].VirtualAttributes.Valid) continue;
       const uintptr_t p = reinterpret_cast<uintptr_t>(pages[i].VirtualAddress);
       if (p >= lo && p < hi) continue;
@@ -216,14 +239,95 @@ bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n
       lo = reinterpret_cast<uintptr_t>(info.BaseAddress);
       hi = lo + info.RegionSize;
     }
+    batch = 0;
+    return true;
+  };
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      uint8_t* const p = page_ptr(uint32_t(at));
+      if (p == nullptr) return false;
+      pages[batch].VirtualAddress = p;
+      pages[batch].VirtualAttributes.Flags = 0;
+      if (++batch == kBatch && !flush()) return false;
+    }
   }
+  return flush();
+#elif defined(__linux__)
+  constexpr size_t kBatch = 64;
+  uint8_t sink[kBatch];
+  struct iovec remote[kBatch];
+  size_t batch = 0;
+  const pid_t pid = getpid();
+  bool use_maps = false;
+  uintptr_t lo = 0, hi = 0;  // the last /proc/self/maps region answered readable
+  auto flush = [&]() -> bool {
+    if (batch == 0) return true;
+    if (!use_maps) {
+      struct iovec local{sink, batch};
+      ssize_t got = 0;
+      do {
+        got = process_vm_readv(pid, &local, 1, remote, batch, 0);
+      } while (got < 0 && errno == EINTR);
+      if (got == static_cast<ssize_t>(batch)) {
+        batch = 0;
+        return true;
+      }
+      if (got >= 0 || (errno != EPERM && errno != ENOSYS)) {
+        return false;
+      }
+      use_maps = true;
+    }
+    for (size_t i = 0; i < batch; ++i) {
+      const uintptr_t p = reinterpret_cast<uintptr_t>(remote[i].iov_base);
+      if (p >= lo && p < hi) continue;
+      PosixRegion reg{};
+      ++queries;
+      if (slow != nullptr) *slow = queries;
+      if (!QueryRegion(p, &reg) || !reg.readable) return false;
+      lo = reg.start;
+      hi = reg.end;
+    }
+    batch = 0;
+    return true;
+  };
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      uint8_t* const p = page_ptr(uint32_t(at));
+      if (p == nullptr) return false;
+      bool dup = false;
+      for (size_t i = batch; i-- > 0;) {
+        if (remote[i].iov_base == p) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      remote[batch].iov_base = p;
+      remote[batch].iov_len = 1;
+      if (++batch == kBatch && !flush()) return false;
+    }
+  }
+  return flush();
 #else
   (void)queries;
-  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
-    if (!PageCommitted(page_ptr(uint32_t(at)))) return false;
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      if (!PageCommitted(page_ptr(uint32_t(at)))) return false;
+    }
   }
-#endif
   return true;
+#endif
+}
+
+bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow) {
+  const CommittedRange r{address, n};
+  return RangesCommitted(page_ptr, &r, 1, slow);
 }
 
 uint32_t CommitRunOver(uint8_t* (*page_ptr)(uint32_t), uint32_t key, uint32_t end, bool* committed) {
@@ -259,6 +363,12 @@ bool GuardedCopy(uint8_t* dst, const uint8_t* src, size_t n) {
     return false;
   }
   return true;
+#elif defined(__APPLE__)
+  if (!n) return true;
+  mach_vm_size_t copied = 0;
+  return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(src),
+                                n, reinterpret_cast<mach_vm_address_t>(dst), &copied) == KERN_SUCCESS &&
+         copied == n;
 #else
   if (n == 0) return true;
   struct iovec local{dst, n};

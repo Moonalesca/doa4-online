@@ -96,10 +96,18 @@ Snapshot ComputeFightConnSlots(const FrameInput& in);
 // Thread-safe fight HUD snapshot published by rpo_fight_conn_hud_hooks.cpp and polled by NetOverlay.
 // - Publish() updates visible slots immediately and debounces hidden slots for kHideDebounceFrames consecutive
 //   misses so transient in-fight glitches never blink the icons.
+// - NoteLiveNameplatesDrawn() marks that DOA4's live (non-discarded) gamertag drawer actually rendered visible
+//   nameplates during the current frame.
+// - OnLiveFrameTop() runs at the start of each live main-loop frame: clears immediately when ineligible, refreshes
+//   the timestamp via Touch() if the previous live frame drew gamertags, or publishes an empty snapshot if the
+//   previous live frame completed without drawing gamertags (so icons never stick on victory/outro scenes).
 // - Touch() refreshes the timestamp without mutating slots (used on rollback discard ticks and active fight frames).
-// - Clear() hides all slots immediately (used when leaving kSceneFight, opening the online pause menu, or offline).
+// - Clear() hides all slots immediately (used when leaving kSceneFight, opening the online pause menu, offline, or
+//   when DOA4's fight HUD pass sub_823C6078 exits without drawing lifebars/gamertags).
 // - Entries older than kHudStaleMs expire automatically to an empty Snapshot{}.
 void Publish(const Snapshot& snap, uint64_t now_ms);
+void NoteLiveNameplatesDrawn();
+void OnLiveFrameTop(bool hud_eligible, uint64_t now_ms);
 void Touch(uint64_t now_ms);
 Snapshot Published(uint64_t now_ms);
 void Clear();

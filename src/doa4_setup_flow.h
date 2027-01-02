@@ -122,7 +122,7 @@ struct TestScript {
 };
 TestScript ParseTestScript(const char* value);
 // The DOA2U offer's scripted press, as SetupDialog::FinishDoa2uOffer(skip) takes it: nullopt = no doa2u= step (the offer
-// waits); false = "Import the DOA2U costumes again"; true = "Start without DOA2U costumes".
+// waits); false = "Import the DOA2U costumes and stages again"; true = "Start without importing".
 std::optional<bool> Doa2uOfferPress(const TestScript& script);
 // The DOA3 offer's scripted press, as SetupDialog::FinishDoa3Offer(skip) takes it: nullopt = no doa3= step (the offer
 // waits); false = "Import the DOA3 costumes again"; true = "Start without DOA3 costumes".

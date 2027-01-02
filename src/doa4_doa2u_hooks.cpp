@@ -28,6 +28,11 @@
 // doa4_doa2u_preview_lookup_args below, called by the one hook in doa4_suits_hooks.cpp. The fix 2b swap lock is also
 // held around the copy in sub_82338668's wrapper.
 
+#if defined(__APPLE__)
+#include <atomic>
+#include <cstdlib>
+#include <rex/logging/log_category.h>
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
@@ -332,6 +337,25 @@ REX_HOOK_RAW(sub_82474818) {
 // on DOA2U/DOA3 models, guards Set 4 (shadow), and optionally substitutes a local-only tinted light
 // pool slot on Set 1 (main color pass) when Frame Data 3D character tint is enabled.
 REX_HOOK_RAW(sub_82354160) {
+#if defined(__APPLE__)
+  // Distinguish a missing guest reflection draw from a Metal sampling issue.
+  // Observe each fighter/pass pair once without changing the guest arguments.
+  static const bool trace_maps = [] {
+    const char* value = std::getenv("XE_METAL_MAP_TRACE");
+    return value && value[0] == '1';
+  }();
+  if (trace_maps && ctx.r3.u32 < 4 && ctx.r5.u32 >= 1 && ctx.r5.u32 <= 4) {
+    const uint8_t active = base[0x82FCC967u];
+    if (active < 2 && base[0x83035CC4u + active] == 0x1A) {
+      static std::atomic<uint32_t> seen{0};
+      const uint32_t bit = 1u << (ctx.r3.u32 * 4 + ctx.r5.u32 - 1);
+      if (!(seen.load(std::memory_order_relaxed) & bit) &&
+          !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        REXLOG_INFO("[doa4][Waterfall] fighter={} slot={} pass={}", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+      }
+    }
+  }
+#endif
   if (auto* tint = doa4::frame_data_light_tint_hook.load(std::memory_order_acquire)) {
     ctx.r6.u64 = tint(base, ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
   }
@@ -397,6 +421,7 @@ REX_HOOK_RAW(sub_82338668) {
   std::optional<swap_lock::Guard> guard;
   if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);
   if (doa4::doa2u::Active()) {
+    doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
     doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
   } else {
     __imp__sub_82338668(ctx, base);
@@ -410,6 +435,7 @@ REX_HOOK_RAW(sub_82338668) {
 // Source chain step.
 REX_HOOK_RAW(sub_82338C30) {
   if (!doa4::doa2u::Active()) return __imp__sub_82338C30(ctx, base);
+  doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
   doa4::doa2u_copy::CopyOf_sub_82338C30(ctx, base);
 }
 
@@ -777,7 +803,7 @@ int ReadPadRepeatDir(PPCContext& ctx, uint8_t* base, uint32_t s, bool horizontal
 // Whether the accessory picker may open on this costume: an imported swimsuit or one from a player's own pack folder.
 bool TakesAccessories(int character, int costume, const sel::Dims* dims) {
   if (character < 0 || character >= int(doa4::costumes::kCharCount) || costume < 0) return false;
-  if (cf::LiveCatalog().TakesAccessories(character, uint32_t(costume))) return true;
+  if (cf::LiveCatalogSnapshot()->TakesAccessories(character, uint32_t(costume))) return true;
   return dims != nullptr && dims->mirror_variants;
 }
 
@@ -979,7 +1005,7 @@ REX_HOOK_RAW(sub_8252BC40) {
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
   const bool doa2u_active = sel::AnyOutfitsOrRemote();
-  const bool filter_active = cf::AnyFilteredCharacters();
+  const bool filter_active = cf::AnyFilteredCharactersOrRemote();
   const bool random_active = doa4_costume_filter_random_enabled();
   const bool room_blocked = doa4_rpo_acc_blocked();
   if (room_blocked) {
@@ -1008,7 +1034,8 @@ REX_HOOK_RAW(sub_82525200) {
       const uint32_t actual_count =
           random_enabled ? doa4::random_costume_slot::ActualCountFromList(unfiltered_list_count)
                          : unfiltered_list_count;
-      const cf::Catalog& catalog = cf::LiveCatalog();
+      const auto slot_cat = cf::CatalogForPlayer(player);
+      const cf::Catalog& catalog = *slot_cat;
       if (catalog.HasMultipleCategories(int(character), actual_count)) {
         const uint64_t saved_lr = ctx.lr;
         const uint64_t saved_r31 = ctx.r31.u64;
@@ -1319,7 +1346,7 @@ REX_HOOK_RAW(sub_825249A0) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_825249A0(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_825249A0(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);
@@ -1347,7 +1374,7 @@ REX_HOOK_RAW(sub_82524D78) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_82524D78(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_82524D78(ctx, base);
   const uint32_t s = ctx.r5.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);
@@ -1363,6 +1390,78 @@ REX_HOOK_RAW(sub_82524D78) {
     ClearPlayerSlotsOnReset(ctx, base, s, /*all_team_fighters=*/false);
   }
 }
+
+namespace {
+
+struct MirrorPreviewWatch {
+  struct Slot {
+    bool active = false;
+    uint32_t s = 0;
+    int character = -1;
+    int costume = -1;
+    sel::Dims dims{};
+    int before_first_row = -1;
+  };
+  std::array<Slot, sel::kPlayers> slots{};
+};
+
+MirrorPreviewWatch CaptureMirrorPreviewWatch(uint8_t* base, int committing_player) {
+  MirrorPreviewWatch watch{};
+  if (!sel::AnyOutfitsOrRemote()) return watch;
+  const doa4::GuestBytes guest = SelectGuest(base);
+  for (int other_p = 0; other_p < sel::kPlayers; ++other_p) {
+    if (other_p == committing_player) continue;
+    const uint32_t other_s = sel::kStructBase + uint32_t(other_p) * sel::kStructStride;
+    const uint32_t other_state = SelectBe32(base, other_s + 0u);
+    if (other_state != 1u && other_state != 2u) continue;
+    if (SelectBe32(base, other_s + 68u) == 0u) continue;
+    if (sel::LivePlayers()[size_t(other_p)].open || g_pending_l3[size_t(other_p)].active) continue;
+    const uint8_t other_ch = base[other_s + sel::kCharacterOffset];
+    if (other_ch >= doa4::costumes::kCharCount) continue;
+    const int other_cos = int(base[other_s + sel::kCursorCostumeOffset + other_ch]);
+    if (doa4_random_costume_is_cursor(base, other_s, int(other_ch), other_cos)) continue;
+    const std::optional<sel::Dims> dims = sel::DimsForPlayer(guest, other_p, int(other_ch), other_cos);
+    if (!sel::JudgedByColour(dims)) continue;
+    const uint32_t before_taken =
+        doa4_taken_mirror_rows(base, other_s, int(other_ch), other_cos, dims->underwear, dims->rows);
+    MirrorPreviewWatch::Slot& slot = watch.slots[size_t(other_p)];
+    slot.active = true;
+    slot.s = other_s;
+    slot.character = int(other_ch);
+    slot.costume = other_cos;
+    slot.dims = *dims;
+    slot.before_first_row = sel::FirstUntakenRow(dims->rows, before_taken, sel::DefaultRow(*dims));
+  }
+  return watch;
+}
+
+void FinishCommitMirrorRefresh(PPCContext& ctx, uint8_t* base, uint32_t s, int player,
+                               const MirrorPreviewWatch& watch) {
+  if (player >= 0 && SelectBe32(base, s + 0u) == 1u) {
+    sel::ResetPlayer(sel::LivePlayers(), player);
+  }
+  if (!sel::AnyOutfitsOrRemote()) return;
+  for (int other_p = 0; other_p < sel::kPlayers; ++other_p) {
+    const MirrorPreviewWatch::Slot& slot = watch.slots[size_t(other_p)];
+    if (!slot.active) continue;
+    const uint32_t after_taken =
+        doa4_taken_mirror_rows(base, slot.s, slot.character, slot.costume, slot.dims.underwear, slot.dims.rows);
+    const int after_first_row = sel::FirstUntakenRow(slot.dims.rows, after_taken, sel::DefaultRow(slot.dims));
+    if (after_first_row == slot.before_first_row) continue;
+    const PPCContext saved = ctx;
+    const uint32_t saved_csr = ctx.fpscr.GetCSR();
+    ctx.r3.u64 = slot.s;
+    ctx.r4.u64 = 0;
+    sub_825265E0(ctx, base);
+    ctx.r3.u64 = slot.s;
+    ctx.r4.u64 = 0;
+    sub_82526CF0(ctx, base);
+    ctx = saved;
+    ctx.fpscr.SetCSR(saved_csr);
+  }
+}
+
+}  // namespace
 
 // sub_82525848(r3 = context, r4 = select struct, r5 = variant): the commit. Clears that player's open list on every
 // call; at the nine confirm sites of sub_82525200, an outfit with R = 1 gets Fold(0, u, U) for r5 (ConfirmVariant).
@@ -1430,6 +1529,7 @@ REX_HOOK_RAW(sub_82525848) {
       }
     }
   }
+  const MirrorPreviewWatch mirror_watch = CaptureMirrorPreviewWatch(base, player);
   ScopedBoolFlag clear_reload_guard(tls_force_acc_preview_reload,
                                     tls_force_acc_preview_reload || force_clear_preview);
   uint8_t rand_team = 0xFF, rand_idx = 0xFF, rand_button = 0, rand_list_count = 0;
@@ -1440,6 +1540,7 @@ REX_HOOK_RAW(sub_82525848) {
     __imp__sub_82525848(ctx, base);
     doa4_random_costume_finish_commit(base, s, character, rand_team, rand_idx, rand_button, rand_list_count,
                                       rand_mode3);
+    FinishCommitMirrorRefresh(ctx, base, s, player, mirror_watch);
     return;
   }
   uint8_t team = 0, idx = 0;
@@ -1449,6 +1550,7 @@ REX_HOOK_RAW(sub_82525848) {
   if (preserve) {
     doa4_rpo_preserve_remote_variant(base, player, character, costume, team, idx, final_variant);
   }
+  FinishCommitMirrorRefresh(ctx, base, s, player, mirror_watch);
 }
 
 // sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. At the select-screen preview call sites
@@ -1480,8 +1582,11 @@ extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
       (dims && dims->mirror_variants && dims->rows > 1)
           ? doa4_taken_mirror_rows(base, s, character, costume, dims->underwear, dims->rows)
           : 0u;
-  const std::optional<int> variant = sel::PreviewSubstitute(lr, &sel::LivePlayers()[size_t(player)],
-                                                            character, costume, dims ? &*dims : nullptr, taken);
+  // Only sub_82526CF0(struct, r4=1) — saved in r25 by sub_82526CF0's prologue — is the confirmed fight pose
+  // (called by sub_82525848 right after commit); r4=0 and all other preview sites are uncommitted hover/team previews.
+  const bool confirmed_preview = (lr == sel::kPreviewLookup && ctx.r25.u32 != 0u);
+  const std::optional<int> variant = sel::PreviewSubstitute(
+      lr, &sel::LivePlayers()[size_t(player)], character, costume, dims ? &*dims : nullptr, taken, confirmed_preview);
   if (variant) {
     ctx.r5.u64 = uint64_t(*variant);
   } else if (player >= 0 && player < sel::kPlayers) {

@@ -14,6 +14,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
 #else
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -134,6 +136,8 @@ void Service::Run() {
   // before this: up to 280 of 600 game frames over 17.5 ms around a photo.
 #if defined(_WIN32)
   SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#elif defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
 #else
   // Linux sets both per thread: the lowest CPU priority (nice 19) and the idle I/O class (IOPRIO_CLASS_IDLE = 3,
   // IOPRIO_CLASS_SHIFT = 13, linux/ioprio.h).

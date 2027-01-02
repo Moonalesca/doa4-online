@@ -55,8 +55,10 @@
 
 REXCVAR_DECLARE(int32_t, online_create_max_ping);
 REXCVAR_DECLARE(bool, online_alpha152_notice_seen);
+REXCVAR_DECLARE(bool, online_doa2u_stages_notice_seen);
 
 extern "C" {
+REX_EXTERN(__imp__sub_824AAC60);
 REX_EXTERN(__imp__sub_824AAE80);
 REX_EXTERN(__imp__sub_824AC270);
 REX_EXTERN(__imp__sub_824AC578);
@@ -79,6 +81,7 @@ constexpr uint32_t kPageFocusedRowOff = 0x2Cu;
 constexpr uint32_t kPagePadTimerOff = 0x30u;
 
 constexpr uint32_t kCreateItemAddr = 0x83404DBCu;
+constexpr uint32_t kLanguageItemAddr = 0x82E6FACCu;  // verified from re/decomp/r34_c_after/82A3AD98.c:38-41
 constexpr uint32_t kFlagItemAddr = 0x82E6FB00u;
 // sub_824A6090 loads widgetA (r6) from 0x82E6FB34+28 (0x82E6FB50) and widgetB (r7) from +24 (0x82E6FB4C).
 constexpr uint32_t kHelpWidgetAAddr = 0x82E6FB50u;
@@ -103,8 +106,9 @@ constexpr uint32_t kPickerWidgetScaleOff = 0x6Cu;
 constexpr uint32_t kPickerWidgetStateOff = 0x84u;
 
 constexpr int16_t kPickerTopScrollY = 115;       // row 0 at top slot (y = 194)
-constexpr int16_t kPickerFlagScrollY = -785;     // rows 15 (Flag) & 16 (Max Ping) at bottom slot (y = 494)
-constexpr int16_t kPickerAlphaScrollY = -935;    // row 17 (Alpha-152) at bottom slot (y = 494), Flag/Max Ping at 344
+constexpr int16_t kPickerFlagScrollY = -785;       // rows 15 (Flag) & 16 (Max Ping) at bottom slot (y = 494)
+constexpr int16_t kPickerAlphaScrollY = -935;      // rows 17 (Alpha-152) & 18 (DOA2U Stages) at bottom slot (y = 494)
+constexpr int16_t kPickerCrossplayScrollY = -1085; // row 19 (Xbox 360 Crossplay) at bottom slot (y = 494)
 constexpr int16_t kPickerTopIdxBottom = 11;      // visible window rows 11..15 when parked at bottom pair
 constexpr int16_t kPickerBotIdxBottom = 15;
 constexpr int16_t kPickerWidth = 533;            // 0x215
@@ -133,17 +137,36 @@ constexpr uint32_t kWidgetCopyOffset = 256u;
 constexpr size_t kMaxDialogChars = 255u;
 constexpr uint32_t kRefusalBufBytes = 512u;  // 256 UTF-16BE units matching 0x831A5998
 
+enum class NoticeKind : uint8_t { kNone = 0, kAlpha152 = 1, kDoa2uStages = 2 };
+
 std::mutex g_menu_mu;
 doa4::rpo::CreateLobbyMaxPingMenuState g_menu;
 std::atomic<int32_t> g_pending_save_ms{-1};
 std::atomic<bool> g_pending_save_alpha_notice{false};
 std::atomic<bool> g_alpha_notice_seen_local{false};
-std::atomic<bool> g_alpha_notice_open{false};
+std::atomic<bool> g_pending_save_doa2u_notice{false};
+std::atomic<bool> g_doa2u_notice_seen_local{false};
+std::atomic<uint8_t> g_open_notice{0u};
 std::mutex g_refusal_buf_mu;
 uint32_t g_refusal_guest_addr = 0u;
 
 bool AlphaNoticeAlreadySeen() {
   return g_alpha_notice_seen_local.load(std::memory_order_relaxed) || REXCVAR_GET(online_alpha152_notice_seen);
+}
+
+bool Doa2uNoticeAlreadySeen() {
+  return g_doa2u_notice_seen_local.load(std::memory_order_relaxed) || REXCVAR_GET(online_doa2u_stages_notice_seen);
+}
+
+NoticeKind DueNotice(bool alpha152_enabled, bool doa2u_stages_required) {
+  if (alpha152_enabled && !AlphaNoticeAlreadySeen()) return NoticeKind::kAlpha152;
+  if (doa2u_stages_required && !Doa2uNoticeAlreadySeen()) return NoticeKind::kDoa2uStages;
+  return NoticeKind::kNone;
+}
+
+const char* NoticeText(NoticeKind kind) {
+  return (kind == NoticeKind::kDoa2uStages) ? doa4::rpo::kCreateDoa2uStagesFirstTimeNotice
+                                            : doa4::rpo::kCreateAlpha152FirstTimeNotice;
 }
 
 uint8_t LoadU8(const uint8_t* base, uint32_t addr) { return base[addr]; }
@@ -249,15 +272,57 @@ uint32_t AlphaValueLabelGuestPtr(bool enabled) {
   return addrs[enabled ? 1u : 0u];
 }
 
+uint32_t Doa2uLabelGuestPtr() {
+  static const uint32_t addr = AllocPersistentUtf16Be(doa4::rpo::kCreateDoa2uStagesLabel);
+  return addr;
+}
+
+uint32_t Doa2uHelpGuestPtr(bool has_local_stages) {
+  static const std::array<uint32_t, 2> addrs = {
+      AllocPersistentUtf16Be(doa4::rpo::kCreateDoa2uStagesNoStagesHelpText),
+      AllocPersistentUtf16Be(doa4::rpo::kCreateDoa2uStagesHelpText),
+  };
+  return addrs[has_local_stages ? 1u : 0u];
+}
+
+uint32_t Doa2uValueLabelGuestPtr(bool required, bool has_local_stages) {
+  static const std::array<uint32_t, 2> addrs = {
+      AllocPersistentUtf16Be(doa4::rpo::FormatDoa2uStagesLabel(false, true)),
+      AllocPersistentUtf16Be(doa4::rpo::FormatDoa2uStagesLabel(true, true)),
+  };
+  return addrs[(has_local_stages && required) ? 1u : 0u];
+}
+
+uint32_t CrossplayLabelGuestPtr() {
+  static const uint32_t addr = AllocPersistentUtf16Be(doa4::rpo::kCreateCrossplayLabel);
+  return addr;
+}
+
+uint32_t CrossplayHelpGuestPtr() {
+  static const uint32_t addr = AllocPersistentUtf16Be(doa4::rpo::kCreateCrossplayHelpText);
+  return addr;
+}
+
+uint32_t CrossplayValueLabelGuestPtr(bool enabled) {
+  static const std::array<uint32_t, 2> addrs = {
+      AllocPersistentUtf16Be(doa4::rpo::FormatCrossplayLabel(false)),
+      AllocPersistentUtf16Be(doa4::rpo::FormatCrossplayLabel(true)),
+  };
+  return addrs[enabled ? 1u : 0u];
+}
+
 void OpenMenuFromCvar() {
   const uint16_t initial = doa4::rpo::SanitizeMaxPing(REXCVAR_GET(online_create_max_ping));
+  const bool has_local_stages = doa4::rpo::live::HasLocalDoa2uStages();
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
-    g_menu.Open(static_cast<int32_t>(initial));
+    g_menu.Open(static_cast<int32_t>(initial), has_local_stages);
   }
-  g_alpha_notice_open.store(false, std::memory_order_relaxed);
+  g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
   doa4::rpo::live::SetCreateMaxPing(initial);
   doa4::rpo::live::SetCreateAlpha152(false);
+  doa4::rpo::live::SetCreateDoa2uStages(false);
+  doa4::rpo::live::SetCreateCrossplay(false);
 }
 
 uint32_t ReadActivePadIndex(const uint8_t* base) {
@@ -453,15 +518,16 @@ void DrawFlagRowAtLeft(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_
   }
 }
 
-// Draws row 16 ("Max Ping") in the right column (x = 930, matching Language above it) on the same
-// row as Flag, either focused (bright + side arrows) or dim/unfocused.
-void DrawRow16AtRight(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y, bool focused, uint16_t value_ms,
-                      float page_fade, float row_fade, float pulse_alpha, float focus_scale) {
+// Draws a custom Create Lobby option widget (Max Ping 16, Alpha-152 17, or DOA2U Stages 18).
+// Side arrows draw/blink strictly while editing == true on that focused widget, matching native rows.
+void DrawCustomOptionRow(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t center_x, int16_t row_y, bool focused,
+                         bool editing, bool dimmed, uint32_t label_ptr, uint32_t value_ptr, float page_fade,
+                         float row_fade, float pulse_alpha, float focus_scale) {
   const uint32_t layer = focused ? 2u : 3u;
   const float scale = focused ? focus_scale : 1.0f;
-  const float text_fade = row_fade * page_fade;
+  const float text_fade = row_fade * page_fade * (dimmed ? 0.55f : 1.0f);
   const float item_fade = focused ? text_fade : (text_fade * 0.5f);
-  const float bg_fade = focused ? (row_fade * pulse_alpha) : row_fade;
+  const float bg_fade = focused ? (row_fade * pulse_alpha) : (dimmed ? (row_fade * 0.65f) : row_fade);
 
   const uint32_t template_widget = LoadU32(base, kPickerAddr + kPickerWidgetsOff + 15u * 4u);
   if (template_widget != 0u && doa4::sdk::IsGuestMapped(template_widget, kPickerWidgetBytes, false)) {
@@ -472,7 +538,7 @@ void DrawRow16AtRight(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y
 
     ctx.r1.u32 = sp;
     ctx.r3.u64 = copy_addr;
-    ctx.r4.s64 = kRightColX;
+    ctx.r4.s64 = center_x;
     ctx.r5.s64 = row_y;
     ctx.r6.u64 = layer;
     ctx.f1.f64 = static_cast<double>(bg_fade);
@@ -489,65 +555,16 @@ void DrawRow16AtRight(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y
   const uint32_t val_color = (static_cast<uint32_t>(val_alpha) << 24) | 0x00FFFFFFu;
   const uint8_t text_layer = focused ? 0u : 2u;
 
-  DrawText(ctx, base, sp, LabelGuestPtr(), static_cast<float>(kRightColX), static_cast<float>(row_y - 26), 420.0f,
+  DrawText(ctx, base, sp, label_ptr, static_cast<float>(center_x), static_cast<float>(row_y - 26), 420.0f,
            focused ? 0.85f : 0.80f, label_color, text_layer);
-  DrawText(ctx, base, sp, ValueLabelGuestPtr(value_ms), static_cast<float>(kRightColX), static_cast<float>(row_y + 14),
-           360.0f, focused ? 1.0f : 0.92f, val_color, text_layer);
+  DrawText(ctx, base, sp, value_ptr, static_cast<float>(center_x), static_cast<float>(row_y + 14), 360.0f,
+           focused ? 1.0f : 0.92f, val_color, text_layer);
 
-  if (focused) {
+  if (focused && editing) {
     const float arrow_fade = text_fade * pulse_alpha;
-    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRightColX - kSideArrowOffsetX), row_y, 1u,
+    DrawArrow(ctx, base, sp, static_cast<int16_t>(center_x - kSideArrowOffsetX), row_y, 1u,
               static_cast<uint32_t>(kPickerWidth), 3u, arrow_fade);
-    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRightColX + kSideArrowOffsetX), row_y, 1u,
-              static_cast<uint32_t>(kPickerWidth), 2u, arrow_fade);
-  }
-}
-
-// Draws row 17 ("Alpha-152") centered at x = 640 below the Flag / Max Ping pair.
-void DrawRow17AtCenter(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y, bool focused, bool alpha152_enabled,
-                       float page_fade, float row_fade, float pulse_alpha, float focus_scale) {
-  const uint32_t layer = focused ? 2u : 3u;
-  const float scale = focused ? focus_scale : 1.0f;
-  const float text_fade = row_fade * page_fade;
-  const float item_fade = focused ? text_fade : (text_fade * 0.5f);
-  const float bg_fade = focused ? (row_fade * pulse_alpha) : row_fade;
-
-  const uint32_t template_widget = LoadU32(base, kPickerAddr + kPickerWidgetsOff + 15u * 4u);
-  if (template_widget != 0u && doa4::sdk::IsGuestMapped(template_widget, kPickerWidgetBytes, false)) {
-    const uint32_t copy_addr = sp + kWidgetCopyOffset;
-    CopyGuest(base, copy_addr, base + template_widget, kPickerWidgetBytes);
-    StoreFloat(base, copy_addr + kPickerWidgetScaleOff, 1.0f);
-    StoreU32(base, copy_addr + kPickerWidgetStateOff, focused ? 0u : 1u);
-
-    ctx.r1.u32 = sp;
-    ctx.r3.u64 = copy_addr;
-    ctx.r4.s64 = kRowCenterX;
-    ctx.r5.s64 = row_y;
-    ctx.r6.u64 = layer;
-    ctx.f1.f64 = static_cast<double>(bg_fade);
-    ctx.f2.f64 = 1.0;
-    ctx.f3.f64 = static_cast<double>(scale);
-    ctx.lr = kHookLr;
-    sub_82391248(ctx, base);
-  }
-
-  const uint8_t label_alpha = static_cast<uint8_t>(std::lround(std::clamp(text_fade, 0.0f, 1.0f) * 255.0f));
-  const uint8_t val_alpha = static_cast<uint8_t>(std::lround(std::clamp(item_fade, 0.0f, 1.0f) * 255.0f));
-  const uint32_t label_color =
-      (static_cast<uint32_t>(label_alpha) << 24) | (focused ? 0x00FFFFFFu : 0x00BBBBBBu);
-  const uint32_t val_color = (static_cast<uint32_t>(val_alpha) << 24) | 0x00FFFFFFu;
-  const uint8_t text_layer = focused ? 0u : 2u;
-
-  DrawText(ctx, base, sp, AlphaLabelGuestPtr(), static_cast<float>(kRowCenterX), static_cast<float>(row_y - 26), 420.0f,
-           focused ? 0.85f : 0.80f, label_color, text_layer);
-  DrawText(ctx, base, sp, AlphaValueLabelGuestPtr(alpha152_enabled), static_cast<float>(kRowCenterX),
-           static_cast<float>(row_y + 14), 360.0f, focused ? 1.0f : 0.92f, val_color, text_layer);
-
-  if (focused) {
-    const float arrow_fade = text_fade * pulse_alpha;
-    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX - kSideArrowOffsetX), row_y, 1u,
-              static_cast<uint32_t>(kPickerWidth), 3u, arrow_fade);
-    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX + kSideArrowOffsetX), row_y, 1u,
+    DrawArrow(ctx, base, sp, static_cast<int16_t>(center_x + kSideArrowOffsetX), row_y, 1u,
               static_cast<uint32_t>(kPickerWidth), 2u, arrow_fade);
   }
 }
@@ -563,18 +580,26 @@ bool OnCreateLobbyConfirmBegin(uint8_t* base) {
 
   uint16_t ms = 0;
   bool alpha152 = false;
+  bool doa2u_stages = false;
+  bool crossplay = false;
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
     if (g_menu.open()) {
       ms = g_menu.value_ms();
-      alpha152 = g_menu.alpha152_enabled();
+      crossplay = g_menu.crossplay_enabled();
+      alpha152 = !crossplay && g_menu.alpha152_enabled();
+      doa2u_stages = !crossplay && g_menu.has_local_doa2u_stages() && g_menu.doa2u_stages_required();
     } else {
       ms = SanitizeMaxPing(REXCVAR_GET(online_create_max_ping));
       alpha152 = false;
+      doa2u_stages = false;
+      crossplay = false;
     }
   }
   live::SetCreateMaxPing(ms);
   live::SetCreateAlpha152(alpha152);
+  live::SetCreateDoa2uStages(doa2u_stages);
+  live::SetCreateCrossplay(crossplay);
   return true;
 }
 
@@ -582,17 +607,23 @@ void OnCreateLobbyConfirmEnd(bool accepted) {
   if (!accepted) return;
   uint16_t ms = 0;
   bool alpha152 = false;
+  bool doa2u_stages = false;
+  bool crossplay = false;
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
     if (!g_menu.open()) {
-      g_menu.Open(REXCVAR_GET(online_create_max_ping));
+      g_menu.Open(REXCVAR_GET(online_create_max_ping), live::HasLocalDoa2uStages());
     }
     ms = g_menu.Confirm();
     alpha152 = g_menu.confirmed_alpha152();
+    doa2u_stages = g_menu.confirmed_doa2u_stages();
+    crossplay = g_menu.confirmed_crossplay();
   }
   live::SetCreateMaxPing(ms);
   live::SetCreateAlpha152(alpha152);
-  g_alpha_notice_open.store(false, std::memory_order_relaxed);
+  live::SetCreateDoa2uStages(doa2u_stages);
+  live::SetCreateCrossplay(crossplay);
+  g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
   // Defer rex::cvar::SetFlagByName + SaveTomlKey to UiTick()'s SaveCreateMaxPingChoice() on the UI thread.
   g_pending_save_ms.store(static_cast<int32_t>(ms), std::memory_order_relaxed);
 }
@@ -635,24 +666,48 @@ bool TakePendingAlphaNoticeSave() {
   return g_pending_save_alpha_notice.exchange(false, std::memory_order_relaxed);
 }
 
+bool TakePendingDoa2uNoticeSave() {
+  return g_pending_save_doa2u_notice.exchange(false, std::memory_order_relaxed);
+}
+
+bool FilterQuickMatchSearchResults(uint8_t* base) {
+  const uint32_t mgr = doa4::rpo::live::Online() ? LoadU32(base, kMgrPtrAddr) : 0u;
+  if (mgr == 0u || !doa4::sdk::IsGuestMapped(mgr, kMgrSearchCountOff + 4u, true)) return true;
+  const uint32_t count = std::min(LoadU32(base, mgr + kMgrSearchCountOff), 25u);
+  const size_t bytes = count * doa4::rpo::kSearchResultBytes;
+  if (bytes == 0u) return false;
+  const std::vector<uint8_t> kept = doa4::rpo::QuickMatchResults(
+      {base + mgr + kMgrSearchResultsOff, bytes}, doa4::rpo::live::InvitedTo, doa4::rpo::live::RoomHasAlpha152,
+      doa4::rpo::live::RoomIsDoa2uIncompat, doa4::rpo::live::RoomHasDoa2uStagesRequired,
+      doa4::rpo::live::RoomHasCrossplay);
+  if (kept.size() < bytes) {
+    if (!kept.empty()) CopyGuest(base, mgr + kMgrSearchResultsOff, kept.data(), kept.size());
+    StoreU32(base, mgr + kMgrSearchCountOff, static_cast<uint32_t>(kept.size() / doa4::rpo::kSearchResultBytes));
+  }
+  return !kept.empty();
+}
+
 }  // namespace doa4::rpo::max_ping_hooks
+
+// Quick Match's notice page (0x82E6FD40) calls sub_824AAC60 (vtbl+0x2C getOutcome) before sub_824AAE80:
+// outcome 1 opens the room view via sub_824AAE80 (which does NOT check count == 0), whereas outcome 2 fades out and
+// calls sub_824AACB8 ("No game session can currently be played."). Filter before committing to outcome 1 so an
+// all-incompatible result set cleanly reports no session instead of opening a blank room view.
+REX_HOOK_RAW(sub_824AAC60) {
+  const uint32_t page = ctx.r3.u32;
+  __imp__sub_824AAC60(ctx, base);
+  if (ctx.r3.u32 == 1u && doa4::rpo::live::Online() && page == doa4::rpo::kQuickMatchNoticePageAddr) {
+    if (!doa4::rpo::max_ping_hooks::FilterQuickMatchSearchResults(base)) {
+      ctx.r3.u64 = 2u;
+    }
+  }
+}
 
 // Quick Match's search is done: sub_824AAE80 shows the first result on the room page, whose confirm joins it. It stands
 // in the method table of Quick Match's notice page 0x82E6FD40 only (slot 13; the custom search's page 0x82E745BC has
 // sub_824AACA0 there), and sub_82447020 has dropped the hosts without a ping and sorted the rest by then.
 REX_HOOK_RAW(sub_824AAE80) {
-  const uint32_t mgr = doa4::rpo::live::Online() ? LoadU32(base, kMgrPtrAddr) : 0u;
-  if (mgr != 0u && doa4::sdk::IsGuestMapped(mgr, kMgrSearchCountOff + 4u, true)) {
-    const size_t bytes = std::min(LoadU32(base, mgr + kMgrSearchCountOff), 25u) * doa4::rpo::kSearchResultBytes;
-    if (bytes > 0u) {
-      const std::vector<uint8_t> kept = doa4::rpo::QuickMatchResults(
-          {base + mgr + kMgrSearchResultsOff, bytes}, doa4::rpo::live::InvitedTo, doa4::rpo::live::RoomHasAlpha152);
-      if (kept.size() < bytes) {
-        CopyGuest(base, mgr + kMgrSearchResultsOff, kept.data(), kept.size());
-        StoreU32(base, mgr + kMgrSearchCountOff, static_cast<uint32_t>(kept.size() / doa4::rpo::kSearchResultBytes));
-      }
-    }
-  }
+  doa4::rpo::max_ping_hooks::FilterQuickMatchSearchResults(base);
   __imp__sub_824AAE80(ctx, base);
 }
 
@@ -668,7 +723,7 @@ REX_HOOK_RAW(sub_824AC270) {
 REX_HOOK_RAW(sub_824AC578) {
   if (!doa4::rpo::live::Online() || ctx.r3.u32 != doa4::rpo::kCreateLobbyPageAddr) {
     if (!doa4::rpo::live::Online()) {
-      g_alpha_notice_open.store(false, std::memory_order_relaxed);
+      g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
     }
     __imp__sub_824AC578(ctx, base);
     return;
@@ -678,7 +733,7 @@ REX_HOOK_RAW(sub_824AC578) {
       LoadU32(base, kMenuTransitionAddr) != 0u || LoadU8(base, kSystemUiOpenAddr) != 0u) {
     if (LoadU32(base, kCurrentMenuPageAddr) != doa4::rpo::kCreateLobbyPageAddr ||
         LoadU32(base, kMenuTransitionAddr) != 0u) {
-      g_alpha_notice_open.store(false, std::memory_order_relaxed);
+      g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
     }
     __imp__sub_824AC578(ctx, base);
     return;
@@ -690,8 +745,9 @@ REX_HOOK_RAW(sub_824AC578) {
     return;
   }
 
-  // First-time Alpha-152 unranked notice modal is currently open: keep background ticking and wait for A/B dismissal.
-  if (g_alpha_notice_open.load(std::memory_order_relaxed)) {
+  // First-time Alpha-152 / DOA2U Stages unranked notice modal is open: keep background ticking and wait for A/B.
+  const NoticeKind open_notice = static_cast<NoticeKind>(g_open_notice.load(std::memory_order_relaxed));
+  if (open_notice != NoticeKind::kNone) {
     const uint32_t pad_idx = ReadActivePadIndex(base);
     const uint32_t host_csr = ctx.fpscr.GetCSR();
     const PPCContext saved = ctx;
@@ -713,18 +769,38 @@ REX_HOOK_RAW(sub_824AC578) {
     sub_825370A8(ctx, base);
 
     if (LoadU32(base, kMenuTransitionAddr) != 0u) {
-      g_alpha_notice_open.store(false, std::memory_order_relaxed);
+      g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
     } else {
       ctx.r1.u32 = sp;
       if (doa4::rpo::economy_hooks::PollButtonA(ctx, base)) {
-        doa4::rpo::economy_hooks::CloseNativeModal(ctx, base);
-        g_alpha_notice_open.store(false, std::memory_order_relaxed);
-        g_alpha_notice_seen_local.store(true, std::memory_order_relaxed);
-        g_pending_save_alpha_notice.store(true, std::memory_order_relaxed);
+        if (open_notice == NoticeKind::kAlpha152) {
+          g_alpha_notice_seen_local.store(true, std::memory_order_relaxed);
+          g_pending_save_alpha_notice.store(true, std::memory_order_relaxed);
+        } else if (open_notice == NoticeKind::kDoa2uStages) {
+          g_doa2u_notice_seen_local.store(true, std::memory_order_relaxed);
+          g_pending_save_doa2u_notice.store(true, std::memory_order_relaxed);
+        }
+        bool alpha_on = false;
+        bool doa2u_on = false;
+        {
+          std::lock_guard<std::mutex> lock(g_menu_mu);
+          alpha_on = g_menu.alpha152_enabled();
+          doa2u_on = g_menu.has_local_doa2u_stages() && g_menu.doa2u_stages_required();
+        }
+        const NoticeKind next = DueNotice(alpha_on, doa2u_on);
+        if (next != NoticeKind::kNone) {
+          // sub_823B2578 replaces the banner text and restarts channel 0x14 directly without fading out first.
+          ctx.r1.u32 = sp;
+          doa4::rpo::economy_hooks::ShowNativeModal(ctx, base, NoticeText(next));
+          g_open_notice.store(static_cast<uint8_t>(next), std::memory_order_relaxed);
+        } else {
+          doa4::rpo::economy_hooks::CloseNativeModal(ctx, base);
+          g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
+        }
       } else if (PollPad(ctx, base, sp, pad_idx, sub_824A4748)) {
         doa4::rpo::economy_hooks::CloseNativeModal(ctx, base);
         PlaySfx(ctx, base, sp, kCancelSfxId);
-        g_alpha_notice_open.store(false, std::memory_order_relaxed);
+        g_open_notice.store(static_cast<uint8_t>(NoticeKind::kNone), std::memory_order_relaxed);
       }
       StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPagePadTimerOff, 0u);
     }
@@ -734,27 +810,37 @@ REX_HOOK_RAW(sub_824AC578) {
     return;
   }
 
-  bool row_16_focused = false;
-  bool row_17_focused = false;
+  doa4::rpo::CustomFocus prev_focus = doa4::rpo::CustomFocus::kNone;
+  bool editing = false;
+  bool has_local_stages = false;
   bool alpha152_enabled = false;
+  bool doa2u_stages_required = false;
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
     if (!g_menu.open()) {
       const uint16_t initial = doa4::rpo::SanitizeMaxPing(REXCVAR_GET(online_create_max_ping));
-      g_menu.Open(static_cast<int32_t>(initial));
+      const bool local_stages = doa4::rpo::live::HasLocalDoa2uStages();
+      g_menu.Open(static_cast<int32_t>(initial), local_stages);
       doa4::rpo::live::SetCreateMaxPing(initial);
       doa4::rpo::live::SetCreateAlpha152(false);
+      doa4::rpo::live::SetCreateDoa2uStages(false);
+      doa4::rpo::live::SetCreateCrossplay(false);
     }
-    row_16_focused = g_menu.row_16_focused();
-    row_17_focused = g_menu.row_17_focused();
+    prev_focus = g_menu.focus();
+    editing = g_menu.editing();
+    has_local_stages = g_menu.has_local_doa2u_stages();
     alpha152_enabled = g_menu.alpha152_enabled();
+    doa2u_stages_required = g_menu.doa2u_stages_required();
   }
 
   const uint8_t focused_row = LoadU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff);
-  const bool custom_focused = row_16_focused || row_17_focused;
-  const bool plain_row = !custom_focused && focused_row != doa4::rpo::kCreateFlagRowIndex &&
+  const bool custom_focused = prev_focus != doa4::rpo::CustomFocus::kNone;
+  const bool plain_row = !custom_focused && focused_row != doa4::rpo::kCreateLanguageRowIndex &&
+                         focused_row != doa4::rpo::kCreateFlagRowIndex &&
                          focused_row != doa4::rpo::kCreateConfirmRowIndex;
-  const bool notice_due = !custom_focused && alpha152_enabled && !AlphaNoticeAlreadySeen();
+  const NoticeKind due_notice =
+      editing ? NoticeKind::kNone : DueNotice(alpha152_enabled, has_local_stages && doa2u_stages_required);
+  const bool notice_due = due_notice != NoticeKind::kNone;
   if (plain_row && !notice_due) {
     __imp__sub_824AC578(ctx, base);
     return;
@@ -774,8 +860,9 @@ REX_HOOK_RAW(sub_824AC578) {
   bool right = false;
   bool confirm_a = false;
   bool cancel_b = false;
-  // X ("Create session") creates the room from every native row, so the first-time notice watches it too.
-  const bool create_x = notice_due && PollPad(ctx, base, sp, pad_idx, sub_824A46B8);
+  // X ("Create session") creates the room from every browsing row (native or custom) and triggers due notices.
+  const bool watch_x = !editing && (notice_due || custom_focused);
+  const bool create_x = watch_x && PollPad(ctx, base, sp, pad_idx, sub_824A46B8);
   if (plain_row && !create_x) {
     ctx = saved;
     ctx.fpscr.SetCSR(host_csr);
@@ -794,12 +881,17 @@ REX_HOOK_RAW(sub_824AC578) {
     if (!up && notice_due) {
       confirm_a = PollPad(ctx, base, sp, pad_idx, sub_824A4718);
     }
-  } else {
+  } else if (focused_row == doa4::rpo::kCreateFlagRowIndex) {
+    right = PollPad(ctx, base, sp, pad_idx, sub_824A45E0);
+    down = PollPad(ctx, base, sp, pad_idx, sub_824A4670);
+  } else if (focused_row == doa4::rpo::kCreateLanguageRowIndex) {
     down = PollPad(ctx, base, sp, pad_idx, sub_824A4670);
   }
 
-  // First-time Alpha-152 host notice: intercept A on Create, or X, before the native confirm runs.
-  if (create_x || (notice_due && focused_row == doa4::rpo::kCreateConfirmRowIndex && !up && confirm_a)) {
+  // Intercept X (from any browsing row) or A on Create when a first-time unranked notice is due,
+  // or dispatch X directly into Create Lobby confirm when browsing a custom widget with no notice due.
+  if (create_x || (notice_due && !custom_focused && focused_row == doa4::rpo::kCreateConfirmRowIndex && !up &&
+                   confirm_a)) {
     StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageActiveFlagOff, 0u);
     ctx.r1.u32 = sp;
     ctx.r3.u64 = doa4::rpo::kCreateLobbyPageAddr;
@@ -815,9 +907,18 @@ REX_HOOK_RAW(sub_824AC578) {
     sub_825370A8(ctx, base);
 
     if (LoadU32(base, kMenuTransitionAddr) == 0u) {
-      ctx.r1.u32 = sp;
-      doa4::rpo::economy_hooks::ShowNativeModal(ctx, base, doa4::rpo::kCreateAlpha152FirstTimeNotice);
-      g_alpha_notice_open.store(true, std::memory_order_relaxed);
+      if (notice_due) {
+        ctx.r1.u32 = sp;
+        doa4::rpo::economy_hooks::ShowNativeModal(ctx, base, NoticeText(due_notice));
+        g_open_notice.store(static_cast<uint8_t>(due_notice), std::memory_order_relaxed);
+      } else {
+        PlaySfx(ctx, base, sp, doa4::rpo::kCreateEditEnterSfxId);
+        ctx.r1.u32 = sp;
+        ctx.r3.u64 = kCreateItemAddr;
+        ctx.r4.u64 = 0u;
+        ctx.lr = kStepHookLr;
+        sub_824AD8C0(ctx, base);
+      }
       StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPagePadTimerOff, 0u);
     }
 
@@ -857,35 +958,60 @@ REX_HOOK_RAW(sub_824AC578) {
   sub_825370A8(ctx, base);
 
   if (LoadU32(base, kMenuTransitionAddr) == 0u) {
-    if (step.entered_row_16) {
-      SetPickerWindow(base, kPickerFlagScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
-      ShowCustomHelpBar(ctx, base, sp, HelpGuestPtr());
-    } else if (step.entered_row_17) {
-      SetPickerWindow(base, kPickerAlphaScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
-      ShowCustomHelpBar(ctx, base, sp, AlphaHelpGuestPtr());
-    } else if (step.exited_to_flag) {
-      StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedPtrOff, kFlagItemAddr);
-      StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff,
-              static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
-      SetPickerWindow(base, kPickerFlagScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
-      RestoreNativeItemHelpBar(ctx, base, sp, kFlagItemAddr);
-    } else if (step.exited_to_create) {
-      StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedPtrOff, kCreateItemAddr);
-      StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff,
-              static_cast<uint8_t>(doa4::rpo::kCreateConfirmRowIndex));
-      SetPickerWindow(base, kPickerTopScrollY, 0, 4);
-      RestoreNativeItemHelpBar(ctx, base, sp, kCreateItemAddr);
-    } else if (step.cancelled) {
+    if (step.exited_to_native_row) {
+      const uint16_t target = *step.exited_to_native_row;
+      if (target == doa4::rpo::kCreateLanguageRowIndex) {
+        StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedPtrOff, kLanguageItemAddr);
+        StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff,
+                static_cast<uint8_t>(doa4::rpo::kCreateLanguageRowIndex));
+        SetPickerWindow(base, kPickerFlagScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        RestoreNativeItemHelpBar(ctx, base, sp, kLanguageItemAddr);
+      } else if (target == doa4::rpo::kCreateFlagRowIndex) {
+        StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedPtrOff, kFlagItemAddr);
+        StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff,
+                static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
+        SetPickerWindow(base, kPickerFlagScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        RestoreNativeItemHelpBar(ctx, base, sp, kFlagItemAddr);
+      } else if (target == doa4::rpo::kCreateConfirmRowIndex) {
+        StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedPtrOff, kCreateItemAddr);
+        StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff,
+                static_cast<uint8_t>(doa4::rpo::kCreateConfirmRowIndex));
+        SetPickerWindow(base, kPickerTopScrollY, 0, 4);
+        RestoreNativeItemHelpBar(ctx, base, sp, kCreateItemAddr);
+      }
+    } else if (step.cancelled_page) {
       doa4::rpo::live::SetCreateAlpha152(false);
+      doa4::rpo::live::SetCreateDoa2uStages(false);
+      doa4::rpo::live::SetCreateCrossplay(false);
       PlaySfx(ctx, base, sp, kCancelSfxId);
       ctx.r1.u32 = sp;
       ctx.r3.u64 = doa4::rpo::kCreateLobbyPageAddr;
       ctx.lr = kStepHookLr;
       sub_824A6218(ctx, base);
+    } else if (step.focus != prev_focus) {
+      if (step.focus == doa4::rpo::CustomFocus::kMaxPing) {
+        SetPickerWindow(base, kPickerFlagScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        ShowCustomHelpBar(ctx, base, sp, HelpGuestPtr());
+      } else if (step.focus == doa4::rpo::CustomFocus::kAlpha152) {
+        SetPickerWindow(base, kPickerAlphaScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        ShowCustomHelpBar(ctx, base, sp, AlphaHelpGuestPtr());
+      } else if (step.focus == doa4::rpo::CustomFocus::kDoa2uStages) {
+        SetPickerWindow(base, kPickerAlphaScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        ShowCustomHelpBar(ctx, base, sp, Doa2uHelpGuestPtr(has_local_stages));
+      } else if (step.focus == doa4::rpo::CustomFocus::kCrossplay) {
+        SetPickerWindow(base, kPickerCrossplayScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+        ShowCustomHelpBar(ctx, base, sp, CrossplayHelpGuestPtr());
+      }
     }
 
     if (step.alpha152_changed) {
       doa4::rpo::live::SetCreateAlpha152(step.alpha152_enabled);
+    }
+    if (step.doa2u_stages_changed) {
+      doa4::rpo::live::SetCreateDoa2uStages(has_local_stages && step.doa2u_stages_required);
+    }
+    if (step.crossplay_changed) {
+      doa4::rpo::live::SetCreateCrossplay(step.crossplay_enabled);
     }
 
     if (step.sfx_id != 0u) {
@@ -896,6 +1022,8 @@ REX_HOOK_RAW(sub_824AC578) {
     std::lock_guard<std::mutex> lock(g_menu_mu);
     g_menu.Cancel();
     doa4::rpo::live::SetCreateAlpha152(false);
+    doa4::rpo::live::SetCreateDoa2uStages(false);
+    doa4::rpo::live::SetCreateCrossplay(false);
   }
 
   ctx = saved;
@@ -903,9 +1031,9 @@ REX_HOOK_RAW(sub_824AC578) {
 }
 
 // Create Lobby option picker draw (strictly gated on active page == 0x82E6FDE4).
-// Renders rows 0..14 natively, places row 15 ("Flag") in the left column (x = 350) and
-// row 16 ("Max Ping") in the right column (x = 930) side-by-side, and appends row 17 ("Alpha-152")
-// centered below them at x = 640.
+// Renders rows 0..14 natively, then draws the symmetrical 2x2 bottom grid:
+//   Flag (15, x = 350)      | Max Ping (16, x = 930)
+//   Alpha-152 (17, x = 350) | DOA2U Stages (18, x = 930)
 REX_HOOK_RAW(sub_8238BB00) {
   if (!doa4::rpo::live::Online() || LoadU32(base, kCurrentMenuPageAddr) != doa4::rpo::kCreateLobbyPageAddr) {
     __imp__sub_8238BB00(ctx, base);
@@ -918,16 +1046,24 @@ REX_HOOK_RAW(sub_8238BB00) {
     return;
   }
 
-  bool row16_focused = false;
-  bool row17_focused = false;
+  doa4::rpo::CustomFocus focus = doa4::rpo::CustomFocus::kNone;
+  bool editing = false;
+  bool has_local_stages = false;
   uint16_t value_ms = 0;
   bool alpha152_enabled = false;
+  bool doa2u_stages_required = false;
+  bool crossplay_enabled = false;
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
-    row16_focused = g_menu.open() && g_menu.row_16_focused();
-    row17_focused = g_menu.open() && g_menu.row_17_focused();
+    if (g_menu.open()) {
+      focus = g_menu.focus();
+      editing = g_menu.editing();
+      has_local_stages = g_menu.has_local_doa2u_stages();
+    }
     value_ms = g_menu.value_ms();
     alpha152_enabled = g_menu.alpha152_enabled();
+    doa2u_stages_required = g_menu.doa2u_stages_required();
+    crossplay_enabled = g_menu.crossplay_enabled();
   }
 
   const uint32_t fade_obj = ctx.r3.u32;
@@ -936,8 +1072,12 @@ REX_HOOK_RAW(sub_8238BB00) {
                              : 1.0f;
   const float fade = std::isfinite(raw_fade) ? std::clamp(raw_fade, 0.0f, 1.0f) : 0.0f;
   const uint8_t native_row = LoadU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff);
+  const bool custom_focused = focus != doa4::rpo::CustomFocus::kNone;
+  const bool row17_focused =
+      focus == doa4::rpo::CustomFocus::kAlpha152 || focus == doa4::rpo::CustomFocus::kDoa2uStages;
+  const bool row19_focused = focus == doa4::rpo::CustomFocus::kCrossplay;
   const bool bottom_group_focused =
-      row16_focused || row17_focused || (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
+      custom_focused || (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
 
   const uint32_t orig_w = LoadU32(base, kCanvasVirtWAddr);
   const uint32_t orig_h = LoadU32(base, kCanvasVirtHAddr);
@@ -946,17 +1086,18 @@ REX_HOOK_RAW(sub_8238BB00) {
   const uint32_t sp = (caller_sp - kScratchBytes) & ~15u;
   ZeroGuest(base, sp, kScratchBytes);
 
-  // Step scroll easing and cursor pulse natively (using row 15 when row 16 or 17 is focused).
-  const uint32_t step_row =
-      (row16_focused || row17_focused) ? doa4::rpo::kCreateFlagRowIndex : static_cast<uint32_t>(native_row);
+  // Step scroll easing and cursor pulse natively (using row 15 when any custom widget is focused).
+  const uint32_t step_row = custom_focused ? doa4::rpo::kCreateFlagRowIndex : static_cast<uint32_t>(native_row);
   ctx.r1.u32 = sp;
   ctx.r3.u64 = kPickerAddr;
   ctx.r4.u64 = step_row;
   ctx.lr = kHookLr;
   sub_82394808(ctx, base);
 
-  // Keep row 17 scrolled into the bottom slot (y = 494) while focused.
-  if (row17_focused) {
+  // Keep rows 17/18 or row 19 scrolled into the bottom slot (y = 494) while focused.
+  if (row19_focused) {
+    SetPickerWindow(base, kPickerCrossplayScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
+  } else if (row17_focused) {
     SetPickerWindow(base, kPickerAlphaScrollY, kPickerTopIdxBottom, kPickerBotIdxBottom);
   }
 
@@ -993,34 +1134,54 @@ REX_HOOK_RAW(sub_8238BB00) {
   if (fade > 0.01f && orig_count >= 16) {
     const int16_t row15_y = static_cast<int16_t>((row_h / 2) + 8 * row_h + scroll_y + 4);
     const int16_t row17_y = static_cast<int16_t>(row15_y + row_h);
+    const int16_t row19_y = static_cast<int16_t>(row17_y + row_h);
     const float row15_fade = QueryRowFade(ctx, base, sp, row15_y);
     const float row17_fade = QueryRowFade(ctx, base, sp, row17_y);
+    const float row19_fade = QueryRowFade(ctx, base, sp, row19_y);
 
     if (row15_fade * fade > 0.01f) {
-      const bool flag_focused =
-          !row16_focused && !row17_focused && (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
+      const bool flag_focused = !custom_focused && (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
+      const bool max_ping_focused = focus == doa4::rpo::CustomFocus::kMaxPing;
       DrawFlagRowAtLeft(ctx, base, sp, row15_y, flag_focused, fade, row15_fade, pulse_alpha, focus_scale, show_arrows);
-      DrawRow16AtRight(ctx, base, sp, row15_y, row16_focused, value_ms, fade, row15_fade, pulse_alpha, focus_scale);
+      DrawCustomOptionRow(ctx, base, sp, kRightColX, row15_y, max_ping_focused, max_ping_focused && editing, false,
+                          LabelGuestPtr(), ValueLabelGuestPtr(value_ms), fade, row15_fade, pulse_alpha, focus_scale);
     }
 
     if (row17_fade * fade > 0.01f) {
-      DrawRow17AtCenter(ctx, base, sp, row17_y, row17_focused, alpha152_enabled, fade, row17_fade, pulse_alpha,
-                        focus_scale);
+      const bool alpha_focused = focus == doa4::rpo::CustomFocus::kAlpha152;
+      const bool doa2u_focused = focus == doa4::rpo::CustomFocus::kDoa2uStages;
+      DrawCustomOptionRow(ctx, base, sp, kLeftColX, row17_y, alpha_focused, alpha_focused && editing, false,
+                          AlphaLabelGuestPtr(), AlphaValueLabelGuestPtr(alpha152_enabled), fade, row17_fade,
+                          pulse_alpha, focus_scale);
+      DrawCustomOptionRow(ctx, base, sp, kRightColX, row17_y, doa2u_focused, doa2u_focused && editing,
+                          !has_local_stages, Doa2uLabelGuestPtr(),
+                          Doa2uValueLabelGuestPtr(doa2u_stages_required, has_local_stages), fade, row17_fade,
+                          pulse_alpha, focus_scale);
     }
 
-    // When any bottom-group item (Flag, Max Ping, or Alpha-152) is focused, sub_823949E8 received
-    // param_2 = 0 (off-screen) so its Up scroll arrow had fade = 0; draw the Up arrow manually.
+    if (row19_fade * fade > 0.01f) {
+      const bool cp_focused = focus == doa4::rpo::CustomFocus::kCrossplay;
+      DrawCustomOptionRow(ctx, base, sp, kRowCenterX, row19_y, cp_focused, cp_focused && editing, false,
+                          CrossplayLabelGuestPtr(), CrossplayValueLabelGuestPtr(crossplay_enabled), fade, row19_fade,
+                          pulse_alpha, focus_scale);
+    }
+
+    // When any bottom-group item (Flag, Max Ping, Alpha-152, DOA2U Stages, or Crossplay) is focused, sub_823949E8
+    // received param_2 = 0 (off-screen) so its Up scroll arrow had fade = 0; draw the Up arrow manually.
     if (bottom_group_focused && top_idx > 0) {
-      const float up_fade = (row17_focused ? row17_fade : row15_fade) * fade;
+      const float up_fade = (row19_focused ? row19_fade : (row17_focused ? row17_fade : row15_fade)) * fade;
       if (up_fade > 0.01f) {
         DrawArrow(ctx, base, sp, kRowCenterX, kUpArrowY, 2u, 16u, 0u, up_fade * pulse_alpha);
       }
     }
-    // Draw Down scroll arrow whenever row 15/16 or row 17 still lies below the viewport bottom (580).
-    if (bottom_group_focused && !row17_focused && row17_y > 580 && row15_fade * fade > 0.01f) {
-      DrawArrow(ctx, base, sp, kRowCenterX, kDownArrowY, 2u, 16u, 1u, row15_fade * fade * pulse_alpha);
+    // Draw Down scroll arrow whenever row 17/18 or row 19 still lies below the viewport bottom (580).
+    if (bottom_group_focused && !row19_focused && row19_y > 580) {
+      const float down_fade = (row17_focused ? row17_fade : row15_fade) * fade;
+      if (down_fade > 0.01f) {
+        DrawArrow(ctx, base, sp, kRowCenterX, kDownArrowY, 2u, 16u, 1u, down_fade * pulse_alpha);
+      }
     }
-    if (!bottom_group_focused && bot_idx >= 14 && (row15_y > 580 || row17_y > 580)) {
+    if (!bottom_group_focused && bot_idx >= 14 && (row15_y > 580 || row17_y > 580 || row19_y > 580)) {
       DrawArrow(ctx, base, sp, kRowCenterX, kDownArrowY, 2u, 16u, 1u, fade * pulse_alpha);
     }
   }

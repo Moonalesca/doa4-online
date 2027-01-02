@@ -51,6 +51,32 @@
             }
         },
         {
+            "name": "mac-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_OSX_ARCHITECTURES": "x86_64"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            }
+        },
+        {
+            "name": "mac-arm64-base",
+            "hidden": true,
+            "inherits": "mac-base",
+            "cacheVariables": {
+                "CMAKE_C_FLAGS": "-march=armv8-a",
+                "CMAKE_CXX_FLAGS": "-march=armv8-a",
+                "CMAKE_OSX_ARCHITECTURES": "arm64"
+            }
+        },
+        {
             "name": "win-amd64-debug",
             "displayName": "Windows AMD64 Debug",
             "inherits": "windows-base",
@@ -149,6 +175,66 @@
             "displayName": "Linux ARM64 RelWithDebInfo",
             "inherits": "linux-arm64-base",
             "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+        },
+        {
+            "name": "mac-arm64-debug",
+            "displayName": "macOS ARM64 Debug",
+            "inherits": "mac-arm64-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+        },
+        {
+            "name": "mac-arm64-release",
+            "displayName": "macOS ARM64 Release",
+            "inherits": "mac-arm64-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+        },
+        {
+            "name": "mac-arm64-relwithdebinfo",
+            "displayName": "macOS ARM64 RelWithDebInfo",
+            "inherits": "mac-arm64-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+        },
+        {
+            "name": "mac-amd64-debug",
+            "displayName": "macOS AMD64 Debug",
+            "inherits": "mac-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+        },
+        {
+            "name": "mac-amd64-release",
+            "displayName": "macOS AMD64 Release",
+            "inherits": "mac-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+        },
+        {
+            "name": "mac-amd64-relwithdebinfo",
+            "displayName": "macOS AMD64 RelWithDebInfo",
+            "inherits": "mac-base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+        },
+        {
+            "name": "mac-arm64-metal",
+            "displayName": "macOS ARM64 Release (native Metal with rollback and online play)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/mac-arm64-metal",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "REXSDK_DIR": "${sourceDir}/out/sdk-source/rexglue-sdk",
+                "REXGLUE_SKIP_CODEGEN": "ON",
+                "REXGLUE_BUILD_TESTS": "OFF",
+                "REXGLUE_USE_METAL": "ON",
+                "REXGLUE_GPU_VULKAN": "OFF",
+                "REXGLUE_DXC_INCLUDE_DIR": "${sourceDir}/out/sdk-source/DirectXShaderCompiler/include",
+                "REXGLUE_METAL_SHADER_CONVERTER_DIR": "${sourceDir}/out/sdk-source/metal-shader-converter",
+                "DXILCONV_LIBRARY": "${sourceDir}/out/sdk-source/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib",
+                "DOA4_UNIFIED_ROLLBACK": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -167,6 +253,13 @@
         { "name": "win-arm64-relwithdebinfo", "configurePreset": "win-arm64-relwithdebinfo" },
         { "name": "linux-arm64-debug", "configurePreset": "linux-arm64-debug" },
         { "name": "linux-arm64-release", "configurePreset": "linux-arm64-release" },
-        { "name": "linux-arm64-relwithdebinfo", "configurePreset": "linux-arm64-relwithdebinfo" }
+        { "name": "linux-arm64-relwithdebinfo", "configurePreset": "linux-arm64-relwithdebinfo" },
+        { "name": "mac-arm64-debug", "configurePreset": "mac-arm64-debug" },
+        { "name": "mac-arm64-release", "configurePreset": "mac-arm64-release" },
+        { "name": "mac-arm64-relwithdebinfo", "configurePreset": "mac-arm64-relwithdebinfo" },
+        { "name": "mac-amd64-debug", "configurePreset": "mac-amd64-debug" },
+        { "name": "mac-amd64-release", "configurePreset": "mac-amd64-release" },
+        { "name": "mac-amd64-relwithdebinfo", "configurePreset": "mac-amd64-relwithdebinfo" },
+        { "name": "mac-arm64-metal", "configurePreset": "mac-arm64-metal" }
     ]
 }

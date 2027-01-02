@@ -434,6 +434,30 @@ void TestCanonicalizeTrackedD3dSlots() {
   const bool z_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83430000u, zero_blk.data(), zero_blk.size(),
                                                                   host_map, {}, &empty_scratch, false);
   Check("CanonicalizeTrackedD3dSlots: zero slots do not copy into scratch", !z_mod && empty_scratch.empty());
+
+  // Planar-reflection water VS/PS slots (0x831A7914 / 0x831A791C, sub_827160F8) canonicalize identically without
+  // touching neighboring non-static slot 0x831A7910.
+  std::vector<uint8_t> w_host(0x10000, 0x00);
+  std::vector<uint8_t> w_join(0x10000, 0x00);
+  put_be32(w_host, 0x7910, 0x400EA850u);
+  put_be32(w_join, 0x7910, 0x400EA850u);
+  put_be32(w_host, 0x7914, 0x400EA850u);
+  put_be32(w_host, 0x791C, 0x400EAC30u);
+  put_be32(w_join, 0x7914, 0x400F1200u);
+  put_be32(w_join, 0x791C, 0x400F1600u);
+  const std::vector<std::pair<uint32_t, uint32_t>> w_hmap = {
+      {0x400EA850u, 0xE1000001u}, {0x400EAC30u, 0xE2000002u}};
+  const std::vector<std::pair<uint32_t, uint32_t>> w_jmap = {
+      {0x400F1200u, 0xE1000001u}, {0x400F1600u, 0xE2000002u}};
+  std::vector<uint8_t> wh_scratch, wj_scratch;
+  const bool wh_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x831A0000u, w_host.data(), w_host.size(),
+                                                                   w_hmap, {}, &wh_scratch, false);
+  const bool wj_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x831A0000u, w_join.data(), w_join.size(),
+                                                                   w_jmap, {}, &wj_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: water VS/PS slots 0x831A7914/1C canonicalize identically",
+        wh_mod && wj_mod && wh_scratch == wj_scratch &&
+        get_be32(wh_scratch, 0x7914) == 0xE1000001u && get_be32(wh_scratch, 0x791C) == 0xE2000002u &&
+        get_be32(wh_scratch, 0x7910) == 0x400EA850u);
 }
 
 }  // namespace

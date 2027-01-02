@@ -321,6 +321,54 @@ void TestComputeRulesCardLayout() {
     Check(ls_timer.has_value() && (*ls_timer - 18) > static_cast<int>(lay_ls.bottom),
           "loser-stays alpha152 card clears shifted timer below");
   }
+
+  // DOA2U Stages indicator across all 6 modes (with & without win-streak, alone and combined with Alpha-152).
+  {
+    Check(std::string(lr::kDoa2uStagesIndicatorText) == "DOA2U Stages: Required", "doa2u indicator copy");
+    Check(std::string(lr::kAlphaAndDoa2uIndicatorText) == "Alpha-152: ON  |  DOA2U: Req",
+          "combined alpha152 + doa2u indicator copy");
+    for (uint8_t mode = 0; mode <= 5; ++mode) {
+      for (bool streak : {false, true}) {
+        const lr::Rules base = lr::DecodeRoomRules(MakeBlock(mode, 0, 2, 2, 4));
+        Check(!base.doa2u_stages, "DecodeRoomRules leaves doa2u_stages false by default");
+        const auto lay_doa2u = lr::ComputeRulesCardLayout(base, streak, false, true);
+        CheckLayoutBounds(lay_doa2u, "doa2u only fits within kMaxBottomY");
+        Check(lay_doa2u.bottom <= lr::kMaxBottomY, "doa2u only bottom <= 590");
+        Check(!lay_doa2u.show_alpha152 && lay_doa2u.show_doa2u_stages, "doa2u only sets show_doa2u_stages");
+        Check(lay_doa2u.alpha152_text.x >= lay_doa2u.left &&
+                  lay_doa2u.alpha152_text.x + lay_doa2u.alpha152_text.max_width <= lay_doa2u.right,
+              "doa2u indicator text fits horizontally");
+
+        const auto lay_alpha = lr::ComputeRulesCardLayout(base, streak, true, false);
+        CheckLayoutBounds(lay_alpha, "alpha only fits within kMaxBottomY");
+        Check(lay_alpha.bottom <= lr::kMaxBottomY, "alpha only bottom <= 590");
+        Check(lay_alpha.show_alpha152 && !lay_alpha.show_doa2u_stages, "alpha only sets show_alpha152");
+
+        const auto lay_both = lr::ComputeRulesCardLayout(base, streak, true, true);
+        CheckLayoutBounds(lay_both, "alpha+doa2u fits within kMaxBottomY");
+        Check(lay_both.bottom <= lr::kMaxBottomY, "alpha+doa2u bottom <= 590");
+        Check(lay_both.show_alpha152 && lay_both.show_doa2u_stages, "both flags set when both active");
+        Check(std::abs(lay_both.panel_h - lay_alpha.panel_h) < 0.01f,
+              "alpha+doa2u combines onto one bottom row without extra height");
+        Check(lay_both.alpha152_text.x >= lay_both.left &&
+                  lay_both.alpha152_text.x + lay_both.alpha152_text.max_width <= lay_both.right,
+              "combined indicator text fits horizontally");
+
+        lr::Rules r_both = base;
+        r_both.doa2u_stages = true;
+        const auto lay_field = lr::ComputeRulesCardLayout(r_both, streak, true, false);
+        Check(lay_field.show_alpha152 && lay_field.show_doa2u_stages, "rules.doa2u_stages enables indicator");
+
+        const auto lay_cp = lr::ComputeRulesCardLayout(base, streak, false, false, true);
+        CheckLayoutBounds(lay_cp, "crossplay fits within kMaxBottomY");
+        Check(lay_cp.show_crossplay && !lay_cp.show_alpha152 && !lay_cp.show_doa2u_stages,
+              "crossplay sets show_crossplay exclusively");
+        Check(std::abs(lay_cp.panel_h - lay_alpha.panel_h) < 0.01f,
+              "crossplay reuses single indicator row height");
+      }
+    }
+    Check(std::string(lr::kCrossplayIndicatorText) == "Xbox 360 Crossplay (Delay)", "crossplay indicator copy");
+  }
 }
 
 }  // namespace

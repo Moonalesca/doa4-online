@@ -321,7 +321,11 @@ REX_HOOK_RAW(sub_828980E0) {
 #include <windows.h>
 #else
 #include <poll.h>
+#if defined(__APPLE__)
+#include <signal.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <rex/platform/thread.h>
@@ -1199,6 +1203,18 @@ extern "C" void doa4_wait_for_previous_instance() {
   if (!text) return;
   const pid_t pid = static_cast<pid_t>(std::strtoul(text, nullptr, 10));
   unsetenv("DOA4_WAIT_PID");  // not for our own children
+#if defined(__APPLE__)
+  if (pid <= 0) return;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (kill(pid, 0) == 0 || errno == EPERM) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      REXLOG_INFO("[doa4][LIFE] previous instance {} still running after 15 s; starting anyway", pid);
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REXLOG_INFO("[doa4][LIFE] previous instance {} has exited", pid);
+#else
   const int process = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
   if (process < 0) return;  // already gone
   pollfd exited{process, POLLIN, 0};
@@ -1206,6 +1222,7 @@ extern "C" void doa4_wait_for_previous_instance() {
   close(process);
   REXLOG_INFO("[doa4][LIFE] previous instance {} {}", pid,
               result > 0 ? "has exited" : "still running after 15 s; starting anyway");
+#endif
 }
 #endif
 

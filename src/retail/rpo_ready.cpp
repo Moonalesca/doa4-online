@@ -2,6 +2,8 @@
 #include "rpo_ready.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <mutex>
 
 namespace doa4::rpo::ready {
@@ -12,6 +14,7 @@ std::mutex g_hud_mu;
 HudState g_hud;
 uint64_t g_hud_ms = 0;
 bool g_hud_valid = false;
+std::atomic<bool> g_turn_notify_pending{false};
 
 bool ModeEnabled(uint8_t room_mode) { return room_mode != 1 && room_mode != 2; }
 
@@ -78,6 +81,7 @@ void State::Reset() {
   local_ready_ = false;
   local_backing_out_ = false;
   leader_wants_continue_ = false;
+  challenger_notified_ = false;
 }
 
 TickOutput State::Tick(const TickInput& in) {
@@ -187,6 +191,10 @@ TickOutput State::Tick(const TickInput& in) {
     }
     out.hud.mode = HudMode::kChallengerWait;
     out.hud.secs_left = secs;
+    if (!challenger_notified_) {
+      challenger_notified_ = true;
+      out.notify_challenger_turn = true;
+    }
     if (!has_sent_ || force_send || (in.now_ms >= last_send_ms_ && (in.now_ms - last_send_ms_) >= kHeartbeatMs)) {
       out.send_to_leader = Packet{Kind::kWait, in.local_xuid, in.queue_gen, secs};
       has_sent_ = true;
@@ -217,6 +225,76 @@ HudState PublishedHud(uint64_t now_ms) {
     return HudState{};
   }
   return g_hud;
+}
+
+void NoteChallengerTurn() { g_turn_notify_pending.store(true, std::memory_order_release); }
+
+bool TakeChallengerTurnNotification() { return g_turn_notify_pending.exchange(false, std::memory_order_acq_rel); }
+
+std::vector<uint8_t> BuildTurnChimeWav(int volume_percent) {
+  const int clamped_pct = ClampTurnChimeVolumePercent(volume_percent);
+  const double gain = 0.30 * (static_cast<double>(clamped_pct) / 100.0);
+  constexpr uint32_t kRate = kTurnChimeSampleRate;
+  constexpr uint32_t kTotalMs = 360u;
+  constexpr uint32_t kSamples = (kRate * kTotalMs) / 1000u;
+  constexpr uint32_t kDataBytes = kSamples * 2u;
+  constexpr uint32_t kRiffSize = 36u + kDataBytes;
+  constexpr double kTwoPi = 6.28318530717958647692;
+
+  std::vector<uint8_t> wav;
+  wav.reserve(44u + kDataBytes);
+  auto push_u16 = [&](uint16_t v) {
+    wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+  };
+  auto push_u32 = [&](uint32_t v) {
+    wav.push_back(static_cast<uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    wav.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    wav.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+  };
+  auto push_tag = [&](const char tag[4]) {
+    for (int i = 0; i < 4; ++i) wav.push_back(static_cast<uint8_t>(tag[i]));
+  };
+
+  // Standard 44-byte PCM RIFF/WAVE header (16-bit mono @ 44100 Hz).
+  push_tag("RIFF");
+  push_u32(kRiffSize);
+  push_tag("WAVE");
+  push_tag("fmt ");
+  push_u32(16u);         // PCM fmt chunk size
+  push_u16(1u);          // WAVE_FORMAT_PCM
+  push_u16(1u);          // mono
+  push_u32(kRate);       // sample rate
+  push_u32(kRate * 2u);  // byte rate
+  push_u16(2u);          // block align
+  push_u16(16u);         // bits per sample
+  push_tag("data");
+  push_u32(kDataBytes);
+
+  // Two-note ascending chime (G5 783.99 Hz -> C6 1046.50 Hz) with soft 2nd harmonic and smooth envelopes.
+  auto synth_note = [](double local_s, double dur_s, double freq_hz, double decay) -> double {
+    if (local_s < 0.0 || local_s >= dur_s) return 0.0;
+    const double attack = std::min(1.0, local_s / 0.005);
+    const double release = std::min(1.0, (dur_s - local_s) / 0.015);
+    const double env = attack * release * std::exp(-decay * local_s);
+    const double tone = std::sin(kTwoPi * freq_hz * local_s) + 0.22 * std::sin(kTwoPi * (2.0 * freq_hz) * local_s);
+    return env * tone;
+  };
+
+  for (uint32_t i = 0; i < kSamples; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(kRate);
+    double sample = 0.0;
+    if (t < 0.150) {
+      sample = synth_note(t, 0.150, 783.99, 15.0);
+    } else if (t >= 0.175) {
+      sample = synth_note(t - 0.175, 0.185, 1046.50, 11.0);
+    }
+    const double scaled = std::clamp(sample * gain, -1.0, 1.0);
+    const int16_t pcm = static_cast<int16_t>(std::lround(scaled * 32767.0));
+    push_u16(static_cast<uint16_t>(pcm));
+  }
+  return wav;
 }
 
 }  // namespace doa4::rpo::ready

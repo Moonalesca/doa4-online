@@ -105,16 +105,13 @@ bool RemoveLink(const fs::path& path, std::string* error) {
 
 constexpr const char* kUnexpected = "an unexpected error";                 // P16, D6
 constexpr const char* kDamaged = "the download was damaged";               // spec 4.4
-constexpr const char* kNoFileYet = "this release has no importer file yet";  // P9
 constexpr const char* kNotWritten = "the download could not be written";
-constexpr const char* kLockRefused = "another copy of the game is downloading the importer";  // D4
-constexpr const char* kCleanUpLockRefused = "another copy of the game holds the importer lock: nothing cleaned";
-// Final Minor 2, worded per text fix N1b: also printed after this copy's own R-PF5 repair, so it names no other copy.
-constexpr const char* kAlreadyCurrentLog = "the current importer is already in place: nothing downloaded";
 
-// "the importer lock could not be created (error <n>)" (final review Minor 5), for GetImporter and CleanUpAtStart.
-std::string LockNotCreatedText(unsigned long error) {
-  return "the importer lock could not be created (error " + std::to_string(error) + ")";
+std::string The(const Package& package, const char* rest) { return "the " + std::string(package.noun) + rest; }
+
+// "the importer lock could not be created (error <n>)" (final review Minor 5), for GetPackage and CleanUpAtStart.
+std::string LockNotCreatedText(const Package& package, unsigned long error) {
+  return The(package, " lock could not be created (error ") + std::to_string(error) + ")";
 }
 
 // D10: a failed rename is tried again up to 10 times, 200 ms apart (a scanner holding a freshly written file).
@@ -147,12 +144,6 @@ bool RenameRetrying(const fs::path& from, const fs::path& to, std::error_code& e
     if (retry == kRenameRetries || !Present(from)) return false;
     std::this_thread::sleep_for(kRenameWait);
   }
-}
-
-// make_preferred: kPythonRel's '/' become '\' on Windows, so the native string (the flow passes the same path to
-// CreateProcessW) holds no '/', which a "\\?\" exe folder would read as part of a name (T3-m1).
-fs::path PythonPath(const fs::path& exe_folder) {
-  return (exe_folder / kFolder / PathFromUtf8(kPythonRel)).make_preferred();
 }
 
 // The flow's FormatMB rule (doa4_doa2u_import_flow.cpp): ceil(bytes / 2^20), "<n> MB".
@@ -199,15 +190,15 @@ std::string FolderIdentity(const fs::path& exe_folder) {
   return Utf8(fs::path(text));
 }
 
-// D4's mutex name: "Local\doa4-doa2u-importer-" + 16 lower hex of FNV-1a 64 over FolderIdentity(exe folder).
-std::wstring LockName(const fs::path& exe_folder) {
+// D4's mutex name: "Local\" + lock_name + 16 lower hex of FNV-1a 64 over FolderIdentity(exe folder).
+std::wstring LockName(const Package& package, const fs::path& exe_folder) {
   uint64_t hash = 14695981039346656037ull;
   for (const char c : FolderIdentity(exe_folder)) {
     hash ^= static_cast<unsigned char>(c);
     hash *= 1099511628211ull;
   }
   static constexpr char kHex[] = "0123456789abcdef";
-  std::wstring name = L"Local\\doa4-doa2u-importer-";
+  std::wstring name = L"Local\\" + std::wstring(package.lock_name.begin(), package.lock_name.end());
   for (int shift = 60; shift >= 0; shift -= 4) name += wchar_t(kHex[(hash >> shift) & 0xF]);
   return name;
 }
@@ -227,22 +218,24 @@ GetResult DownloadFailed(FailCause cause, std::string detail, std::string log) {
 // Text fix N4: GetImporter's early kOk leaves Start's doa2u_download behind; remove it only when it is an empty real
 // folder (fs::remove cannot remove a folder that holds anything; a link or a file of that name is not touched). A
 // failure is logged, never thrown.
-void RemoveEmptyDownloadFolder(const fs::path& exe, std::string* log) {
-  const fs::path folder = exe / kDownloadFolder;
+void RemoveEmptyDownloadFolder(const Package& package, const fs::path& exe, std::string* log) {
+  const std::string name = DownloadFolder(package);
+  const fs::path folder = exe / name;
   std::error_code ec;
   if (fs::symlink_status(folder, ec).type() != fs::file_type::directory) return;
   fs::remove(folder, ec);
-  if (ec) AddLog(log, std::string("left ") + kDownloadFolder + " for the next start: " + ec.message());
+  if (ec) AddLog(log, "left " + name + " for the next start: " + ec.message());
 }
 
 // Spec 4.3 steps 1-5, with the folder lock held. *clean_up = false when the outcome must leave the work folders as
 // they are (the D5 repair failed: the old importer is in doa2u.old).
-GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const std::function<bool()>& cancelled,
-                const std::function<void(const GetProgress&)>& progress, int swap_fail_at, bool* clean_up) {
+GetResult Steps(const Package& package, const fs::path& exe, const Pin& pin, const GetDeps& deps,
+                const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
+                int swap_fail_at, bool* clean_up) {
   using O = GetResult::Outcome;
   using Step = GetProgress::Step;
   const auto is_cancelled = [&] { return cancelled && cancelled(); };
-  const fs::path current = exe / kFolder, old = exe / kOldFolder;
+  const fs::path current = exe / package.folder, old = exe / OldFolder(package);
 
   // R-PF5: a swap whose rename back failed (D5) left the old importer in doa2u.old; put it back before anything else,
   // so step 0 of this swap cannot delete it.
@@ -250,21 +243,23 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
     std::error_code ec;
     if (!RenameRetrying(old, current, ec)) {
       *clean_up = false;
-      return Failed(O::kUnpackFailed, kInUseText, "putting doa2u.old back before the download, " + RenameText(old, current, ec));
+      return Failed(O::kUnpackFailed, InUseText(package),
+                    "putting " + OldFolder(package) + " back before the download, " + RenameText(old, current, ec));
     }
   }
 
   // Final review Minor 2: Start's Decide ran before the lock; another copy from this folder may have put the pin's
   // importer in place since (or this copy's own repair above did). Read again under the lock: then nothing is
   // requested and nothing is touched but an empty doa2u_download (N4); downloaded stays false (N1a).
-  if (Decide(exe, pin) == Need::kUse) {
-    GetResult current{O::kOk, "", kAlreadyCurrentLog};
-    RemoveEmptyDownloadFolder(exe, &current.log);
+  if (Decide(package, exe, pin) == Need::kUse) {
+    // worded per text fix N1b: also printed after this copy's own R-PF5 repair, so it names no other copy
+    GetResult current{O::kOk, "", "the current " + std::string(package.noun) + " is already in place: nothing downloaded"};
+    RemoveEmptyDownloadFolder(package, exe, &current.log);
     return current;
   }
 
   // Step 1: the GET, into <exe>/doa2u_download/<name>.part, capped at zip_bytes.
-  const fs::path folder = exe / kDownloadFolder;
+  const fs::path folder = exe / DownloadFolder(package);
   const fs::path part = folder / PathFromUtf8(pin.name + ".part");
   const std::string url = DownloadUrl(deps.repo, deps.tag, pin);
   std::error_code ec;
@@ -311,7 +306,10 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
                             "the download passed the pin's " + std::to_string(pin.zip_bytes) + " bytes");
     }
     if (write_failed) return DownloadFailed(FailCause::kNotWritten, kNotWritten, "writing " + Utf8(part) + " failed");
-    if (error == "HTTP 404") return DownloadFailed(FailCause::kNoFileYet, kNoFileYet, error + " for " + url);
+    if (error == "HTTP 404") {
+      return DownloadFailed(FailCause::kNoFileYet, "this release has no " + std::string(package.noun) + " file yet",
+                            error + " for " + url);  // P9
+    }
     if (error.empty()) {
       return DownloadFailed(FailCause::kUnexpected, kUnexpected, "the GET failed without an error text: " + url);
     }
@@ -339,7 +337,7 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   // Steps 3-4: the unpack, into exactly <exe>/doa2u_new.
   if (is_cancelled()) return Failed(O::kCancelled, "", "");
   const UnpackResult unpacked =
-      deps.unpack(part, exe / kNewFolder, pin, cancelled, [&progress](uint32_t done, uint32_t total) {
+      deps.unpack(part, exe / NewFolder(package), pin, cancelled, [&progress](uint32_t done, uint32_t total) {
         if (progress) progress(GetProgress{Step::kUnpack, done, total});
       });
   if (unpacked.outcome == UnpackResult::Outcome::kRefused) {
@@ -353,14 +351,14 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   // clean-up and only logged.
   if (is_cancelled()) return Failed(O::kCancelled, "", "");
   std::string swap_log;
-  const std::string swap = SwapIn(exe, &swap_log, swap_fail_at);
+  const std::string swap = SwapIn(package, exe, &swap_log, swap_fail_at);
   if (!swap.empty()) return Failed(O::kUnpackFailed, swap, swap_log);
   GetResult done{O::kOk, "", ""};
   done.downloaded = true;  // N1a
-  for (const char* name : {kOldFolder, kNewFolder, kDownloadFolder}) {
+  for (const std::string& name : {OldFolder(package), NewFolder(package), DownloadFolder(package)}) {
     std::string remove_error;
-    if (!RemoveWorkFolder(exe, name, &remove_error)) {
-      AddLog(&done.log, std::string("left ") + name + " for the next start: " + remove_error);
+    if (!RemoveWorkFolder(package, exe, name, &remove_error)) {
+      AddLog(&done.log, "left " + name + " for the next start: " + remove_error);
     }
   }
   return done;
@@ -368,8 +366,24 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
 
 }  // namespace
 
+std::string OldFolder(const Package& package) { return std::string(package.folder) + ".old"; }
+std::string NewFolder(const Package& package) { return std::string(package.folder) + "_new"; }
+std::string DownloadFolder(const Package& package) { return std::string(package.folder) + "_download"; }
+std::string InUseText(const Package& package) { return The(package, " folder is in use"); }
+
+// make_preferred: required_file's '/' become '\' on Windows, so the native string (the flow passes the same path to
+// CreateProcessW) holds no '/', which a "\\?\" exe folder would read as part of a name (T3-m1).
+fs::path RequiredFile(const Package& package, const fs::path& exe_folder) {
+  return (exe_folder / package.folder / PathFromUtf8(package.required_file)).make_preferred();
+}
+
 std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_directory, bool supported,
                          bool encrypted, std::set<std::string>* seen_folded) {
+  return EntryProblem(kImporterPackage, name, external_attr, is_directory, supported, encrypted, seen_folded);
+}
+
+std::string EntryProblem(const Package& package, std::string_view name, uint32_t external_attr, bool is_directory,
+                         bool supported, bool encrypted, std::set<std::string>* seen_folded) {
   if (((external_attr >> 16) & 0xF000) == 0xA000 || (external_attr & 0x400)) return "a link";
   if (encrypted) return "an encrypted entry";
   if (!supported) return "an unsupported compression";
@@ -379,9 +393,9 @@ std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_
   if (name.find('\\') != std::string_view::npos) return "a backslash";
   if (name.find(':') != std::string_view::npos) return "a colon";
   if (!name.empty() && name.front() == '/') return "an absolute path";
-  static constexpr std::string_view kPrefix = "doa2u/";
-  if (name.substr(0, kPrefix.size()) != kPrefix) return "outside doa2u/";
-  const std::string_view rest = name.substr(kPrefix.size());
+  const std::string prefix = std::string(package.folder) + "/";
+  if (name.substr(0, prefix.size()) != prefix) return "outside " + prefix;
+  const std::string_view rest = name.substr(prefix.size());
   if (rest.empty()) return "an empty name";
   if (is_directory || rest.back() == '/') return "a folder entry";
   size_t start = 0;
@@ -400,8 +414,10 @@ std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_
   return "";
 }
 
-std::optional<Marker> ReadMarker(const fs::path& doa2u_folder) {
-  std::ifstream in(doa2u_folder / kMarkerName, std::ios::binary);
+std::optional<Marker> ReadMarker(const fs::path& doa2u_folder) { return ReadMarker(kImporterPackage, doa2u_folder); }
+
+std::optional<Marker> ReadMarker(const Package& package, const fs::path& package_folder) {
+  std::ifstream in(package_folder / package.marker, std::ios::binary);
   if (!in) return std::nullopt;
   std::string text(4096, '\0');
   in.read(text.data(), std::streamsize(text.size()));
@@ -477,12 +493,14 @@ bool RemoveTreeNoLinks(const fs::path& folder, std::string* error) {
 
 // ---- The download step -----------------------------------------------------------------------------------------------
 
-Need Decide(const fs::path& exe_folder, const std::optional<Pin>& pin) {
+Need Decide(const fs::path& exe_folder, const std::optional<Pin>& pin) { return Decide(kImporterPackage, exe_folder, pin); }
+
+Need Decide(const Package& package, const fs::path& exe_folder, const std::optional<Pin>& pin) {
   std::error_code ec;
-  const bool python = fs::is_regular_file(fs::status(PythonPath(exe_folder), ec));
-  if (!pin) return python ? Need::kUse : Need::kMissing;
-  const std::optional<Marker> marker = ReadMarker(exe_folder / kFolder);
-  return (marker && marker->content_id == pin->content_id && python) ? Need::kUse : Need::kDownload;
+  const bool usable = fs::is_regular_file(fs::status(RequiredFile(package, exe_folder), ec));
+  if (!pin) return usable ? Need::kUse : Need::kMissing;
+  const std::optional<Marker> marker = ReadMarker(package, exe_folder / package.folder);
+  return (marker && marker->content_id == pin->content_id && usable) ? Need::kUse : Need::kDownload;
 }
 
 std::string DownloadNote(const fs::path& exe_folder, const std::optional<Pin>& pin) {
@@ -501,7 +519,11 @@ bool SameDrive(const fs::path& a, const fs::path& b) {
 }
 
 bool RemoveWorkFolder(const fs::path& exe_folder, std::string_view name, std::string* error) {
-  if (name != kOldFolder && name != kNewFolder && name != kDownloadFolder) {
+  return RemoveWorkFolder(kImporterPackage, exe_folder, name, error);
+}
+
+bool RemoveWorkFolder(const Package& package, const fs::path& exe_folder, std::string_view name, std::string* error) {
+  if (name != OldFolder(package) && name != NewFolder(package) && name != DownloadFolder(package)) {
     if (error) *error = "not a work folder: \"" + std::string(name) + "\"";
     return false;
   }
@@ -513,96 +535,109 @@ bool RemoveWorkFolder(const fs::path& exe_folder, std::string_view name, std::st
 }
 
 std::string SwapIn(const fs::path& exe_folder, std::string* log, int fail_at) {
-  const fs::path current = exe_folder / kFolder, old = exe_folder / kOldFolder;
-  const fs::path incoming = exe_folder / kNewFolder / kFolder;
+  return SwapIn(kImporterPackage, exe_folder, log, fail_at);
+}
+
+// The comments name the importer's folders.
+std::string SwapIn(const Package& package, const fs::path& exe_folder, std::string* log, int fail_at) {
+  const std::string name(package.folder), old_name = OldFolder(package), in_use = InUseText(package);
+  const std::string incoming_name = NewFolder(package) + "/" + name;
+  const fs::path current = exe_folder / name, old = exe_folder / old_name;
+  const fs::path incoming = exe_folder / NewFolder(package) / name;
 
   // Step 0: a leftover doa2u.old goes first (P8); failing that, the swap is refused. Never when doa2u is missing: then
   // doa2u.old is the only importer (a D5 state; ruling T2-I2).
   if (fail_at == 0) {
-    AddLog(log, "swap step 0 (remove doa2u.old): failed by the test");
-    return kInUseText;
+    AddLog(log, "swap step 0 (remove " + old_name + "): failed by the test");
+    return in_use;
   }
   if (!Present(current) && Present(old)) {
-    AddLog(log, "swap step 0: doa2u is missing and doa2u.old holds the old importer, so it is not removed");
-    return kInUseText;
+    AddLog(log, "swap step 0: " + name + " is missing and " + old_name + " holds the old " + std::string(package.noun) +
+                    ", so it is not removed");
+    return in_use;
   }
   std::string error;
-  if (!RemoveWorkFolder(exe_folder, kOldFolder, &error)) {
-    AddLog(log, "swap step 0, removing the leftover doa2u.old: " + error);
-    return kInUseText;
+  if (!RemoveWorkFolder(package, exe_folder, old_name, &error)) {
+    AddLog(log, "swap step 0, removing the leftover " + old_name + ": " + error);
+    return in_use;
   }
 
   // Step 1: doa2u -> doa2u.old (skipped when there is no doa2u: the first download).
   if (fail_at == 1) {
-    AddLog(log, "swap step 1 (doa2u -> doa2u.old): failed by the test");
-    return kInUseText;
+    AddLog(log, "swap step 1 (" + name + " -> " + old_name + "): failed by the test");
+    return in_use;
   }
   const bool had_current = Present(current);
   std::error_code ec;
   if (had_current && !RenameRetrying(current, old, ec)) {
     AddLog(log, "swap step 1, " + RenameText(current, old, ec));
-    return kInUseText;
+    return in_use;
   }
 
   // Step 2: doa2u_new/doa2u -> doa2u; on failure doa2u.old goes back.
   if (fail_at == 2 || fail_at == 3) {
-    AddLog(log, "swap step 2 (doa2u_new/doa2u -> doa2u): failed by the test");
+    AddLog(log, "swap step 2 (" + incoming_name + " -> " + name + "): failed by the test");
   } else if (RenameRetrying(incoming, current, ec)) {
     return "";
   } else {
     AddLog(log, "swap step 2, " + RenameText(incoming, current, ec));
   }
   if (had_current) {
+    const std::string put_back = "the next start puts the old " + std::string(package.noun) + " back";
     if (fail_at == 3) {
-      AddLog(log, "renaming doa2u.old back (failed by the test): " + std::string(kPutBackNote));
+      AddLog(log, "renaming " + old_name + " back (failed by the test): " + put_back);
     } else if (!RenameRetrying(old, current, ec)) {
-      AddLog(log, "renaming doa2u.old back, " + RenameText(old, current, ec) + ": " + std::string(kPutBackNote));
+      AddLog(log, "renaming " + old_name + " back, " + RenameText(old, current, ec) + ": " + put_back);
     }
   }
-  return kInUseText;
+  return in_use;
 }
 
-std::vector<std::string> CleanUpAtStart(const fs::path& exe_folder) {
+std::vector<std::string> CleanUpAtStart(const fs::path& exe_folder) { return CleanUpAtStart(kImporterPackage, exe_folder); }
+
+std::vector<std::string> CleanUpAtStart(const Package& package, const fs::path& exe_folder) {
   try {
-    const FolderLock lock(exe_folder);
+    const FolderLock lock(package, exe_folder);
     if (!lock.held()) {  // FF-C4: a lock not created is not a lock held by another copy
-      if (lock.create_error() != 0) return {LockNotCreatedText(lock.create_error()) + ": nothing cleaned"};
-      return {kCleanUpLockRefused};
+      if (lock.create_error() != 0) return {LockNotCreatedText(package, lock.create_error()) + ": nothing cleaned"};
+      return {"another copy of the game holds the " + std::string(package.noun) + " lock: nothing cleaned"};
     }
     if (!AbsoluteFolder(exe_folder)) return {"the game folder is not an absolute path: nothing cleaned"};
     std::vector<std::string> notes;
-    const fs::path current = exe_folder / kFolder, old = exe_folder / kOldFolder;
+    const std::string old_name = OldFolder(package);
+    const fs::path current = exe_folder / package.folder, old = exe_folder / old_name;
     if (!Present(current) && Present(old)) {
       std::error_code ec;
       if (RenameRetrying(old, current, ec)) {
-        notes.push_back("renamed doa2u.old back to doa2u (a download had stopped between its renames)");
+        notes.push_back("renamed " + old_name + " back to " + std::string(package.folder) +
+                        " (a download had stopped between its renames)");
       } else {
-        notes.push_back("could not put doa2u.old back: " + RenameText(old, current, ec));
+        notes.push_back("could not put " + old_name + " back: " + RenameText(old, current, ec));
       }
     }
-    const auto remove = [&](const char* name) {
+    const auto remove = [&](const std::string& name) {
       if (!Present(exe_folder / name)) return;
       std::string error;
-      if (RemoveWorkFolder(exe_folder, name, &error)) {
-        notes.push_back(std::string("removed ") + name);
+      if (RemoveWorkFolder(package, exe_folder, name, &error)) {
+        notes.push_back("removed " + name);
       } else {
-        notes.push_back(std::string("could not remove ") + name + ": " + error);
+        notes.push_back("could not remove " + name + ": " + error);
       }
     };
-    if (Present(current)) remove(kOldFolder);  // never the only importer
-    remove(kNewFolder);
-    remove(kDownloadFolder);
+    if (Present(current)) remove(old_name);  // never the only one
+    remove(NewFolder(package));
+    remove(DownloadFolder(package));
     return notes;
   } catch (const std::exception& e) {
-    return {std::string("the importer clean-up stopped: ") + e.what()};
+    return {The(package, " clean-up stopped: ") + e.what()};
   } catch (...) {
-    return {"the importer clean-up stopped: unknown exception"};
+    return {The(package, " clean-up stopped: unknown exception")};
   }
 }
 
 #ifdef _WIN32
-FolderLock::FolderLock(const fs::path& exe_folder) {
-  const HANDLE mutex = CreateMutexW(nullptr, FALSE, LockName(exe_folder).c_str());
+FolderLock::FolderLock(const Package& package, const fs::path& exe_folder) {
+  const HANDLE mutex = CreateMutexW(nullptr, FALSE, LockName(package, exe_folder).c_str());
   if (!mutex) {
     // final review Minor 5: a lock not created is not a lock held elsewhere; GetImporter's log says which
     create_error_ = GetLastError();
@@ -642,7 +677,7 @@ bool EnsurePrivateLockDir(const fs::path& dir, unsigned long* err_out) {
   return true;
 }
 
-bool PosixLockPath(const fs::path& exe_folder, std::string* out_path, unsigned long* err_out) {
+bool PosixLockPath(const Package& package, const fs::path& exe_folder, std::string* out_path, unsigned long* err_out) {
   std::error_code ec;
   fs::path canon = fs::weakly_canonical(exe_folder, ec);
   std::string id = Utf8((ec || canon.empty()) ? exe_folder : canon);
@@ -653,7 +688,7 @@ bool PosixLockPath(const fs::path& exe_folder, std::string* out_path, unsigned l
     hash *= 1099511628211ull;
   }
   static constexpr char kHex[] = "0123456789abcdef";
-  std::string name = "doa4-doa2u-importer-";
+  std::string name(package.lock_name);
   for (int shift = 60; shift >= 0; shift -= 4) name += kHex[(hash >> shift) & 0xF];
   name += ".lock";
 
@@ -678,9 +713,9 @@ bool PosixLockPath(const fs::path& exe_folder, std::string* out_path, unsigned l
 }
 }  // namespace
 
-FolderLock::FolderLock(const fs::path& exe_folder) {
+FolderLock::FolderLock(const Package& package, const fs::path& exe_folder) {
   std::string p;
-  if (!PosixLockPath(exe_folder, &p, &create_error_)) return;
+  if (!PosixLockPath(package, exe_folder, &p, &create_error_)) return;
   const int fd = ::open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) {
     create_error_ = static_cast<unsigned long>(errno);
@@ -705,41 +740,49 @@ FolderLock::~FolderLock() {
 }
 #endif
 
+FolderLock::FolderLock(const fs::path& exe_folder) : FolderLock(kImporterPackage, exe_folder) {}
 bool FolderLock::held() const { return held_; }
 unsigned long FolderLock::create_error() const { return create_error_; }
 
 GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps& deps,
                       const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
                       int swap_fail_at) {
+  return GetPackage(kImporterPackage, exe_folder, pin, deps, cancelled, progress, swap_fail_at);
+}
+
+GetResult GetPackage(const Package& package, const fs::path& exe_folder, const Pin& pin, const GetDeps& deps,
+                     const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
+                     int swap_fail_at) {
   using O = GetResult::Outcome;
   try {
     if (!AbsoluteFolder(exe_folder)) {
       return DownloadFailed(FailCause::kUnexpected, kUnexpected,
                             "the game folder is not an absolute path: " + Utf8(exe_folder));
     }
-    const FolderLock lock(exe_folder);
+    const FolderLock lock(package, exe_folder);
     if (!lock.held()) {
       // Review M3: a lock that could not be created is not held by another copy; the player is not told to wait for
       // one (class unexpected, with its manual route). The system error stays in the log (final review Minor 5).
       if (lock.create_error() != 0) {
-        return DownloadFailed(FailCause::kUnexpected, kUnexpected, LockNotCreatedText(lock.create_error()));
+        return DownloadFailed(FailCause::kUnexpected, kUnexpected, LockNotCreatedText(package, lock.create_error()));
       }
-      return DownloadFailed(FailCause::kOtherCopy, kLockRefused, "the importer lock is held: nothing touched");
+      return DownloadFailed(FailCause::kOtherCopy, "another copy of the game is downloading the " + std::string(package.noun),
+                            The(package, " lock is held: nothing touched"));  // D4
     }
     // From here on the lock is held: a failure removes doa2u_new and doa2u_download (R-PF4: never before).
     GetResult result;
     bool clean_up = true;
     try {
-      result = Steps(exe_folder, pin, deps, cancelled, progress, swap_fail_at, &clean_up);
+      result = Steps(package, exe_folder, pin, deps, cancelled, progress, swap_fail_at, &clean_up);
     } catch (const std::exception& e) {
       result = DownloadFailed(FailCause::kUnexpected, kUnexpected, std::string("exception: ") + e.what());
     } catch (...) {
       result = DownloadFailed(FailCause::kUnexpected, kUnexpected, "unknown exception");
     }
     if (result.outcome != O::kOk && clean_up) {
-      for (const char* name : {kNewFolder, kDownloadFolder}) {
+      for (const std::string& name : {NewFolder(package), DownloadFolder(package)}) {
         std::string error;
-        if (!RemoveWorkFolder(exe_folder, name, &error)) AddLog(&result.log, std::string("removing ") + name + ": " + error);
+        if (!RemoveWorkFolder(package, exe_folder, name, &error)) AddLog(&result.log, "removing " + name + ": " + error);
       }
     }
     return result;

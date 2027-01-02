@@ -118,6 +118,9 @@ inline constexpr const char* kRetailRoomText = np::online::kRetailRoomText;
 // for kOffline, kRestarting and kInSession (a relaunch already under way is refused by the app's relaunch provider, not
 // by a disconnect).
 bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_session);
+// A direct-connection lobby that is with another player or on its way to one; not one that only waits for somebody. The upscaling of
+// the DOA2U stages ends for it (doa4_doa2u_stage_choice.h).
+bool LobbyPastHosting(np::online::State state);
 
 // join_host_note texts for the swimsuit import (the note order is kRetailRoomText, kRestartText, kSuitsRestartText,
 // kBusyText, kSuitsBusyText, doa2u_import::kBusyText, then doa3_import::kBusyText).
@@ -204,6 +207,13 @@ std::vector<const std::string*> UnwrappedNotes(const View& v);
 // is a guard: nothing but a fixed GitHub URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
 std::string RepoPageUrl(std::string_view repo);
 std::string ReleasesPageUrl(std::string_view repo);
+// The official DOA4 Online Discord server invite code and validated invite URL ("https://discord.gg/" + code) when
+// code is non-empty and every character is in [A-Za-z0-9-]; else "" (same OS-launch guard as RepoPageUrl).
+inline constexpr const char* kDiscordInviteCode = "3VtKVreXww";
+std::string DiscordInviteUrl(std::string_view code);
+// Compact inline installed version label ("Installed: <ver>") shown beside the update controls in the Game tab,
+// stripping any "alpha-v", "v", or "V" prefix; returns "" when empty or nothing remains after stripping.
+std::string InlineInstalledVersion(std::string_view release);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the
 // host pressed Start, the joiner accepted: the games are about to restart). The seven controls below and the input delay

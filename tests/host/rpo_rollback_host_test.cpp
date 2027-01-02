@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -271,21 +272,44 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(100, 101, 2, 17, &ema);  // raw_ahead = 100 - 99 - 0.51 = 0.49
   CHECK(us == 16667);
 
-  // Genuinely behind peer (<= -0.75f): gentle 16000 us catch-up (~62.5 Hz).
+  // Mildly behind peer (-0.75f < ema <= -0.45f, e.g. 1-frame round-transition hitch at 120 ms RTT):
+  // gentle catch-up (16367..16617 us, ~60.2-61.1 Hz, never below 60 FPS).
+  ema = -0.60f;
+  us = ComputeFramePaceUs(100, 100, 3, 120, &ema);  // raw_ahead = 100 - 97 - 3.60 = -0.60
+  CHECK(us >= 16367 && us <= 16617);
+
+  // Genuinely behind peer (<= -0.75f): 16000 us catch-up (~62.5 Hz).
   ema = -1.5f;
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // +1.68 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): still inside wide deadband (-0.75, +2.50)
-  // so normal Tag variance never slows the 60 Hz clock!
-  ema = 1.68f;
-  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  // 1v1 synced upper deadband (+0.55f < +0.65f): still exact 16667 us (no mutual braking under quantization + jitter).
+  ema = 0.55f;
+  us = ComputeFramePaceUs(100, 100, 2, 48, &ema);  // raw_ahead = 100 - 98 - 1.44 = +0.56
   CHECK(us == 16667);
 
-  // +3.0 frames ahead (ema >= 2.50): gentle braking above 16667 us, capped at +500 us (17167 us, >= 58.25 Hz).
+  // 1v1 ahead by ~0.7..1.0 frame (079.log M2/M6/M8 ran at +0.68..+0.88 while opponent ran at -0.68..-1.32):
+  // gentle micro-brake (16697..16792 us, >= 59.55 Hz) so an ahead peer still converges even against a 60 Hz-locked
+  // opponent; multi-peer Tag still holds exact 16667 us up to +2.50f.
+  ema = 0.68f;
+  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);  // raw_ahead = 100 - 98 - 1.32 = +0.68
+  CHECK(us >= 16697 && us <= 16792);
+  ema = 1.00f;
+  us = ComputeFramePaceUs(100, 100, 2, 33, &ema);  // raw_ahead = 100 - 98 - 1.0 = +1.00
+  CHECK(us >= 16697 && us <= 16792);
+  ema = 1.68f;
+  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us >= 16697 && us <= 16792);
+  {
+    const std::array<PeerPaceSample, 2> tag_peers = {{{99u, 44u}, {99u, 44u}}};
+    float tag_ema = 1.68f;
+    CHECK(ComputeFramePaceUs(100u, tag_peers, 2u, &tag_ema) == 16667);
+  }
+
+  // +3.0 frames ahead (ema >= 2.50): gentle braking above micro-brake band, capped at +500 us (17167 us, >= 58.25 Hz).
   ema = 3.0f;
   us = ComputeFramePaceUs(100, 98, 2, 33, &ema);  // raw_ahead = 100 - 96 - 1.0 = 3.0
-  CHECK(us > 16667 && us < 17167);
+  CHECK(us > 16792 && us < 17167);
 
   // +4.0 frames ahead: brakes harder than +3.0f, still <= 17167 us.
   ema = 4.0f;
@@ -1611,6 +1635,150 @@ void TestStallResendRangeCooldownAndDiag() {
   CHECK(eng.Summary().window_stalls == 0u);
 }
 
+void TestProactiveResendDoesNotStarveStallBurst() {
+  // Regression for dead_or_alive_4_237.log Match 5 (L8876: wstall frames=10 resends=0):
+  // 1) Even if NeedsProactiveResend fired 10 ms earlier on tick 15 (before hitting window edge),
+  //    CollectMissingTicksForStall on tick 16 MUST NOT be suppressed by NeedsProactiveResend's cooldown.
+  // 2) Once at the window edge (current_tick - confirmed_tick_ >= window_), NeedsProactiveResend yields
+  //    so OnFrameHead does not send a redundant single-path request ahead of OnMatchStepPre's both-paths burst.
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xBB02u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 1; t <= 8; ++t) eng.OnRemoteInput(0xBB02u, 0x2222u, t, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 8u);
+
+  uint32_t p_idx = 99u, req_t = 0u;
+  // Tick 15 (7 ticks past confirmed=8 < window 8): proactive resend fires at t=1000000 us.
+  CHECK(eng.NeedsProactiveResend(15u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+
+  // 16 ms later, tick 16 hits the window edge (16 - 8 == 8 >= window):
+  // NeedsProactiveResend yields (returns false), and CollectMissingTicksForStall fires immediately!
+  CHECK(!eng.NeedsProactiveResend(16u, 2u, 1016000, 60000, &p_idx, &req_t, 6u));
+  std::array<StallResendReq, kMaxWindow> reqs{};
+  bool any_gap = false;
+  const size_t n = eng.CollectMissingTicksForStall(16u, 1016000, 50000, reqs, &any_gap);
+  CHECK(n == kMaxStallBurst);
+  CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 9u);
+  // Stall cooldown still throttles back-to-back stall bursts within 50 ms.
+  CHECK(eng.CollectMissingTicksForStall(16u, 1032000, 50000, reqs, &any_gap) == 0u);
+  CHECK(eng.CollectMissingTicksForStall(16u, 1070000, 50000, reqs, &any_gap) == kMaxStallBurst);
+}
+
+void TestTrailingHeadSlowFpsSuppressesResends() {
+  // Regression for 0.4.48/0.4.49 Match 4 (45 FPS peer, 0% packet loss, gap=0):
+  // When a peer is streaming sequential ticks slower than 60 Hz (e.g. 22 ms/tick = 45 FPS), its frontier
+  // (max_remote_frame) keeps advancing steadily without gaps. Trailing-head resends (both CollectMissingTicksForStall
+  // and NeedsProactiveResend) MUST stay suppressed while silence < kTrailingHeadQuietUs (80 ms), yet still rescue:
+  //   1) real trailing-head blackouts once silence >= kTrailingHeadQuietUs (and duplicates must not reset silence),
+  //   2) confirmed out-of-order gaps (is_gap == true) immediately,
+  //   3) another silent peer in a multi-peer Tag room, and
+  //   4) match startup before any remote tick has arrived.
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+
+  // 1) Steady 45 FPS peer (1 tick every 22 ms) pinned at window edge for 10 ticks -> 0 resends!
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB10u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    int64_t now = 1000000;
+    for (uint32_t t = 1; t <= 125; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB10u, 0x2222u, t, MakeInput(2), now);
+    CHECK(eng.ConfirmedTick() == 100u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    uint32_t p_idx = 99u, req_t = 0u;
+    for (uint32_t step = 0; step < 10; ++step) {
+      const uint32_t confirmed = 100u + step;
+      // 16 ms after previous tick arrived: local is 7..8 ticks ahead, peer's next tick arrives in 6 ms.
+      const int64_t check_us = now + 16000;
+      CHECK(!eng.NeedsProactiveResend(confirmed + 7u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+      CHECK(eng.CollectMissingTicksForStall(confirmed + 8u, check_us, 50000, reqs, &any_gap) == 0u);
+      CHECK(!any_gap);
+      now += 22000;  // 45 FPS arrival
+      eng.OnRemoteInput(0xBB10u, 0x2222u, confirmed + 1u, MakeInput(2), now);
+    }
+    CHECK(eng.ConfirmedTick() == 110u);
+    CHECK(eng.Summary().proactive_resends == 0u);
+
+    // 2) Duplicate / old packet arriving mid-blackout MUST NOT refresh last_remote_advance_us.
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 110u, MakeInput(2), now + 50000);
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 109u, MakeInput(2), now + 60000);
+
+    // Still < kTrailingHeadQuietUs (79.999 ms since tick 110 advanced frontier): suppressed.
+    CHECK(!eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs - 1, 60000, &p_idx, &req_t, 6u));
+    CHECK(eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs - 1, 50000, reqs, &any_gap) == 0u);
+
+    // Once >= kTrailingHeadQuietUs (80 ms) of frontier silence elapses: BOTH rescue paths fire!
+    CHECK(eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 111u);
+    const size_t n = eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(!any_gap);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 111u);
+  }
+
+  // 3) Out-of-order gap (is_gap == true) fires IMMEDIATELY even if frontier advanced 10 ms ago.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB11u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB11u, 0x2222u, t, MakeInput(2), 2000000);
+    // Tick 101 dropped, tick 102 arrives 22 ms later -> frontier advances to 102, opening a confirmed gap at 101!
+    eng.OnRemoteInput(0xBB11u, 0x2222u, 102u, MakeInput(2), 2022000);
+
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(103u, 2u, 2032000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, 2032000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(any_gap == true);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 101u);
+    CHECK(reqs[1].tick == 103u);  // tick 102 already present
+  }
+
+  // 4) 3-player Tag: a slow-FPS Peer 1 must not suppress resends for a blacked-out Peer 2.
+  {
+    RollbackEngine eng;
+    const uint64_t tag_xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0x3333u, 0};
+    eng.SyncMatch(0xBB12u, 3u, 3u, tag_xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) {
+      eng.OnRemoteInput(0xBB12u, 0x2222u, t, MakeInput(2), 3000000);  // Peer 1: active 16 ms ago
+      eng.OnRemoteInput(0xBB12u, 0x3333u, t, MakeInput(3), 2900000);  // Peer 2: silent 116 ms ago
+    }
+    const int64_t check_us = 3016000;
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(107u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 2u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, check_us, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 2u && reqs[0].tick == 101u);
+  }
+
+  // 5) Startup (no remote tick ever arrived -> last_remote_advance_us == 0): NOT suppressed.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB13u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 12; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(7u, 2u, 4000000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 1u);
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(8u, 4000000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 1u);
+  }
+}
+
 void TestLeadModelSpeed() {
   // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
   LeadModel slow(1), fast(1), one_sided(1);
@@ -1622,6 +1790,946 @@ void TestLeadModelSpeed() {
   CHECK(slow.Different() == 0 && fast.Different() == 0 && one_sided.Different() == 0);
   // the fight itself runs on the match's delay again: as many ticks to roll back as before
   CHECK(fast.c[0].eng.Summary().max_depth == slow.c[0].eng.Summary().max_depth);
+}
+
+void TestCatchupVblankRateAndPhaseConvergence() {
+  // CatchupVblankRateHz: 0.0 (title 60 Hz default) when inactive, synced, or braking; quantized catch-up Hz when
+  // pace_us < 16667, clamped to [60.25, 62.5].
+  CHECK(CatchupVblankRateHz(0) == 0.0);
+  CHECK(CatchupVblankRateHz(-100) == 0.0);
+  CHECK(CatchupVblankRateHz(16667) == 0.0);
+  CHECK(CatchupVblankRateHz(16707) == 0.0);
+  CHECK(CatchupVblankRateHz(17167) == 0.0);
+  CHECK(CatchupVblankRateHz(16000) == 62.5);
+  CHECK(CatchupVblankRateHz(10000) == 62.5);  // clamped
+  const double mild = CatchupVblankRateHz(16517);
+  CHECK(mild >= 60.25 && mild <= 61.0);
+  const double tiny = CatchupVblankRateHz(16617);
+  CHECK(tiny == 60.25);
+
+  // Closed-loop two-peer simulation reproducing 079.log vs 261.log (44 ms RTT, delay=1, peer A starting 1.0 frame
+  // ahead of peer B). Both scenarios must converge so neither side stays locked in permanent asymmetric rollbacks.
+  auto simulate = [](bool peer_b_can_speed_up, int max_ticks) {
+    constexpr double kRttMs = 44.0;
+    constexpr double kOneWayUs = kRttMs * 500.0;  // 22,000 us
+    constexpr uint32_t kDelay = 1u;
+    // Track continuous wall-clock time (us) at which each peer reaches tick k.
+    std::vector<double> send_time_a(static_cast<size_t>(max_ticks) + 20, 1e18);
+    std::vector<double> send_time_b(static_cast<size_t>(max_ticks) + 20, 1e18);
+    double t_a = 0.0;
+    double t_b = 16667.0;  // B starts 1.0 full frame behind A!
+    float ema_a = 0.68f;
+    float ema_b = -0.68f;
+    uint32_t tick_a = 10u, tick_b = 10u;
+    for (uint32_t k = 1; k <= 10u; ++k) {
+      send_time_a[k] = t_a - double(10u - k) * 16667.0;
+      send_time_b[k] = t_b - double(10u - k) * 16667.0;
+    }
+    auto max_arrived = [&](const std::vector<double>& sends, uint32_t up_to, double now) {
+      uint32_t best = 0;
+      for (uint32_t k = 1; k <= up_to; ++k) {
+        if (sends[k] + kOneWayUs <= now) best = k + kDelay;
+      }
+      return best;
+    };
+    while (tick_a < uint32_t(max_ticks) && tick_b < uint32_t(max_ticks)) {
+      if (t_a <= t_b) {
+        const uint32_t rm = max_arrived(send_time_b, tick_b, t_a);
+        const int pace = ComputeFramePaceUs(tick_a, rm, kDelay, uint32_t(kRttMs), &ema_a);
+        const double hz = CatchupVblankRateHz(pace);
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_a[tick_a + 1u] = t_a + 2000.0;
+        ++tick_a;
+        t_a += step_us;
+      } else {
+        const uint32_t rm = max_arrived(send_time_a, tick_a, t_b);
+        const int pace = ComputeFramePaceUs(tick_b, rm, kDelay, uint32_t(kRttMs), &ema_b);
+        const double hz = peer_b_can_speed_up ? CatchupVblankRateHz(pace) : 0.0;
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_b[tick_b + 1u] = t_b + 2000.0;
+        ++tick_b;
+        t_b += step_us;
+      }
+    }
+    // Phase difference (frames) at same tick = (send_time_b[n] - send_time_a[n]) / 16667.0
+    const uint32_t n = std::min(tick_a, tick_b) - 1u;
+    struct SimResult {
+      double phase_diff;
+      float final_ema_a;
+      float final_ema_b;
+    };
+    return SimResult{std::fabs(send_time_b[n] - send_time_a[n]) / 16666.6667, ema_a, ema_b};
+  };
+
+  // Scenario A: both peers have live vblank catch-up -> 1.0-frame split closes within 2 seconds (120 ticks).
+  const auto res_both = simulate(/*peer_b_can_speed_up=*/true, 120);
+  CHECK(res_both.phase_diff < 0.35);
+  CHECK(res_both.final_ema_a < 0.50f);
+  CHECK(res_both.final_ema_b > -0.50f);
+
+  // Scenario B: peer B is hard-locked at 60 Hz (e.g. VSync on 60 Hz monitor or older build) ->
+  // peer A's gentle 1v1 micro-braking still pushes across the depth-2 packet boundary (~0.56f at 44 ms RTT)
+  // within 10 seconds (600 ticks), dropping peer A's EMA out of the +0.68 depth-2 regime (old code stayed stuck at 1.00).
+  const auto res_locked_b = simulate(/*peer_b_can_speed_up=*/false, 600);
+  CHECK(res_locked_b.phase_diff < 0.60);
+  CHECK(res_locked_b.final_ema_a < 0.65f);
+}
+
+void TestRbCapFlagsAndSuggestionWire() {
+  // 0xFFB3 RB_CAP with kRbCapFlagSuggestions.
+  const auto cap_sug = PackRbCap(8, kRbCapFlagSuggestions);
+  CHECK(cap_sug.size() == kRbCapBytes);
+  CHECK(cap_sug[5] == 0x01u);
+  CHECK(ParseRbCap(cap_sug) == 8u);
+  const auto cap_sug_ex = ParseRbCapEx(cap_sug);
+  CHECK(cap_sug_ex.has_value());
+  CHECK(cap_sug_ex->window == 8u);
+  CHECK(cap_sug_ex->flags == 0x01u);
+
+  // Legacy 0xFFB3 RB_CAP (flags == 0).
+  const auto cap_legacy = PackRbCap(8);
+  CHECK(cap_legacy.size() == kRbCapBytes);
+  CHECK(cap_legacy[5] == 0u);
+  const auto cap_legacy_ex = ParseRbCapEx(cap_legacy);
+  CHECK(cap_legacy_ex.has_value());
+  CHECK(cap_legacy_ex->window == 8u);
+  CHECK(cap_legacy_ex->flags == 0u);
+
+  // SuggestionMatchKey XORs high and low 32-bit halves.
+  const uint32_t key = SuggestionMatchKey(0x1122334455667788ull);
+  CHECK(key == (0x11223344u ^ 0x55667788u));
+
+  // 0xFFB5 RB_SUG pack & parse round-trip.
+  const RbSuggestion orig{key, 123u, 0x89ABCDEFu, 2u};
+  const auto pkt = PackRbSuggestion(orig);
+  CHECK(pkt.size() == kRbSugBytes);
+  CHECK(pkt.size() < 21);
+  CHECK(pkt[0] == 0xFFu && pkt[1] == 0xB5u && pkt[2] == 0x53u && pkt[3] == 1u);
+  CHECK(pkt[17] == 0u);
+  CHECK(IsRbSuggestionPacket(pkt));
+  const auto parsed = ParseRbSuggestion(pkt);
+  CHECK(parsed.has_value());
+  CHECK(parsed->match_key == orig.match_key);
+  CHECK(parsed->tick == orig.tick);
+  CHECK(parsed->pad_buttons == orig.pad_buttons);
+  CHECK(parsed->seq == orig.seq);
+
+  // Reject truncated (17 bytes).
+  CHECK(!ParseRbSuggestion(std::span<const uint8_t>(pkt.data(), 17)).has_value());
+  // Reject oversized (19 and >= 21 bytes).
+  std::array<uint8_t, 21> oversized{};
+  std::memcpy(oversized.data(), pkt.data(), pkt.size());
+  CHECK(!ParseRbSuggestion(std::span<const uint8_t>(oversized.data(), 19)).has_value());
+  CHECK(!ParseRbSuggestion(oversized).has_value());
+  // Reject wrong version.
+  auto bad_ver = pkt;
+  bad_ver[3] = 2u;
+  CHECK(!ParseRbSuggestion(bad_ver).has_value());
+  // Reject seq == 0.
+  auto bad_seq = pkt;
+  bad_seq[16] = 0u;
+  CHECK(!ParseRbSuggestion(bad_seq).has_value());
+  // Reject wrong tag.
+  auto bad_tag = pkt;
+  bad_tag[2] = kRbCapTag;
+  CHECK(!IsRbSuggestionPacket(bad_tag));
+  CHECK(!ParseRbSuggestion(bad_tag).has_value());
+}
+
+void TestEncodeDoa4PadButtonsAndTapMirror() {
+  // Build a 24-entry identity remap table covering low-16 buttons, LT/RT, and LS/RS bits.
+  PadBitRemapTable test_id{};
+  for (size_t i = 0; i < 12; ++i) {
+    test_id[i] = PadBitRemapPair{1u << i, 1u << i};
+  }
+  test_id[12] = PadBitRemapPair{0x1000u, 0x1000u};
+  test_id[13] = PadBitRemapPair{0x2000u, 0x2000u};
+  test_id[14] = PadBitRemapPair{0x00010000u, 0x00010000u};
+  test_id[15] = PadBitRemapPair{0x00020000u, 0x00020000u};
+  test_id[16] = PadBitRemapPair{0x01000000u, 0x01000000u};
+  test_id[17] = PadBitRemapPair{0x02000000u, 0x02000000u};
+  test_id[18] = PadBitRemapPair{0x04000000u, 0x04000000u};
+  test_id[19] = PadBitRemapPair{0x08000000u, 0x08000000u};
+  test_id[20] = PadBitRemapPair{0x10000000u, 0x10000000u};
+  test_id[21] = PadBitRemapPair{0x20000000u, 0x20000000u};
+  test_id[22] = PadBitRemapPair{0x40000000u, 0x40000000u};
+  test_id[23] = PadBitRemapPair{0x80000000u, 0x80000000u};
+
+  // octant_mode == 0 box deadzones for LT, RT, LS, RS.
+  {
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 0;
+    cfg.ls_dz = 7849;
+    cfg.rs_dz = 8689;
+    cfg.trig_dz = 30;
+
+    RawPadSnapshot raw{};
+    raw.buttons = 0x3005u;
+    raw.lt = 30;
+    raw.rt = 31;
+    raw.lx = 7849;
+    raw.ly = -7849;
+    raw.rx = 8689;
+    raw.ry = -8689;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x3005u | 0x00020000u));
+
+    raw.buttons = 0;
+    raw.lt = 31;
+    raw.rt = 0;
+    raw.lx = -7850;
+    raw.ly = 7850;
+    raw.rx = 8690;
+    raw.ry = -8690;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x05000000u | 0xA0000000u));
+
+    raw.lx = 7850;
+    raw.ly = -7850;
+    raw.rx = -8690;
+    raw.ry = 8690;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x0A000000u | 0x50000000u));
+  }
+
+  // octant_mode == 1 dual trigger check, circular radius check, all 8 octants + boundaries + int16_t(-32768).
+  {
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 1;
+    cfg.ls_dz = 7849;
+    cfg.rs_dz = 8689;
+    cfg.trig_dz = 30;
+    cfg.ls_rad = 12000;
+    cfg.rs_rad = 13000;
+    cfg.lt_dz2 = 100;
+    cfg.rt_dz2 = 120;
+
+    // Dual trigger threshold: > trig_dz AND > lt_dz2 / rt_dz2.
+    RawPadSnapshot raw{};
+    raw.lt = 100;
+    raw.rt = 120;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0u);
+    raw.lt = 101;
+    raw.rt = 121;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x00020000u));
+
+    // Circular radius deadzone: (8000, 8000) is outside box dz 7849, but 8000^2 + 8000^2 = 128M <= 12000^2 = 144M -> 0.
+    raw = RawPadSnapshot{};
+    raw.lx = 8000;
+    raw.ly = 8000;
+    raw.rx = 9000;
+    raw.ry = 9000;  // 9000^2 + 9000^2 = 162M <= 13000^2 = 169M -> 0.
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0u);
+
+    // Just outside circular radius: (9000, 9000) on LS (162M > 144M) -> Up-Right (0x09000000).
+    raw.lx = 9000;
+    raw.ly = 9000;
+    raw.rx = 0;
+    raw.ry = 0;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0x09000000u);
+
+    // All 8 octants for LS and RS.
+    struct OctantCase {
+      int16_t x;
+      int16_t y;
+      uint32_t ls_bits;
+    };
+    const OctantCase cases[] = {
+        {0, 20000, 0x01000000u},       // Up
+        {20000, 20000, 0x09000000u},   // Up-Right
+        {20000, 0, 0x08000000u},       // Right (y == 0, x > 0)
+        {20000, -20000, 0x0A000000u},  // Down-Right
+        {0, -20000, 0x02000000u},      // Down
+        {-20000, -20000, 0x06000000u}, // Down-Left
+        {-20000, 0, 0x04000000u},      // Left (y == 0, x < 0)
+        {-20000, 20000, 0x05000000u},  // Up-Left
+        // tan(22.5°) and tan(67.5°) boundaries (y > 0):
+        {4142, 10000, 0x01000000u},    // d = -0.4142 > -0.41421356 -> Up
+        {4143, 10000, 0x09000000u},    // d = -0.4143 < -0.41421356 -> Up-Right
+        {24142, 10000, 0x09000000u},   // d = -2.4142 > -2.41421356 -> Up-Right
+        {24143, 10000, 0x08000000u},   // d = -2.4143 <= -2.41421356 -> Right
+        // tan(22.5°) and tan(67.5°) boundaries (y < 0):
+        {-4142, -10000, 0x02000000u},  // d = -0.4142 > -0.41421356 -> Down
+        {-4143, -10000, 0x06000000u},  // d = -0.4143 < -0.41421356 -> Down-Left
+        {-24142, -10000, 0x06000000u}, // d = -2.4142 > -2.41421356 -> Down-Left
+        {-24143, -10000, 0x04000000u}, // d = -2.4143 <= -2.41421356 -> Left
+        // Extreme int16_t(-32768) under UBSan:
+        {-32768, 0, 0x04000000u},
+        {0, -32768, 0x02000000u},
+        {-32768, -32768, 0x06000000u},
+    };
+    cfg.ls_rad = 0;
+    cfg.rs_rad = 0;
+    for (const auto& c : cases) {
+      RawPadSnapshot ls_raw{};
+      ls_raw.lx = c.x;
+      ls_raw.ly = c.y;
+      CHECK(EncodeDoa4PadButtons(ls_raw, cfg, test_id) == c.ls_bits);
+
+      RawPadSnapshot rs_raw{};
+      rs_raw.rx = c.x;
+      rs_raw.ry = c.y;
+      CHECK(EncodeDoa4PadButtons(rs_raw, cfg, test_id) == (c.ls_bits << 4));
+    }
+  }
+
+  // Non-identity 24-entry remap table (permuting bits) verifies Stage 2 ORs out_mask iff (raw_word & in_mask) != 0.
+  {
+    PadBitRemapTable perm{};
+    perm[0] = PadBitRemapPair{0x00001000u, 0x00000001u};
+    perm[1] = PadBitRemapPair{0x00010000u, 0x00000002u};
+    perm[2] = PadBitRemapPair{0x01000000u, 0x00000004u};
+    perm[3] = PadBitRemapPair{0x10000000u, 0x00000008u};
+    perm[23] = PadBitRemapPair{0x00000001u | 0x00000002u, 0x80000000u};
+
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 1;
+    RawPadSnapshot raw{};
+    raw.buttons = 0x1002u;
+    raw.lt = 100;
+    raw.ly = 20000;
+    raw.ry = 20000;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, perm) == (0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x80000000u));
+
+    raw.buttons = 0x2000u;
+    raw.lt = 0;
+    raw.ly = 0;
+    raw.ry = 0;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, perm) == 0u);
+  }
+
+  // Verify bits 14 and 15 (0x4000, 0x8000) pass through Stage 1 as well.
+  {
+    PadBitRemapTable high16{};
+    high16[0] = PadBitRemapPair{0x4000u, 0x4000u};
+    high16[1] = PadBitRemapPair{0x8000u, 0x8000u};
+    PadMgrConfig cfg{};
+    RawPadSnapshot raw{};
+    raw.buttons = 0xC000u;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, high16) == 0xC000u);
+  }
+
+  // MidframeTapMirror: short tap latching & checkpoint release.
+  {
+    MidframeTapMirror mirror;
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x1000u) == 0x1000u);
+    CHECK(mirror.Step(0u) == 0x1000u);  // short tap remains latched!
+
+    mirror.Reset(0x1000u);
+    CHECK(mirror.Step(0u) == 0u);  // already-held button released!
+  }
+
+  // Opposite D-pad cancellation (Up 0x0001 vs Down 0x0002, Left 0x0004 vs Right 0x0008).
+  {
+    CHECK(OppositeDpadMask(0x0001u) == 0x0002u);
+    CHECK(OppositeDpadMask(0x0002u) == 0x0001u);
+    CHECK(OppositeDpadMask(0x0004u) == 0x0008u);
+    CHECK(OppositeDpadMask(0x0008u) == 0x0004u);
+    CHECK(OppositeDpadMask(0x1000u) == 0u);
+
+    MidframeTapMirror mirror;
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x0004u) == 0x0004u);  // Left latched
+    CHECK(mirror.Step(0x0008u) == 0x0008u);  // Right clears latched Left!
+    CHECK(mirror.Step(0u) == 0x0008u);       // Right remains latched, Left stays cleared
+
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x0001u) == 0x0001u);  // Up latched
+    CHECK(mirror.Step(0x0002u) == 0x0002u);  // Down clears latched Up!
+    CHECK(mirror.Step(0u) == 0x0002u);
+  }
+}
+
+void TestRelaySuggestionBudget() {
+  RelaySuggestionBudget budget;
+  budget.Reset();
+
+  // Disabled for 0 or >= 2 relay targets (3-4p relayed Tag protection).
+  CHECK(!budget.Allow(0, 0));
+  CHECK(!budget.Allow(0, 2));
+  CHECK(!budget.Allow(0, 3));
+
+  // Burst 3 at t=0 for single relay target.
+  CHECK(budget.Allow(0, 1));
+  CHECK(budget.Allow(0, 1));
+  CHECK(budget.Allow(0, 1));
+  CHECK(!budget.Allow(0, 1));  // 4th immediate call rejected
+
+  // Non-monotonic timestamp does not grant tokens.
+  CHECK(!budget.Allow(-100000, 1));
+
+  // +40 ms = 1 token at 25/sec.
+  CHECK(budget.Allow(40000, 1));
+  CHECK(!budget.Allow(40000, 1));
+
+  // Still disabled for >= 2 targets even after full refill.
+  CHECK(!budget.Allow(1000000, 2));
+
+  // Reset restores full burst.
+  budget.Reset();
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(!budget.Allow(2000000, 1));
+}
+
+void TestRollbackEngineSuggestions() {
+  const uint64_t xuids[kMaxParticipants] = {0x1001u, 0x2002u, 0, 0};
+  const InputBytes zero_in{};
+
+  // 1. Exact-tick suggestion hit (0 rollback).
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x1122334455667788ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    CHECK(eng.ConfirmedTick() == 5u);
+
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00001000u, 1u);
+    CHECK(eng.Summary().sug_recv == 1u);
+
+    eng.RecordLocalInput(6u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(pred);
+    CHECK(out[1] == MakeInput(0x00001000u, 0u));
+    CHECK(eng.Summary().sug_used == 1u);
+
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00001000u, 7u));
+    CHECK(!eng.CheckRollback(6u).has_value());
+    CHECK(eng.Summary().sug_hit == 1u);
+    CHECK(eng.Summary().sug_miss == 0u);
+    CHECK(eng.Summary().pred_hits == 1u);
+    CHECK(eng.Summary().pred_misses == 0u);
+  }
+
+  // 2. Suggestion mismatch triggers normal rollback.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x2233445566778899ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 6; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x00001000u, 1u);
+    eng.RecordLocalInput(7u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00001000u, 0u));
+
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00002000u, 0u));
+    const auto plan = eng.CheckRollback(7u);
+    CHECK(plan.has_value());
+    CHECK(plan->first_resim_tick == 7u);
+    CHECK(eng.Summary().sug_miss == 1u);
+    CHECK(eng.Summary().pred_misses == 1u);
+  }
+
+  // 3. Carry-forward of newer suggestion, cleared once canonical tick arrives.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x33445566778899AAull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00004000u, 1u);
+
+    // Predict tick 6 (exact suggestion) and tick 7 (carries forward 0x4000 because last_sug_tick 6 > last_confirmed_tick 5).
+    eng.RecordLocalInput(6u, zero_in);
+    eng.RecordLocalInput(7u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng.Summary().sug_used == 2u);
+
+    // Once canonical tick 6 arrives (0x4000), last_confirmed_tick == 6 == last_sug_tick; predicting tick 7
+    // (or re-predicting after a rollback) falls back to last_confirmed_bytes with used_from_sug == false.
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00004000u, 0u));
+    CHECK(eng.Summary().sug_hit == 1u);
+    // Re-predict tick 7 via a second engine or after clearing/resim; use a clean sub-check for direct fallback:
+    RollbackEngine eng2;
+    eng2.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng2.RecordLocalInput(t, zero_in);
+      eng2.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng2.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00004000u, 1u);
+    eng2.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00004000u, 0u));
+    eng2.RecordLocalInput(7u, zero_in);
+    CHECK(eng2.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng2.Summary().sug_used == 0u);  // used_from_sug == false (last_confirmed_bytes fallback)
+  }
+
+  // 4. Guards (spoofing, wrong match_key, seq ordering, stale & wraparound ticks, reset).
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x445566778899AABBull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    // Out-of-order canonical tick 7 arrives (confirmed_tick_ stays 5, last_confirmed_tick == 7).
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00000001u, 0u));
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Reject wrong match_key, local xuid, unknown xuid, seq==0, stale ticks, far ticks, already has_real.
+    eng.OnRemoteSuggestion(mkey ^ 1u, 0x2002u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x1001u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x9999u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x10u, 0u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 5u, 0x10u, 1u);  // <= confirmed_tick_
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x10u, 1u);  // <= last_confirmed_tick (7)
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x10u, 1u);  // already has_real & <= last_confirmed_tick
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 5u + kHistoryTicks / 2u + 1u, 0x10u, 1u);
+    CHECK(eng.Summary().sug_recv == 0u);
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Valid tick 8, seq 2; then out-of-order seq 1 and duplicate seq 2 are rejected; seq 3 overwrites.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000AAAAu, 2u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000BBBBu, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000CCCCu, 2u);
+    CHECK(eng.Summary().sug_recv == 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000DDDDu, 3u);
+    CHECK(eng.Summary().sug_recv == 2u);
+    // Suggestion must never modify ConfirmedTick or ParticipantMaxRemoteFrame.
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Already has_real at tick 6 (even if last_confirmed_tick were somehow < 6, verify has_real guard explicitly):
+    RollbackEngine eng_real;
+    eng_real.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    eng_real.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x22u));
+    eng_real.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x33u, 1u);
+    CHECK(eng_real.Summary().sug_recv == 0u);
+
+    // Verify seq 3 value (0xDDDD) is what PrepareTickInputs uses for tick 8.
+    eng.RecordLocalInput(6u, zero_in);
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, zero_in);
+    eng.RecordLocalInput(7u, zero_in);
+    eng.RecordLocalInput(8u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x0000DDDDu, 0u));
+
+    // Ring wraparound: suggestion stored at tick 10 is NOT read when predicting tick 10 + 128 = 138.
+    RollbackEngine eng_wrap;
+    eng_wrap.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng_wrap.RecordLocalInput(t, zero_in);
+      eng_wrap.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng_wrap.OnRemoteSuggestion(mkey, 0x2002u, 10u, 0x0000EEEEu, 1u);
+    for (uint32_t t = 6; t <= 137; ++t) {
+      eng_wrap.RecordLocalInput(t, zero_in);
+      eng_wrap.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    CHECK(eng_wrap.ConfirmedTick() == 137u);
+    eng_wrap.RecordLocalInput(138u, zero_in);
+    CHECK(eng_wrap.PrepareTickInputs(138u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+    CHECK(eng_wrap.Summary().sug_used == 0u);
+
+    // Match reset clears last_sug_* so a new match does not carry forward an older suggestion.
+    const uint64_t match_id2 = 0x5566778899AABBCCull;
+    const uint32_t mkey2 = SuggestionMatchKey(match_id2);
+    eng.SyncMatch(match_id2, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id2, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey2, 0x2002u, 6u, 0x00007777u, 1u);
+    const uint64_t match_id3 = 0x66778899AABBCCDDull;
+    eng.SyncMatch(match_id3, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id3, 0x2002u, t, zero_in);
+    }
+    eng.RecordLocalInput(7u, zero_in);
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+    CHECK(eng.Summary().sug_used == 0u);
+  }
+
+  // 5. Approach A non-rollback invariant + sug_late_diff.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x778899AABBCCDDEEull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 7; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.RecordLocalInput(8u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+
+    // Late disagreeing suggestion -> increments sug_late_diff, NEVER triggers rollback.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x00008000u, 1u);
+    CHECK(!eng.CheckRollback(8u).has_value());
+    CHECK(!eng.HasPendingMisprediction());
+    CHECK(eng.Summary().sug_late_diff == 1u);
+
+    // Same-buttons late suggestion does NOT increment sug_late_diff.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x00000000u, 2u);
+    CHECK(!eng.CheckRollback(8u).has_value());
+    CHECK(eng.Summary().sug_late_diff == 1u);
+  }
+
+  // 6. Re-sim preservation.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x8899AABBCCDDEEFFull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 6; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 9u, 0x00003000u, 1u);
+
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    for (uint32_t t = 7; t <= 9; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+    }
+    CHECK(eng.Summary().sug_used == 1u);  // tick 9 used exact suggestion
+
+    // Canonical tick 7 mispredicts -> BeginResim 7..9.
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00000010u));
+    const auto plan = eng.CheckRollback(9u);
+    CHECK(plan.has_value());
+    CHECK(plan->first_resim_tick == 7u);
+    CHECK(plan->target_tick == 9u);
+    eng.BeginResim(*plan);
+
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvanceReal);
+    eng.CompleteResimTick();
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng.CompleteResimTick();
+    CHECK(eng.PrepareTickInputs(9u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00003000u, 0u));
+    CHECK(eng.Summary().sug_used == 1u);  // L2: tick 9 already counted on live pass (no double-count on re-sim)
+    eng.CompleteResimTick();
+    CHECK(!eng.ResimActive());
+
+    eng.OnRemoteInput(match_id, 0x2002u, 9u, MakeInput(0x00003000u));
+    CHECK(eng.Summary().sug_hit == 1u);
+  }
+
+  // 7. Telemetry formatting + NoteSuggestionsSent + TakeMeterDelta.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x99AABBCCDDEEFF00ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+
+    // All suggestion counters 0 -> sug= omitted from both MeterLine and SummaryLine.
+    RollbackEngine inactive_eng;
+    inactive_eng.NoteSuggestionsSent(5u);
+    CHECK(inactive_eng.Summary().sug_sent == 0u);
+    const MeterDelta empty_delta = eng.TakeMeterDelta();
+    const std::string empty_meter = MeterLine(match_id, 1u, 8u, empty_delta, 0.0f, 16667);
+    const std::string empty_summary = SummaryLine(eng.Summary());
+    CHECK(empty_meter.find("sug=") == std::string::npos);
+    CHECK(empty_summary.find("sug=") == std::string::npos);
+
+    // Produce sug_sent=3, sug_recv=2, sug_used=2, sug_hit=1, sug_miss=1, sug_late_diff=1.
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    RollbackEngine eng_tel;
+    eng_tel.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng_tel.RecordLocalInput(t, zero_in);
+      eng_tel.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng_tel.NoteSuggestionsSent(3u);
+
+    // Tick 6: recv #1, used #1, hit #1.
+    eng_tel.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x1000u, 1u);
+    eng_tel.RecordLocalInput(6u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng_tel.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x1000u));
+
+    // Tick 7: predicted without sug (fallback 0x1000), then late recv #2 (0x2000) -> late_diff #1.
+    eng_tel.RecordLocalInput(7u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng_tel.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x2000u, 1u);
+
+    // Tick 8: carries forward tick 7's suggestion (last_sug_tick 7 > last_confirmed_tick 6) -> used #2 -> canonical 0x3000 -> miss #1.
+    eng_tel.RecordLocalInput(8u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x2000u, 0u));
+    eng_tel.OnRemoteInput(match_id, 0x2002u, 8u, MakeInput(0x3000u));
+
+    const MeterDelta d = eng_tel.TakeMeterDelta();
+    CHECK(d.sug_sent == 3u && d.sug_recv == 2u && d.sug_used == 2u && d.sug_hit == 1u && d.sug_miss == 1u &&
+          d.sug_late_diff == 1u);
+    const std::string meter = MeterLine(match_id, 1u, 8u, d, 0.0f, 16667);
+    const std::string summary = SummaryLine(eng_tel.Summary());
+    CHECK(meter.find(" sug=3/2/2(1/1,late=1)") != std::string::npos);
+    CHECK(summary.find(" sug=3/2/2(1/1,late=1)") != std::string::npos);
+
+    // TakeMeterDelta reset meter_ to 0.
+    const MeterDelta zero_d = eng_tel.TakeMeterDelta();
+    CHECK(zero_d.sug_sent == 0u && zero_d.sug_recv == 0u && zero_d.sug_used == 0u && zero_d.sug_hit == 0u &&
+          zero_d.sug_miss == 0u && zero_d.sug_late_diff == 0u);
+    CHECK(MeterLine(match_id, 1u, 8u, zero_d, 0.0f, 16667).find("sug=") == std::string::npos);
+  }
+}
+
+void TestComputeMidframePollWindow() {
+  constexpr int64_t kOffsetsUs[3] = {4500, 8500, 12000};
+
+  // Normal 60 Hz (last_pace_us = 16667 and 0): arms and permits all 3 checkpoints with >= 4.5 ms buffer.
+  for (const int pace_us : {16667, 0}) {
+    const int64_t wake_us = 1000000;
+    const int64_t arm_us = wake_us + 500;
+    const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, pace_us);
+    CHECK(win.arm);
+    CHECK(win.anchor_us == wake_us);
+    CHECK(win.window_end_us == wake_us + 12167);
+    const int64_t next_frame_us = win.anchor_us + 16667;
+    for (const int64_t off : kOffsetsUs) {
+      const int64_t cp_us = win.anchor_us + off;
+      CHECK(cp_us > arm_us + 1000);
+      CHECK(cp_us <= win.window_end_us);
+      CHECK(next_frame_us - cp_us >= 4500);
+    }
+  }
+
+  // 62.5 Hz catch-up (last_pace_us = 16000): window_end = anchor + 11500 (permits 4500/8500, excludes 12000).
+  {
+    const int64_t wake_us = 2000000;
+    const int64_t arm_us = wake_us + 500;
+    const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, 16000);
+    CHECK(win.arm);
+    CHECK(win.anchor_us == wake_us);
+    CHECK(win.window_end_us == wake_us + 11500);
+    CHECK(win.anchor_us + kOffsetsUs[0] > arm_us + 1000);
+    CHECK(win.anchor_us + kOffsetsUs[0] <= win.window_end_us);
+    CHECK(win.anchor_us + kOffsetsUs[1] > arm_us + 1000);
+    CHECK(win.anchor_us + kOffsetsUs[1] <= win.window_end_us);
+    CHECK(win.anchor_us + kOffsetsUs[2] > win.window_end_us);
+  }
+
+  // Single-frame overrun skips arming, and the next normal frame after a 33 ms hitch immediately recovers.
+  {
+    const int64_t wake_us = 3000000;
+    const MidframePollWindow skip = ComputeMidframePollWindow(wake_us, wake_us + 12000, 16667);
+    CHECK(!skip.arm);
+    CHECK(skip.anchor_us == 0);
+    CHECK(skip.window_end_us == 0);
+
+    const int64_t next_wake_us = wake_us + 33000;
+    const MidframePollWindow rec = ComputeMidframePollWindow(next_wake_us, next_wake_us + 500, 16667);
+    CHECK(rec.arm);
+    CHECK(rec.anchor_us == next_wake_us);
+    CHECK(rec.window_end_us == next_wake_us + 12167);
+  }
+
+  // 59.94 Hz (1,000 consecutive frames spaced by 16683 us): remains armed on frame 1000 with zero drift.
+  {
+    int64_t wake_us = 4000000;
+    for (int frame = 1; frame <= 1000; ++frame) {
+      const int64_t arm_us = wake_us + 500;
+      const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, 16667);
+      CHECK(win.arm);
+      CHECK(win.anchor_us == wake_us);
+      CHECK(win.window_end_us == wake_us + 12167);
+      wake_us += 16683;
+    }
+  }
+}
+
+void TestSceneFramePaceAndLeadTransition() {
+  // 1) Synced peers with +/-1 frame lead mismatch (e.g. 0.4.53 lead=4 vs 0.4.52 lead=3 at 53 ms RTT -> 1.59f one-way):
+  //    Peer A sees max_remote_frame = 100 + 3 - 2 = 101 -> est = 97 -> raw_ahead = 100 - 97 - 1.59 = +1.41? Wait:
+  //    Exact continuous sync: max_remote_frame = local_tick + 3 - 1.59 = 101.41 -> integer 101 or 102 (avg 101.41):
+  //    ahead_A = 100 - (101.41 - 4) - 1.59 = +1.00f; ahead_B = -1.00f.
+  //    Both stay inside the (-1.25f, +1.25f) scene deadband -> exact 16667 us (zero artificial skew!).
+  {
+    float ema_a = 1.00f;
+    const PeerPaceSample p_a{102u, 53u};  // raw_ahead = 100 - (102 - 4) - 1.59 = +0.41
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_a, 1), 4u, &ema_a) == 16667);
+    float ema_hi = 1.10f;
+    const PeerPaceSample p_hi{101u, 53u};  // raw_ahead = 100 - (101 - 4) - 1.59 = +1.41 -> ema = 1.146 < 1.25
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_hi, 1), 4u, &ema_hi) == 16667);
+    float ema_lo = -1.00f;
+    const PeerPaceSample p_lo{103u, 53u};  // raw_ahead = 100 - (103 - 4) - 1.59 = -0.59 -> inside deadband
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_lo, 1), 4u, &ema_lo) == 16667);
+  }
+
+  // 2) Aquarium 53 ms round-reset hitch: Peer B hitches 2.2 frames behind -> Peer A brakes gently, Peer B catches up.
+  {
+    float ema_a = 2.0f;
+    const PeerPaceSample p_behind{100u, 53u};  // raw_ahead = 100 - (100 - 4) - 1.59 = +2.41
+    const int pace_a = ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_behind, 1), 4u, &ema_a);
+    CHECK(pace_a > 16667 && pace_a <= 17167);
+
+    float ema_b = -2.0f;
+    const PeerPaceSample p_ahead{105u, 53u};  // raw_ahead = 100 - (105 - 4) - 1.59 = -2.59
+    const int pace_b = ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_ahead, 1), 4u, &ema_b);
+    CHECK(pace_b == 16000);
+  }
+
+  // 3) Missing RTT holds 16667 without corrupting EMA; max_remote_frame == 0 returns 0.
+  {
+    float ema = 0.5f;
+    const PeerPaceSample no_rtt{102u, std::nullopt};
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&no_rtt, 1), 4u, &ema) == 16667);
+    CHECK(ema == 0.5f);
+    const PeerPaceSample zero_frame{0u, 53u};
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&zero_frame, 1), 4u, &ema) == 0);
+  }
+
+  // 4) PaceLeadTracker: fresh start is immediately ready; dropping lead 4 -> 1 at 53 ms RTT resets ema & settles for
+  //    (4 - 1) + ceil(53/33) + 1 = 6 ticks; rising lead 1 -> 4 settles for ceil(53/33) + 1 = 3 ticks; Reset() clears.
+  {
+    PaceLeadTracker tr;
+    float ema = 1.25f;
+    CHECK(!tr.Step(/*pace_lead=*/4u, /*rtt_ms=*/53u, &ema));
+    CHECK(ema == 1.25f);  // steady first tick does not clobber
+    CHECK(!tr.Step(4u, 53u, &ema));
+
+    // Intro -> FIGHT! (4 -> 1): settles 6 ticks and zeroes ema.
+    int settled = 0;
+    for (int k = 0; k < 10; ++k) {
+      if (tr.Step(1u, 53u, &ema)) {
+        ++settled;
+        CHECK(ema == 0.0f);
+      } else {
+        break;
+      }
+    }
+    CHECK(settled == 6);
+    CHECK(!tr.Step(1u, 53u, &ema));
+
+    // FIGHT! -> KO! (1 -> 4): settles 3 ticks and zeroes ema.
+    ema = -0.9f;
+    settled = 0;
+    for (int k = 0; k < 10; ++k) {
+      if (tr.Step(4u, 53u, &ema)) {
+        ++settled;
+        CHECK(ema == 0.0f);
+      } else {
+        break;
+      }
+    }
+    CHECK(settled == 3);
+    CHECK(!tr.Step(4u, 53u, &ema));
+
+    // Reset allows starting fresh at a different lead with zero settle hold.
+    tr.Reset();
+    ema = 0.25f;
+    CHECK(!tr.Step(2u, 53u, &ema));
+    CHECK(ema == 0.25f);
+  }
+}
+
+void TestSuggestionRingScanAndOncePerTickUsed() {
+  constexpr uint64_t kMatchId = 0xCAFEBABE12345678ull;
+  const uint32_t kKey = SuggestionMatchKey(kMatchId);
+  const uint64_t xuids[kMaxParticipants] = {0x1111ull, 0x2222ull, 0, 0};
+
+  // L1: An out-of-order suggestion for tick t+1 (tick 8) must NOT hide a usable earlier
+  //     suggestion for tick t-1 (tick 6) when predicting tick 7.
+  {
+    RollbackEngine eng;
+    (void)eng.SyncMatch(kMatchId, 3u, 2u, xuids, 0u, 1u, 8u);
+    InputBytes neutral{};
+    for (uint32_t t = 1u; t <= 5u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+      eng.OnRemoteInput(kMatchId, xuids[1], t, neutral);
+    }
+    eng.RecordLocalInput(6u, neutral);
+    eng.RecordLocalInput(7u, neutral);
+    eng.RecordLocalInput(8u, neutral);
+
+    eng.OnRemoteSuggestion(kKey, xuids[1], 6u, 0x4000u, 1u);
+    eng.OnRemoteSuggestion(kKey, xuids[1], 8u, 0x9000u, 1u);  // out-of-order tick t+1
+
+    std::array<InputBytes, kMaxParticipants> inputs{};
+    bool used_pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(used_pred);
+    CHECK(inputs[1][0] == 0x00u && inputs[1][1] == 0x00u && inputs[1][2] == 0x40u &&
+          inputs[1][3] == 0x00u);
+    CHECK(eng.Summary().sug_used == 1u);
+  }
+
+  // L2: Tick 9 predicted from a suggestion on live pass AND again on re-sim counts sug_used ONCE
+  //     (so sug_used == sug_hit + sug_miss).
+  {
+    RollbackEngine eng;
+    (void)eng.SyncMatch(kMatchId, 3u, 2u, xuids, 0u, 1u, 8u);
+    InputBytes neutral{};
+    for (uint32_t t = 1u; t <= 6u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+      eng.OnRemoteInput(kMatchId, xuids[1], t, neutral);
+    }
+    for (uint32_t t = 7u; t <= 9u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+    }
+    eng.OnRemoteSuggestion(kKey, xuids[1], 9u, 0x3000u, 1u);
+
+    std::array<InputBytes, kMaxParticipants> inputs{};
+    bool used_pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.PrepareTickInputs(8u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.PrepareTickInputs(9u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.Summary().sug_used == 1u);
+
+    // Trigger rollback on tick 7 (canonical != neutral).
+    InputBytes miss_7{};
+    miss_7[2] = 0x10u;
+    eng.OnRemoteInput(kMatchId, xuids[1], 7u, miss_7);
+    const auto plan = eng.CheckRollback(9u);
+    CHECK(plan.has_value());
+    eng.BeginResim(*plan);
+    while (eng.ResimActive()) {
+      const uint32_t rt = eng.ResimNextTick();
+      (void)eng.PrepareTickInputs(rt, true, inputs, &used_pred);
+      eng.CompleteResimTick();
+    }
+    // Re-sim of tick 9 used suggestion 0x3000 again, but sug_used must NOT double-count.
+    CHECK(inputs[1][2] == 0x30u);
+    CHECK(eng.Summary().sug_used == 1u);
+
+    InputBytes canon_9{};
+    canon_9[2] = 0x30u;
+    eng.OnRemoteInput(kMatchId, xuids[1], 9u, canon_9);
+    CHECK(eng.Summary().sug_hit == 1u);
+    CHECK(eng.Summary().sug_miss == 0u);
+    CHECK(eng.Summary().sug_used == eng.Summary().sug_hit + eng.Summary().sug_miss);
+  }
 }
 
 }  // namespace
@@ -1662,6 +2770,16 @@ int main() {
   TestLeadModelSpeed();
   TestPerPeerFramePaceMixedPingTag();
   TestStallResendRangeCooldownAndDiag();
+  TestProactiveResendDoesNotStarveStallBurst();
+  TestTrailingHeadSlowFpsSuppressesResends();
+  TestCatchupVblankRateAndPhaseConvergence();
+  TestRbCapFlagsAndSuggestionWire();
+  TestEncodeDoa4PadButtonsAndTapMirror();
+  TestRelaySuggestionBudget();
+  TestRollbackEngineSuggestions();
+  TestComputeMidframePollWindow();
+  TestSceneFramePaceAndLeadTransition();
+  TestSuggestionRingScanAndOncePerTickUsed();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

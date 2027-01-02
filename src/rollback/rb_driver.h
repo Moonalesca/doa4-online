@@ -157,6 +157,12 @@ struct SavedRow {
   std::array<uint8_t, rex::savestate::kNvSetBytes> nv{};
 };
 
+// One guest memory byte range [addr, addr + size) for batched committed checks.
+struct GuestRange {
+  uint32_t addr = 0;
+  uint32_t size = 0;
+};
+
 // One live guest-stack byte range captured in HostBlock (Mode 2: REX_STACK_STORE_* exempt from store-map test).
 struct GuestStackRange {
   uint32_t addr = 0;    // guest start address (inclusive)
@@ -351,6 +357,8 @@ struct DriverOps {
   bool (*collect_guest_stacks)(const void* ctx, size_t ctx_bytes, const rex::savestate::ThreadRow* rows,
                                size_t row_count, const uint32_t* records, const uint8_t* record_bytes,
                                size_t record_count, std::vector<GuestStackRange>* out) = nullptr;
+  // Optional batched committed check over multiple [addr, size) ranges (falls back to guest_committed when null).
+  bool (*guest_ranges_committed)(const GuestRange* ranges, size_t count) = nullptr;
 };
 
 struct DriverConfig {
@@ -507,6 +515,8 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
 // DOA ONLINE lobby rollback helpers: same savestate/host checks & restores as LoadNpFrame, without requiring
 // np::Active() or rex_audio_lockstep (audio check runs only when lockstep audio is active). Main guest thread only.
 bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why = nullptr);
+// Batched check for both current and oldest confirmed cuts (checks shared driver/audio/D3D state once).
+bool CanRollbackToRpoCuts(int64_t cur_cut_key, int64_t old_cut_key, std::string* why = nullptr);
 // After LoadRpoCut refused target_cut_key: can the same load work later if no cut is taken until then? False once the
 // driver is off or the cut is lost (out of the ring, marked not loadable, or the window changed since the last cut).
 bool RpoLoadCanRetry(int64_t target_cut_key, RbLoad refused);

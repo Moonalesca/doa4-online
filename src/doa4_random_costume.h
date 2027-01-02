@@ -66,6 +66,62 @@ uint32_t UniformBelow(uint32_t n, Draw31&& draw31) {
   return v % n;
 }
 
+// Kokoro (10), Lisa (15), and Christie (20) have far fewer non-DOAX2 costumes than the 6 DOA2U/DOA3 veteran girls
+// (Tina, Helena, Hitomi, Ayane, Kasumi, Leifang), so unweighted slot rolls put DOAX2 swimwear at 57-72% instead of
+// the other girls' ~26-33% any-DOAX2 (~20-26% pure swimsuit). Capping their combined DOAX2 probability at 3/10 (30%
+// any-DOAX2, ~22.5-23.1% pure swimwear) brings them directly in line with the other girls while keeping selection
+// uniform within DOAX2 and uniform within non-DOAX2 (and never inflating DOAX2 when raw share is already <= 30% or
+// when rolling inside a DOAX2-only filtered list).
+inline constexpr uint32_t kDoax2CapNum = 3u;
+inline constexpr uint32_t kDoax2CapDen = 10u;
+
+constexpr bool IsDoax2CappedCharacter(uint8_t character) {
+  return character == 10u || character == 15u || character == 20u;  // Kokoro, Lisa, Christie
+}
+
+// Picks an index in [0, count) using draw31.
+// For Kokoro / Lisa / Christie, when both DOAX2 and non-DOAX2 candidates exist (excluding `avoid_idx` if valid) and
+// raw DOAX2 share exceeds kDoax2CapNum / kDoax2CapDen (30%), caps total DOAX2 probability at exactly 30% via exact
+// integer weights: w_other = 7 * n_doax2, w_doax2 = 3 * n_other, total = 10 * n_other * n_doax2.
+// Otherwise falls back to unweighted UniformBelow(count, draw31) with `(pick + 1) % count` mirror avoidance.
+template <typename IsDoax2, typename Draw31>
+uint32_t PickWeightedIndex(uint8_t character, uint32_t count, IsDoax2&& is_doax2, Draw31&& draw31,
+                           uint32_t avoid_idx = ~uint32_t(0)) {
+  if (count <= 1u) return 0u;
+  const bool has_avoid = avoid_idx < count;
+  if (IsDoax2CappedCharacter(character)) {
+    uint32_t n_doax2 = 0u;
+    uint32_t n_other = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+      if (has_avoid && i == avoid_idx) continue;
+      if (is_doax2(i)) {
+        ++n_doax2;
+      } else {
+        ++n_other;
+      }
+    }
+    constexpr uint32_t kOtherNum = kDoax2CapDen - kDoax2CapNum;  // 7
+    if (n_doax2 > 0u && n_other > 0u && kOtherNum * n_doax2 > kDoax2CapNum * n_other) {
+      const uint32_t w_other = kOtherNum * n_doax2;
+      const uint32_t w_doax2 = kDoax2CapNum * n_other;
+      const uint32_t total_weight = kDoax2CapDen * n_other * n_doax2;
+      uint32_t r = UniformBelow(total_weight, draw31);
+      for (uint32_t i = 0u; i < count; ++i) {
+        if (has_avoid && i == avoid_idx) continue;
+        const uint32_t w = is_doax2(i) ? w_doax2 : w_other;
+        if (r < w) return i;
+        r -= w;
+      }
+      return (has_avoid && avoid_idx == 0u) ? 1u : 0u;
+    }
+  }
+  uint32_t pick = UniformBelow(count, draw31);
+  if (has_avoid && pick == avoid_idx) {
+    pick = (pick + 1u) % count;
+  }
+  return pick;
+}
+
 // B2: the two deals of sub_825211D0 the hook acts on. Each is named by its return address AND its bag; one alone is no
 // site.
 inline constexpr uint32_t kCharacterDrawReturn = 0x82523468;  // sub_82523120's character deal: bl sub_825211D0

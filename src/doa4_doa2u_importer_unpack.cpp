@@ -155,7 +155,7 @@ UnpackResult NotWritten(const std::string& name, const fs::path& out_path, bool 
   return UnpackResult{UnpackResult::Outcome::kRefused, name + ": could not be written", std::move(log)};
 }
 
-UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
+UnpackResult Unpack(const Package& package, const fs::path& zip, const fs::path& target_dir, const Pin& pin,
                     const std::function<bool()>& cancelled, const std::function<void(uint32_t, uint32_t)>& progress) {
   using Outcome = UnpackResult::Outcome;
   const auto refused = [](std::string detail, std::string log) {
@@ -199,8 +199,8 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     mz_zip_reader_get_filename(&archive, i, name.data(), len);
     name.resize(len - 1);
 
-    const std::string why = EntryProblem(name, st.m_external_attr, st.m_is_directory != 0, st.m_is_supported != 0,
-                                         st.m_is_encrypted != 0, &seen);
+    const std::string why = EntryProblem(package, name, st.m_external_attr, st.m_is_directory != 0,
+                                         st.m_is_supported != 0, st.m_is_encrypted != 0, &seen);
     if (!why.empty()) return refused(name + ": " + why, "");
     if (st.m_uncomp_size > pin.unpacked_bytes - total) {
       return refused(name + ": more data than expected",
@@ -271,20 +271,18 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     return refused("the unpacked size is wrong",
                    std::to_string(total) + " bytes unpacked, the pin says " + std::to_string(pin.unpacked_bytes));
   }
-  const fs::path doa2u = target_dir / kFolder;
-  const std::optional<Marker> marker = ReadMarker(doa2u);
+  const std::optional<Marker> marker = ReadMarker(package, target_dir / package.folder);
   if (!marker || marker->content_id != pin.content_id) {
-    return refused("the importer.json marker does not match",
+    return refused("the " + std::string(package.marker) + " marker does not match",
                    marker ? "marker content_id " + marker->content_id : std::string("no readable marker"));
   }
-  // make_preferred: as out_path above (final review Minor 1).
-  const fs::path python = (doa2u / PathFromUtf8(kPythonRel)).make_preferred();
+  const fs::path required = RequiredFile(package, target_dir);
   std::error_code ec;
-  if (!fs::is_regular_file(fs::symlink_status(python, ec))) {
-    return refused("python.exe is missing", Utf8(python) + " is not a regular file");
+  if (!fs::is_regular_file(fs::symlink_status(required, ec))) {
+    return refused(std::string(package.required_name) + " is missing", Utf8(required) + " is not a regular file");
   }
 #ifndef _WIN32
-  fs::permissions(python, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+  fs::permissions(required, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
                   fs::perm_options::add, ec);
 #endif
   return UnpackResult{Outcome::kOk, "", ""};
@@ -295,9 +293,15 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
 UnpackResult UnpackImporter(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
                             const std::function<bool()>& cancelled,
                             const std::function<void(uint32_t, uint32_t)>& progress) {
+  return UnpackPackage(kImporterPackage, zip, target_dir, pin, cancelled, progress);
+}
+
+UnpackResult UnpackPackage(const Package& package, const fs::path& zip, const fs::path& target_dir, const Pin& pin,
+                           const std::function<bool()>& cancelled,
+                           const std::function<void(uint32_t, uint32_t)>& progress) {
   UnpackResult result;
   try {
-    result = Unpack(zip, target_dir, pin, cancelled, progress);
+    result = Unpack(package, zip, target_dir, pin, cancelled, progress);
   } catch (const std::exception& e) {
     result = UnpackResult{UnpackResult::Outcome::kRefused, "an unexpected error", e.what()};
   } catch (...) {

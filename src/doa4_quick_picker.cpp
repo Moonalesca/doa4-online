@@ -15,6 +15,8 @@ void Reset(State& s) {
   s.list_prev = 0;
   s.from_open_list = false;
   s.confirm_button = 0;
+  s.category = costume_filter::Category::kAll;
+  s.saved_cursor.fill(std::nullopt);
 }
 
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
@@ -53,7 +55,15 @@ rpo::gate::FixedPick RollRandomPick(const rpo::gate::RetailSelect& s, const rpo:
   const uint32_t char_idx = random_costume::UniformBelow(uint32_t(open.size()), draw31);
   const uint8_t character = open[char_idx];
   const uint32_t count = CostumeCountFor(character, s, max, own_cat);
-  const uint32_t costume = random_costume::UniformBelow(count, draw31);
+  const uint32_t costume = random_costume::PickWeightedIndex(
+      character, count,
+      [own_cat, character](uint32_t cos) {
+        if (!own_cat) return false;
+        const rpo::catalog::CatalogEntry* e = rpo::catalog::FindByCostume(*own_cat, character, uint8_t(cos));
+        return e != nullptr && e->kind != rpo::catalog::EntryKind::kRetailAddition &&
+               e->category == rpo::catalog::EntryCategory::kDoax2;
+      },
+      draw31);
   return {character, costume};
 }
 
@@ -129,6 +139,15 @@ int CostumeDirectionStep(uint32_t held, uint32_t dir_repeat) {
   return 0;
 }
 
+int CategoryDirectionStep(uint32_t held, uint32_t dir_repeat) {
+  const bool stick = (held & 0xF0000u) != 0;
+  const bool up = (dir_repeat & (stick ? 0x10000u : 0x1u)) != 0;
+  const bool down = (dir_repeat & (stick ? 0x20000u : 0x2u)) != 0;
+  if (up) return -1;
+  if (down) return +1;
+  return 0;
+}
+
 int ListDirectionStep(uint32_t held, uint32_t dir_repeat) {
   const bool stick = (held & 0xF0000u) != 0;
   const bool left = (dir_repeat & (stick ? 0x40000u : 0x4u)) != 0;
@@ -140,19 +159,27 @@ int ListDirectionStep(uint32_t held, uint32_t dir_repeat) {
   return 0;
 }
 
-bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count) {
+bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count,
+                      costume_filter::Category /*active_cat*/, bool show_category) {
   if (s.doa2u.open && open_dims != nullptr && open_dims->rows > 1) return true;
+  if (show_category) return true;
   if (random_costume_slot::IsRandomCursor(costume, list_count)) return true;
   return costume >= kNativeSpriteLimit;
 }
 
-std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count) {
+std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count,
+                      costume_filter::Category active_cat, bool show_category) {
   if (s.doa2u.open && open_dims != nullptr && open_dims->rows > 1) {
     const int cur = std::clamp(s.doa2u.cursor, 0, open_dims->rows - 1);
     return "STYLE " + std::to_string(cur + 1) + "/" + std::to_string(open_dims->rows);
   }
-  if (random_costume_slot::IsRandomCursor(costume, list_count)) return "RANDOM";
-  return "COS. " + std::to_string(costume + 1u);
+  std::string body = random_costume_slot::IsRandomCursor(costume, list_count)
+                         ? "RANDOM"
+                         : ("COS. " + std::to_string(costume + 1u));
+  if (show_category) {
+    return std::string(costume_filter::CategoryLabel(active_cat)) + ": " + body;
+  }
+  return body;
 }
 
 uint32_t InitialCostume(uint32_t character, uint32_t prev_saved_char, uint32_t prev_saved_cos, uint32_t count,

@@ -26,6 +26,7 @@
 #include "../../src/doa2u_bridge.h"
 #include "../../src/doa2u_guest_accessory.h"
 #include "../../src/doa2u_guest_chain.h"
+#include "../../src/doa2u_guest_effects.h"
 #include "../../src/doa2u_guest_material.h"
 #include "../../src/doa2u_material_shaders.h"
 #include "../../src/doa2u_runtime.h"
@@ -119,6 +120,9 @@ struct GuestCalls {
   uint32_t last_vs = 0;
   int bind_ps = 0;        // sub_827687A8 (r3=shaders, r4=ps)
   uint32_t last_ps = 0;
+  int set_mat_colors = 0; // sub_827831A0 (r3=submesh, f1=alpha)
+  float last_mat_alpha = 0.0f;
+  std::array<float, 13> last_mat_vals{};
   int other = 0;          // every other guest function
 } g_guest;
 
@@ -139,6 +143,7 @@ extern "C" REX_FUNC(sub_82334FE8) {
 extern "C" REX_FUNC(sub_82335418) { ++g_guest.other; }
 extern "C" REX_FUNC(sub_82377B18) { ++g_guest.other; }
 extern "C" REX_FUNC(sub_82377EE0) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_825265E0) { ++g_guest.other; }
 // The shader creators answer a non-zero handle (r3 keeps the blob's address), as the game's do on success.
 extern "C" REX_FUNC(sub_827517E8) { ++g_guest.pixel_shader; }
 extern "C" REX_FUNC(sub_82751AF0) { ++g_guest.vertex_shader; }
@@ -153,6 +158,34 @@ extern "C" REX_FUNC(sub_827687A8) {
   g_guest.last_ps = ctx.r4.u32;
 }
 extern "C" REX_FUNC(sub_8277EA38) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_827831A0) {
+  ++g_guest.other;
+  ++g_guest.set_mat_colors;
+  g_guest.last_mat_alpha = float(ctx.f1.f64);
+  const uint32_t sub = ctx.r3.u32;
+  const uint32_t rel = sub ? REX_LOAD_U32(sub + 0x20u) : 0u;
+  if (sub && rel) {
+    const uint32_t mat = sub + rel;
+    for (uint32_t i = 0u; i < 13u; ++i) {
+      g_guest.last_mat_vals[i] = std::bit_cast<float>(REX_LOAD_U32(mat + i * 4u));
+    }
+    // Simulate gfx_SetMaterialAmbientColor writing c68 = 0.5*(stageAmbA+stageAmbB)*matAmb and clearing isAmbientDirty.
+    constexpr uint32_t kLightState = 0x8357BFB0u;
+    constexpr uint32_t kDevicePtrAddr = 0x83579C28u + 60u;
+    const uint32_t dev = REX_LOAD_U32(kDevicePtrAddr);
+    if (dev >= 0x10000u) {
+      for (uint32_t c = 0u; c < 3u; ++c) {
+        const float a = std::bit_cast<float>(REX_LOAD_U32(kLightState + 0x10u + c * 4u));
+        const float b = std::bit_cast<float>(REX_LOAD_U32(kLightState + 0x20u + c * 4u));
+        const float half_sum = 0.5f * (a + b) * g_guest.last_mat_vals[c];
+        REX_STORE_U32(dev + 3008u + c * 4u, std::bit_cast<uint32_t>(half_sum));
+      }
+      REX_STORE_U32(dev + 3020u, std::bit_cast<uint32_t>(g_guest.last_mat_alpha));
+    }
+    REX_STORE_U32(kLightState + 0x19Cu, std::bit_cast<uint32_t>(g_guest.last_mat_alpha));
+    REX_STORE_U32(kLightState + 0x1BCu, 0u);
+  }
+}
 
 namespace {
 
@@ -7697,6 +7730,1832 @@ void CaseRealAya18VisorBind() {
   if (g_failures) DumpLog();
 }
 
+// DOA4 Online: Zack DOA2U/DOA3 Alien suit (zac02 Silver / zac06 Gold) 256x256 placeholder split + 2-stage sh=12 reflection.
+struct ZackChromeXprFixture {
+  uint32_t res = 0;
+  uint32_t bytes = 0;
+  uint32_t tx0_px = 0;
+  uint32_t tx1_px = 0;
+  uint32_t tx0_desc = 0;
+  uint32_t tx1_desc = 0;
+  uint32_t subs[5] = {};
+  uint32_t mats[5] = {};
+  uint32_t decls[5] = {};
+  uint32_t gap_addr = 0;
+  Hash xpr_hash{};
+  Hash tx0_hash{};
+  Hash tx1_hash{};
+};
+
+ZackChromeXprFixture BuildZackAlienChromeXpr(uint32_t res, uint8_t px_seed0, uint8_t px_seed1, bool gold_mats,
+                                             bool dirty_gap = false, bool has_tx1 = false) {
+  uint8_t* base = Guest();
+  constexpr uint32_t kHdrSz = 0x1FF4u;        // payload = 12 + 0x1FF4 = 0x2000
+  constexpr uint32_t kPayload = 0x2000u;
+  constexpr uint32_t kTex0Bytes = 256u * 256u * 4u;  // 0x40000
+  const uint32_t data_sz = has_tx1 ? (kTex0Bytes * 2u) : kTex0Bytes;
+  const uint32_t total = kPayload + data_sz;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+
+  ZackChromeXprFixture fx{};
+  fx.res = res;
+  fx.bytes = total;
+  std::memset(base + res, 0, total);
+
+  Put32(res + 0u, 0x58505232u);
+  Put32(res + 4u, kHdrSz);
+  Put32(res + 8u, data_sz);
+  Put32(res + 12u, has_tx1 ? 5u : 4u);  // USER0, USER1, USER2, TX2D[0] (+ optional TX2D[1])
+
+  constexpr uint32_t kUser0Off = 0x100u, kUser1Off = 0x200u, kUser2Off = 0xD00u;
+  constexpr uint32_t kTx0Off = 0x1000u, kTx1Off = 0x1030u;
+  Put32(res + 16u + 0u * 16u, 0x55534552u); Put32(res + 20u + 0u * 16u, kUser0Off); Put32(res + 24u + 0u * 16u, 0x100u);
+  Put32(res + 16u + 1u * 16u, 0x55534552u); Put32(res + 20u + 1u * 16u, kUser1Off); Put32(res + 24u + 1u * 16u, 0xB00u);
+  Put32(res + 16u + 2u * 16u, 0x55534552u); Put32(res + 20u + 2u * 16u, kUser2Off); Put32(res + 24u + 2u * 16u, 0x200u);
+  Put32(res + 16u + 3u * 16u, 0x54583244u); Put32(res + 20u + 3u * 16u, kTx0Off);   Put32(res + 24u + 3u * 16u, 40u);
+  if (has_tx1) {
+    Put32(res + 16u + 4u * 16u, 0x54583244u); Put32(res + 20u + 4u * 16u, kTx1Off); Put32(res + 24u + 4u * 16u, 40u);
+  }
+
+  fx.tx0_desc = res + 12u + kTx0Off;
+  fx.tx1_desc = has_tx1 ? (res + 12u + kTx1Off) : 0u;
+  auto init_tx256 = [&](uint32_t desc, uint32_t data_off) {
+    Put32(desc + 0u, 0x00030001u);
+    Put32(desc + 8u, 0xFFFF0000u);
+    Put32(desc + 12u, 0xFFFF0000u);
+    Put32(desc + 16u, 0x02000002u);    // tiled=0, pitch=8*32=256
+    Put32(desc + 20u, data_off | 6u);  // fmt=6 (8_8_8_8)
+    Put32(desc + 24u, 0x001FE0FFu);    // 256x256
+    Put32(desc + 28u, 0x00000D10u);    // RGBA swizzle
+    Put32(desc + 32u, 0u);             // mips=0
+    Put32(desc + 36u, 0x00000200u);
+  };
+  init_tx256(fx.tx0_desc, 0x00000u);
+  if (has_tx1) init_tx256(fx.tx1_desc, kTex0Bytes);
+
+  const uint32_t max_end = 12u + (has_tx1 ? kTx1Off : kTx0Off) + 40u;
+  const uint32_t slot_off = (max_end + 15u) & ~15u;
+  fx.gap_addr = res + slot_off;
+  if (dirty_gap) base[fx.gap_addr + 150u] = 0xCDu;  // dirty byte inside the 192-byte slot (env_desc region)
+
+  const uint32_t user1 = res + kUser1Off + 12u;
+  const uint32_t geo_tbl = user1 + 0x40u;
+  Put32(user1 + 20u, 1u);
+  Put32(user1 + 32u, geo_tbl);
+  const uint32_t geo = geo_tbl + 0x20u;
+  Put32(geo_tbl, geo);
+  const uint32_t sub_tbl = geo + 0x40u;
+  Put32(geo + 20u, 5u);
+  Put32(geo + 32u, sub_tbl);
+
+  const uint32_t decl_base = sub_tbl + 0x560u;
+  // 5 submeshes:
+  //   0: main chrome suit (tx0)
+  //   1: blue/indigo cuffs (tx0)
+  //   2: bright metallic accents (tx0)
+  //   3: minor trim (tx0): silver spec=0.90 (already DOA4-range) or gold spec=8.90/5.90/3.90 pow=30
+  //   4: unrelated submesh (tx1 when has_tx1 else tx=99)
+  const float silver_mats[5][13] = {
+      {0.50f, 0.50f, 0.50f, 0.0f, 0.45f, 0.45f, 0.45f, 0.0f, 8.99f, 8.99f, 8.99f, 0.0f, 50.0f},
+      {0.30f, 0.50f, 0.90f, 0.0f, 0.40f, 0.25f, 0.25f, 0.0f, 5.93f, 5.93f, 5.93f, 0.0f, 25.0f},
+      {1.20f, 1.20f, 1.20f, 0.0f, 0.60f, 0.60f, 0.15f, 0.0f, 5.92f, 5.92f, 5.92f, 0.0f, 15.0f},
+      {1.00f, 1.00f, 1.00f, 0.0f, 0.50f, 0.50f, 0.50f, 0.0f, 0.90f, 0.90f, 0.90f, 0.0f, 30.0f},
+      {1.00f, 1.00f, 1.00f, 0.0f, 0.50f, 0.50f, 0.50f, 0.0f, 0.40f, 0.40f, 0.40f, 0.0f, 50.0f},
+  };
+  const float gold_mat_tbl[5][13] = {
+      {0.40f, 0.30f, 0.20f, 0.0f, 0.45f, 0.30f, 0.05f, 0.0f, 8.99f, 5.99f, 3.99f, 0.0f, 50.0f},
+      {0.30f, 0.30f, 0.70f, 0.0f, 0.40f, 0.15f, 0.15f, 0.0f, 5.93f, 5.73f, 2.73f, 0.0f, 25.0f},
+      {1.20f, 1.20f, 1.20f, 0.0f, 0.60f, 0.60f, 0.15f, 0.0f, 5.92f, 5.92f, 5.92f, 0.0f, 15.0f},
+      {0.40f, 0.30f, 0.20f, 0.0f, 0.45f, 0.30f, 0.05f, 0.0f, 8.90f, 5.90f, 3.90f, 0.0f, 30.0f},
+      {1.00f, 1.00f, 1.00f, 0.0f, 0.50f, 0.50f, 0.50f, 0.0f, 0.40f, 0.40f, 0.40f, 0.0f, 50.0f},
+  };
+  const auto& mats_src = gold_mats ? gold_mat_tbl : silver_mats;
+
+  for (uint32_t si = 0u; si < 5u; ++si) {
+    const uint32_t sub = sub_tbl + 0x20u + si * 0x100u;
+    const uint32_t mat = sub + 0x80u;
+    const uint32_t st0 = sub + 0xC0u;
+    const uint32_t decl = decl_base + si * 0x40u;
+    Put32(sub_tbl + si * 4u, sub);
+    Put32(sub + 0x0Cu, decl);
+    Put32(sub + 0x18u, 1u);
+    Put32(sub + 0x1Cu, st0 - sub);
+    Put32(sub + 0x20u, mat - sub);
+    Put32(sub + 0x30u, 2u);
+    Put32(sub + 0x34u, 1u);
+    Put32(sub + 0x38u, 0u);
+    Put32(sub + 0x3Cu, 0xFFFFFFFFu);
+    Put32(st0 + 0x00u, 0u);
+    Put32(st0 + 0x04u, 1u);
+    if (si < 4u) {
+      Put32(st0 + 0x08u, 0u);
+      Put32(st0 + 0x0Cu, fx.tx0_desc);
+    } else {
+      Put32(st0 + 0x08u, has_tx1 ? 1u : 99u);
+      Put32(st0 + 0x0Cu, has_tx1 ? fx.tx1_desc : 0u);
+    }
+    Put32(st0 + 0x24u, 0xBF800000u);
+    for (uint32_t k = 0u; k < 13u; ++k) put_f32(mat + k * 4u, mats_src[si][k]);
+    Put32(decl + 28u, 1u);
+    fx.subs[si] = sub;
+    fx.mats[si] = mat;
+    fx.decls[si] = decl;
+  }
+
+  fx.tx0_px = res + kPayload;
+  for (uint32_t i = 0u; i < kTex0Bytes; ++i) {
+    base[fx.tx0_px + i] = uint8_t((i * 17u + px_seed0) & 0xFFu);
+  }
+  fx.tx0_hash = doa4::Sha256(std::span<const uint8_t>(base + fx.tx0_px, kTex0Bytes));
+  if (has_tx1) {
+    fx.tx1_px = res + kPayload + kTex0Bytes;
+    for (uint32_t i = 0u; i < kTex0Bytes; ++i) {
+      base[fx.tx1_px + i] = uint8_t((i * 29u + px_seed1) & 0xFFu);
+    }
+    fx.tx1_hash = doa4::Sha256(std::span<const uint8_t>(base + fx.tx1_px, kTex0Bytes));
+  }
+  fx.xpr_hash = doa4::Sha256(std::span<const uint8_t>(base + res, total));
+  return fx;
+}
+
+void CaseBindFixesZackSilverAlienChromeReflectionAndMaterial() {
+  uint8_t* base = Guest();
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+
+  constexpr uint32_t kResMatch = 0x00100000u;
+  constexpr uint32_t kResOther = 0x00150000u;
+  constexpr uint32_t kResRetail = 0x00240000u;
+  constexpr uint32_t kModelRetail = 0x00200300u;
+
+  const ZackChromeXprFixture match = BuildZackAlienChromeXpr(kResMatch, 0x13u, 0x00u, /*gold_mats=*/false);
+  const ZackChromeXprFixture other = BuildZackAlienChromeXpr(kResOther, 0x57u, 0x00u, /*gold_mats=*/false);
+  const ZackChromeXprFixture retail = BuildZackAlienChromeXpr(kResRetail, 0x13u, 0x00u, /*gold_mats=*/false);
+  const Bytes other_tx0_before(base + other.tx0_px, base + other.tx0_px + 256u * 256u * 4u);
+  const Bytes retail_tx0_before(base + retail.tx0_px, base + retail.tx0_px + 256u * 256u * 4u);
+
+  Hash unused_gold{};
+  unused_gold.fill(0xAAu);
+  doa4::doa2u::SetZackAlienChromeHashesForTest(match.tx0_hash, unused_gold);
+
+  Scratch s("zack_silver_alien");
+  doa4::doa2u::PackageFiles pkg_match{
+      .name = "doa2u/zac02 zac02-pv.tpr",
+      .surface = s.Write("zac02/s.bin", LiveSurface(match.xpr_hash, {1, 2, 3, 4}, 3, match.bytes)),
+  };
+  doa4::doa2u::PackageFiles pkg_other{
+      .name = "doa2u/other other-pv.tpr",
+      .surface = s.Write("other/s.bin", LiveSurface(other.xpr_hash, {1, 2, 3, 4}, 3, other.bytes)),
+  };
+  bool threw = false;
+  const auto ir = InstallNoThrow({pkg_match, pkg_other}, &threw);
+  CHECK(!threw && ir.loaded == 2);
+
+  // Simulate sub_8277E158's TX2D base address relocation between bind begin and end.
+  auto relocate_tx0 = [&](uint32_t res, uint32_t tx_desc) {
+    const uint32_t payload_addr = res + 12u + REX_LOAD_U32(res + 4u);
+    const uint32_t w5 = REX_LOAD_U32(tx_desc + 20u);
+    Put32(tx_desc + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+  };
+
+  // 1. Bind matching Zack Silver Alien model.
+  Put32(kModel, kResMatch);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel, kResMatch);
+    relocate_tx0(kResMatch, match.tx0_desc);
+    ctx.r3.u64 = 1;
+  }
+
+  // TX2D[0] shrunk from 256x256 to 128x128 linear RGBA8 and split into 64 KB base + 64 KB studio-chrome sphere env.
+  CHECK(REX_LOAD_U32(match.tx0_desc + 16u) == 0x01000002u);
+  CHECK(REX_LOAD_U32(match.tx0_desc + 24u) == 0x000FE07Fu);
+  CHECK(doa4::Sha256(std::span<const uint8_t>(base + match.tx0_px, 256u * 256u * 4u)) != match.tx0_hash);
+  bool base_alpha_255 = true;
+  for (uint32_t i = 0u; i < 128u * 128u; ++i) {
+    if (base[match.tx0_px + i * 4u + 3u] != 255u) { base_alpha_255 = false; break; }
+  }
+  CHECK(base_alpha_255);
+  // Base is dark neutral charcoal-silver (matching retail zac02.tpr TX2D[1] ~66..80).
+  const uint8_t base_r = base[match.tx0_px + (64u * 128u + 64u) * 4u + 0u];
+  const uint8_t base_b = base[match.tx0_px + (64u * 128u + 64u) * 4u + 2u];
+  CHECK(base_r >= 45u && base_r <= 100u && std::abs(int(base_r) - int(base_b)) <= 12);
+  // Env map at +0x10000 has bright studio dome top and crisp dark chrome horizon dip.
+  const uint32_t env_px = match.tx0_px + 0x10000u;
+  const uint8_t dome_r = base[env_px + (30u * 128u + 41u) * 4u + 0u];
+  const uint8_t dip_r = base[env_px + (67u * 128u + 64u) * 4u + 0u];
+  const uint8_t dome_a = base[env_px + (30u * 128u + 41u) * 4u + 3u];
+  CHECK(dome_r > dip_r + 100u);
+  CHECK(dome_a >= 140u && dome_a <= 230u);
+
+  // Submeshes 0..3 promoted to 2-stage reflection while keeping sh=2; synthetic env_desc at gap+128 has +0x10000 base.
+  const uint32_t expected_env_desc = match.gap_addr + 128u;
+  CHECK(REX_LOAD_U32(expected_env_desc + 16u) == 0x01000002u);
+  CHECK(REX_LOAD_U32(expected_env_desc + 20u) == ((match.tx0_px + 0x10000u) | 6u));
+  CHECK(REX_LOAD_U32(expected_env_desc + 24u) == 0x000FE07Fu);
+  CHECK(REX_LOAD_U32(expected_env_desc + 28u) == 0x00000D10u);
+  for (uint32_t si = 0u; si < 4u; ++si) {
+    CHECK(REX_LOAD_U32(match.subs[si] + 0x30u) == 2u);
+    CHECK(REX_LOAD_U32(match.subs[si] + 0x18u) == 2u);
+    CHECK(REX_LOAD_U32(match.subs[si] + 0x3Cu) == 1u);
+    const uint32_t tbl = match.subs[si] + REX_LOAD_U32(match.subs[si] + 0x1Cu);
+    CHECK(tbl == match.gap_addr);
+    CHECK(REX_LOAD_U32(tbl + 0x0Cu) == match.tx0_desc);
+    CHECK(REX_LOAD_U32(tbl + 0x40u + 0x00u) == 1u);
+    CHECK(REX_LOAD_U32(tbl + 0x40u + 0x04u) == 5u);
+    CHECK(REX_LOAD_U32(tbl + 0x40u + 0x0Cu) == expected_env_desc);
+  }
+  // Unrelated submesh 4 untouched.
+  CHECK(REX_LOAD_U32(match.subs[4] + 0x18u) == 1u);
+  CHECK(REX_LOAD_U32(match.subs[4] + 0x3Cu) == 0xFFFFFFFFu);
+
+  // Materials neutralized: sub 0 -> retail zac02 (1.0, 0.5, 0.99, 40.0), sub 1 -> blue tint, sub 2 -> bright accent, sub 3 -> unchanged (0.90).
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x00u) - 1.0f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x10u) - 0.5f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x20u) - 0.99f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x30u) - 40.0f) < 1e-5f);
+  CHECK(get_f32(match.mats[1] + 0x08u) > get_f32(match.mats[1] + 0x00u) + 0.3f);  // cool blue tint preserved
+  CHECK(get_f32(match.mats[1] + 0x20u) < 2.0f);
+  CHECK(get_f32(match.mats[2] + 0x20u) < 2.0f);
+  CHECK(std::fabs(get_f32(match.mats[3] + 0x20u) - 0.90f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[4] + 0x20u) - 0.40f) < 1e-5f);
+
+  // 2. material() binds declaration-based sh12_VS + sh12_PS on normal color pass only.
+  constexpr uint32_t kShaders = 0x8357A970u;
+  constexpr uint32_t kFakeSh12Vs = 0x8205FC18u;
+  constexpr uint32_t kFakeSh12Ps = 0x8209D8A8u;
+  Put32(kShaders + 0x94u, kFakeSh12Vs);
+  Put32(kShaders + 0x3E4u, kFakeSh12Ps);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  g_guest.bind_vs = 0; g_guest.last_vs = 0;
+  g_guest.bind_ps = 0; g_guest.last_ps = 0;
+  {
+    PPCContext ctx{};
+    doa4::source_material_hook(ctx, base, match.subs[0]);
+  }
+  CHECK(g_guest.bind_vs == 1 && g_guest.last_vs == kFakeSh12Vs);
+  CHECK(g_guest.bind_ps == 1 && g_guest.last_ps == kFakeSh12Ps);
+  CHECK(REX_LOAD_U32(match.decls[0] + 28u) == 0u);
+  // Unrelated sub 4 does NOT bind sh12.
+  {
+    PPCContext ctx{};
+    doa4::source_material_hook(ctx, base, match.subs[4]);
+  }
+  CHECK(g_guest.bind_vs == 1 && g_guest.bind_ps == 1);
+  // Planar reflection VS override (0x9D4 == 0) does NOT bind sh12; reflect_shader still proxies sh=2 -> mode 1.
+  Put32(kShaders + 0x9D4u, 0u);
+  {
+    PPCContext ctx{};
+    doa4::source_material_hook(ctx, base, match.subs[0]);
+  }
+  CHECK(g_guest.bind_vs == 1 && g_guest.bind_ps == 1);
+  {
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    const uint32_t proxy = doa4::source_reflect_shader_hook(ctx, base, match.subs[0]);
+    CHECK(proxy != 0u);
+    if (proxy) CHECK(REX_LOAD_U32(proxy + 48u) == 1u);
+  }
+
+  // 3. CAT 0x01000400 material restore during sub_823550C8 is re-neutralized by source_model_init_hook.
+  const float cat_restore[13] = {0.5f, 0.5f, 0.5f, 0.0f, 0.45f, 0.45f, 0.45f, 0.0f, 8.99f, 8.99f, 8.99f, 0.0f, 50.0f};
+  for (uint32_t k = 0u; k < 13u; ++k) put_f32(match.mats[0] + k * 4u, cat_restore[k]);
+  {
+    PPCContext ctx{};
+    doa4::source_model_init_hook(ctx, base, 0u);
+  }
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x00u) - 1.0f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x20u) - 0.99f) < 1e-5f);
+  CHECK(std::fabs(get_f32(match.mats[0] + 0x30u) - 40.0f) < 1e-5f);
+
+  // 4. Non-matching registered and unregistered retail models stay completely untouched.
+  Put32(kModel2, kResOther);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel2, kResOther);
+    relocate_tx0(kResOther, other.tx0_desc);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(Bytes(base + other.tx0_px, base + other.tx0_px + 256u * 256u * 4u) == other_tx0_before);
+  CHECK(REX_LOAD_U32(other.subs[0] + 0x18u) == 1u);
+  CHECK(REX_LOAD_U32(other.tx0_desc + 24u) == 0x001FE0FFu);
+
+  Put32(kModelRetail, kResRetail);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kResRetail);
+    relocate_tx0(kResRetail, retail.tx0_desc);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(Bytes(base + retail.tx0_px, base + retail.tx0_px + 256u * 256u * 4u) == retail_tx0_before);
+  CHECK(REX_LOAD_U32(retail.subs[0] + 0x18u) == 1u);
+  CHECK(std::fabs(get_f32(retail.mats[0] + 0x20u) - 8.99f) < 1e-5f);
+  if (g_failures) DumpLog();
+}
+
+void CaseBindFixesZackGoldAlienChromeAndIgnoresNonZeroTxIndex() {
+  uint8_t* base = Guest();
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+
+  constexpr uint32_t kResGold = 0x00100000u;
+  constexpr uint32_t kResBellyTv = 0x00350000u;  // has TX2D[0]=ordinary and TX2D[1]=gold cliff hash (like DOA3 zac02 TX2D[25])
+
+  const ZackChromeXprFixture gold = BuildZackAlienChromeXpr(kResGold, 0x21u, 0x00u, /*gold_mats=*/true);
+  const ZackChromeXprFixture belly = BuildZackAlienChromeXpr(kResBellyTv, 0x77u, 0x21u, /*gold_mats=*/false,
+                                                             /*dirty_gap=*/false, /*has_tx1=*/true);
+  // Make belly.tx1_px carry the exact same bytes as gold.tx0_px so belly.tx1_hash == gold.tx0_hash!
+  std::memcpy(base + belly.tx1_px, base + gold.tx0_px, 256u * 256u * 4u);
+  const Hash belly_xpr_hash = doa4::Sha256(std::span<const uint8_t>(base + kResBellyTv, belly.bytes));
+  const Bytes belly_tx1_before(base + belly.tx1_px, base + belly.tx1_px + 256u * 256u * 4u);
+
+  Hash unused_silver{};
+  unused_silver.fill(0xBBu);
+  doa4::doa2u::SetZackAlienChromeHashesForTest(unused_silver, gold.tx0_hash);
+
+  Scratch s("zack_gold_alien");
+  doa4::doa2u::PackageFiles pkg_gold{
+      .name = "doa2u/zac06 zac06-pv.tpr",
+      .surface = s.Write("zac06/s.bin", LiveSurface(gold.xpr_hash, {1, 2, 3, 4}, 3, gold.bytes)),
+  };
+  doa4::doa2u::PackageFiles pkg_belly{
+      .name = "doa3/zac02_belly zac02-pv.tpr",
+      .surface = s.Write("belly/s.bin", LiveSurface(belly_xpr_hash, {1, 2, 3, 4}, 3, belly.bytes)),
+  };
+  bool threw = false;
+  const auto ir = InstallNoThrow({pkg_gold, pkg_belly}, &threw);
+  CHECK(!threw && ir.loaded == 2);
+
+  auto relocate_tx = [&](uint32_t res, uint32_t tx_desc) {
+    const uint32_t payload_addr = res + 12u + REX_LOAD_U32(res + 4u);
+    const uint32_t w5 = REX_LOAD_U32(tx_desc + 20u);
+    Put32(tx_desc + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+  };
+
+  // 1. Bind Zack Gold Alien: TX2D[0] painted warm gold base + warm gold sphere env, all 4 chrome submeshes promoted & neutralized.
+  Put32(kModel, kResGold);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel, kResGold);
+    relocate_tx(kResGold, gold.tx0_desc);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(REX_LOAD_U32(gold.tx0_desc + 16u) == 0x01000002u);
+  CHECK(REX_LOAD_U32(gold.tx0_desc + 24u) == 0x000FE07Fu);
+  const uint8_t gbase_r = base[gold.tx0_px + (64u * 128u + 64u) * 4u + 0u];
+  const uint8_t gbase_g = base[gold.tx0_px + (64u * 128u + 64u) * 4u + 1u];
+  const uint8_t gbase_b = base[gold.tx0_px + (64u * 128u + 64u) * 4u + 2u];
+  CHECK(gbase_r > gbase_g && gbase_g > gbase_b + 20u);  // warm gold base
+  const uint32_t genv_px = gold.tx0_px + 0x10000u;
+  const uint8_t genv_r = base[genv_px + (30u * 128u + 41u) * 4u + 0u];
+  const uint8_t genv_b = base[genv_px + (30u * 128u + 41u) * 4u + 2u];
+  CHECK(genv_r > genv_b + 40u);  // warm gold reflection dome
+  for (uint32_t si = 0u; si < 4u; ++si) {
+    CHECK(REX_LOAD_U32(gold.subs[si] + 0x18u) == 2u);
+    CHECK(REX_LOAD_U32(gold.subs[si] + 0x3Cu) == 1u);
+    CHECK(get_f32(gold.mats[si] + 0x20u) < 2.0f);  // all 4 gold tiers neutralized
+  }
+  // Gold main spec preserves warm R > G > B ratio.
+  CHECK(get_f32(gold.mats[0] + 0x20u) > get_f32(gold.mats[0] + 0x24u));
+  CHECK(get_f32(gold.mats[0] + 0x24u) > get_f32(gold.mats[0] + 0x28u));
+  CHECK(std::fabs(get_f32(gold.mats[3] + 0x30u) - 30.0f) < 1e-5f);
+
+  // CAT 0x01000400 gold material restore is re-neutralized by source_model_init_hook.
+  const float gold_cat[13] = {0.40f, 0.30f, 0.20f, 0.0f, 0.45f, 0.30f, 0.05f, 0.0f, 8.99f, 5.99f, 3.99f, 0.0f, 50.0f};
+  for (uint32_t k = 0u; k < 13u; ++k) put_f32(gold.mats[0] + k * 4u, gold_cat[k]);
+  {
+    PPCContext ctx{};
+    doa4::source_model_init_hook(ctx, base, 0u);
+  }
+  CHECK(get_f32(gold.mats[0] + 0x20u) < 2.0f && get_f32(gold.mats[0] + 0x20u) > get_f32(gold.mats[0] + 0x28u));
+
+  // 2. Non-zero TX2D[1] with the Gold cliff hash (DOA3 belly TV screen) must remain completely untouched!
+  Put32(kModel2, kResBellyTv);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel2, kResBellyTv);
+    relocate_tx(kResBellyTv, belly.tx0_desc);
+    relocate_tx(kResBellyTv, belly.tx1_desc);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(Bytes(base + belly.tx1_px, base + belly.tx1_px + 256u * 256u * 4u) == belly_tx1_before);
+  CHECK(REX_LOAD_U32(belly.tx1_desc + 24u) == 0x001FE0FFu);
+  CHECK(REX_LOAD_U32(belly.subs[4] + 0x18u) == 1u);
+  CHECK(REX_LOAD_U32(belly.subs[4] + 0x3Cu) == 0xFFFFFFFFu);
+  if (g_failures) DumpLog();
+}
+
+void CaseBindZackAlienSkips2StageWhenHeaderGapNonZero() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kResDirty = 0x00100000u;
+  const ZackChromeXprFixture dirty = BuildZackAlienChromeXpr(kResDirty, 0x35u, 0x00u, /*gold_mats=*/false, /*dirty_gap=*/true);
+  Hash unused_gold{};
+  unused_gold.fill(0xCCu);
+  doa4::doa2u::SetZackAlienChromeHashesForTest(dirty.tx0_hash, unused_gold);
+
+  Scratch s("zack_alien_dirty_gap");
+  doa4::doa2u::PackageFiles pkg{
+      .name = "doa2u/zac02 zac02-pv.tpr",
+      .surface = s.Write("zac02/s.bin", LiveSurface(dirty.xpr_hash, {1, 2, 3, 4}, 3, dirty.bytes)),
+  };
+  bool threw = false;
+  const auto ir = InstallNoThrow({pkg}, &threw);
+  CHECK(!threw && ir.loaded == 1);
+
+  Put32(kModel, kResDirty);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel, kResDirty);
+    const uint32_t payload_addr = kResDirty + 12u + REX_LOAD_U32(kResDirty + 4u);
+    const uint32_t w5 = REX_LOAD_U32(dirty.tx0_desc + 20u);
+    Put32(dirty.tx0_desc + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+    ctx.r3.u64 = 1;
+  }
+  // Placeholder Beach texture is still safely shrunk to 128x128 and painted away; dirty header gap is never clobbered.
+  CHECK(REX_LOAD_U32(dirty.tx0_desc + 24u) == 0x000FE07Fu);
+  CHECK(doa4::Sha256(std::span<const uint8_t>(base + dirty.tx0_px, 256u * 256u * 4u)) != dirty.tx0_hash);
+  CHECK(base[dirty.gap_addr + 150u] == 0xCDu);
+  CHECK(REX_LOAD_U32(dirty.subs[0] + 0x18u) == 1u);
+  CHECK(REX_LOAD_U32(dirty.subs[0] + 0x3Cu) == 0xFFFFFFFFu);
+
+  constexpr uint32_t kShaders = 0x8357A970u;
+  Put32(kShaders + 0x94u, 0x8205FC18u);
+  Put32(kShaders + 0x3E4u, 0x8209D8A8u);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  g_guest.bind_vs = 0;
+  g_guest.bind_ps = 0;
+  {
+    PPCContext ctx{};
+    doa4::source_material_hook(ctx, base, dirty.subs[0]);
+  }
+  CHECK(g_guest.bind_vs == 0 && g_guest.bind_ps == 0);
+  if (g_failures) DumpLog();
+}
+
+// Optional real-asset verification for DOA2U zac02 (Silver), DOA2U zac06 (Gold), and DOA3 zac02 (Silver + intact TX2D[25] belly TV).
+void CaseRealZackAlienChromeBind() {
+  struct RealAssetSpec {
+    const char* env_var;
+    const char* pkg_name;
+    uint32_t expected_promoted;
+    uint32_t expected_mat_fixed;
+    bool check_tx25_untouched;
+  };
+  const RealAssetSpec specs[] = {
+      {"DOA4_TEST_ZAC02_TPR", "doa2u/zac02 zac02-pv.tpr", 66u, 62u, false},
+      {"DOA4_TEST_ZAC06_TPR", "doa2u/zac06 zac06-pv.tpr", 66u, 66u, false},
+      {"DOA4_TEST_DOA3_ZAC02_TPR", "doa3/zac02 zac02-pv.tpr", 44u, 44u, true},
+  };
+  std::vector<std::pair<RealAssetSpec, Bytes>> loaded;
+  for (const auto& sp : specs) {
+    const char* p = std::getenv(sp.env_var);
+    if (!p || !*p) continue;
+    std::ifstream f(fs::path(p), std::ios::binary);
+    CHECK(bool(f));
+    if (!f) continue;
+    Bytes tpr{std::istreambuf_iterator<char>(f), {}};
+    CHECK(tpr.size() > 0x13000u && tpr.size() <= 0x2B0000u);
+    if (tpr.size() > 0x13000u && tpr.size() <= 0x2B0000u) loaded.emplace_back(sp, std::move(tpr));
+  }
+  if (loaded.empty()) {
+    std::printf("SKIPPED (DOA4_TEST_ZAC02_TPR / DOA4_TEST_ZAC06_TPR / DOA4_TEST_DOA3_ZAC02_TPR unset)\n");
+    return;
+  }
+
+  Scratch s("real_zack_alien_chrome");
+  std::vector<doa4::doa2u::PackageFiles> pkgs;
+  for (size_t i = 0; i < loaded.size(); ++i) {
+    const Hash h = doa4::Sha256(std::span<const uint8_t>(loaded[i].second.data(), loaded[i].second.size()));
+    pkgs.push_back(doa4::doa2u::PackageFiles{
+        .name = loaded[i].first.pkg_name,
+        .surface = s.Write("zack_" + std::to_string(i) + "/s.bin",
+                           LiveSurface(h, {1, 2, 3, 4}, 3, uint32_t(loaded[i].second.size()))),
+    });
+  }
+  bool threw = false;
+  const auto ir = InstallNoThrow(pkgs, &threw);
+  CHECK(!threw && ir.loaded == int(loaded.size()));
+
+  uint8_t* base = Guest();
+  constexpr uint32_t kRealRes = 0x00350000u;  // [0x350000, 0x600000), clear of kModel and kStack
+  constexpr uint32_t kShaders = 0x8357A970u;
+  Put32(kShaders + 0x94u, 0x8205FC18u);
+  Put32(kShaders + 0x3E4u, 0x8209D8A8u);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+
+  for (const auto& [sp, tpr] : loaded) {
+    std::memcpy(base + kRealRes, tpr.data(), tpr.size());
+    const uint32_t hdr_sz = REX_LOAD_U32(kRealRes + 4u);
+    const uint32_t payload = 12u + hdr_sz;
+    const uint32_t res_cnt = REX_LOAD_U32(kRealRes + 12u);
+    std::vector<uint32_t> tx_descs;
+    for (uint32_t i = 0u; i < res_cnt; ++i) {
+      const uint32_t ent = kRealRes + 16u + i * 16u;
+      if (REX_LOAD_U32(ent) == 0x54583244u) tx_descs.push_back(kRealRes + 12u + REX_LOAD_U32(ent + 4u));
+    }
+    CHECK(!tx_descs.empty());
+    const uint32_t tx0_off = REX_LOAD_U32(tx_descs[0] + 20u) & 0xFFFFF000u;
+    const Hash tx0_before = doa4::Sha256(std::span<const uint8_t>(base + kRealRes + payload + tx0_off, 256u * 256u * 4u));
+    Hash tx25_before{};
+    uint32_t tx25_off = 0u;
+    if (sp.check_tx25_untouched) {
+      CHECK(tx_descs.size() > 25u);
+      tx25_off = REX_LOAD_U32(tx_descs[25] + 20u) & 0xFFFFF000u;
+      tx25_before = doa4::Sha256(std::span<const uint8_t>(base + kRealRes + payload + tx25_off, 256u * 256u * 4u));
+    }
+
+    auto relocate_all = [&]() {
+      const uint32_t payload_addr = kRealRes + payload;
+      for (const uint32_t td : tx_descs) {
+        const uint32_t w5 = REX_LOAD_U32(td + 20u);
+        Put32(td + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+      }
+      const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+      const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+      const uint32_t geo_tbl = u1 + REX_LOAD_U32(u1 + 32u);
+      Put32(u1 + 32u, geo_tbl);
+      for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+        const uint32_t geo = u1 + REX_LOAD_U32(geo_tbl + oi * 4u);
+        Put32(geo_tbl + oi * 4u, geo);
+        const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+        const uint32_t sub_tbl = geo + REX_LOAD_U32(geo + 32u);
+        Put32(geo + 32u, sub_tbl);
+        const uint32_t decls = geo + REX_LOAD_U32(geo + 40u);
+        Put32(geo + 40u, decls);
+        const uint32_t decl_cnt = REX_LOAD_U32(decls + 20u);
+        const uint32_t decl_tbl = decls + REX_LOAD_U32(decls + 32u);
+        Put32(decls + 32u, decl_tbl);
+        for (uint32_t di = 0u; di < decl_cnt; ++di) Put32(decl_tbl + di * 4u, decls + REX_LOAD_U32(decl_tbl + di * 4u));
+        for (uint32_t si = 0u; si < sub_cnt; ++si) {
+          const uint32_t sub = geo + REX_LOAD_U32(sub_tbl + si * 4u);
+          Put32(sub_tbl + si * 4u, sub);
+          const uint32_t decl_idx = REX_LOAD_U32(sub + 8u);
+          if (decl_idx < decl_cnt) Put32(sub + 12u, REX_LOAD_U32(decl_tbl + decl_idx * 4u));
+          const uint32_t tcnt = REX_LOAD_U32(sub + 0x18u);
+          const uint32_t trel = REX_LOAD_U32(sub + 0x1Cu);
+          for (uint32_t st = 0u; st < tcnt; ++st) {
+            const uint32_t st_addr = sub + trel + st * 0x40u;
+            const uint32_t tidx = REX_LOAD_U32(st_addr + 8u);
+            if (tidx < tx_descs.size()) Put32(st_addr + 12u, tx_descs[tidx]);
+          }
+        }
+      }
+    };
+
+    Put32(kModel, kRealRes);
+    {
+      PPCContext ctx{};
+      doa4::SurfaceBindingScope scope(ctx, base, kModel, kRealRes);
+      relocate_all();
+      ctx.r3.u64 = 1;
+    }
+
+    CHECK(REX_LOAD_U32(tx_descs[0] + 16u) == 0x01000002u);
+    CHECK(REX_LOAD_U32(tx_descs[0] + 24u) == 0x000FE07Fu);
+    CHECK(doa4::Sha256(std::span<const uint8_t>(base + kRealRes + payload + tx0_off, 256u * 256u * 4u)) != tx0_before);
+    if (sp.check_tx25_untouched) {
+      CHECK(REX_LOAD_U32(tx_descs[25] + 24u) == 0x001FE0FFu);
+      CHECK(doa4::Sha256(std::span<const uint8_t>(base + kRealRes + payload + tx25_off, 256u * 256u * 4u)) == tx25_before);
+    }
+
+    const std::string expected_log = "DOA2U Zack alien chrome reflection patched: model=00200000 submeshes=" +
+                                     std::to_string(sp.expected_promoted) +
+                                     " material_submeshes=" + std::to_string(sp.expected_mat_fixed);
+    CHECK(CountLines(expected_log) >= 1);
+
+    g_guest.bind_vs = 0;
+    g_guest.bind_ps = 0;
+    const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+    const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+    const uint32_t geo_tbl = REX_LOAD_U32(u1 + 32u);
+    uint32_t promoted = 0u;
+    for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+      const uint32_t geo = REX_LOAD_U32(geo_tbl + oi * 4u);
+      const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+      const uint32_t sub_tbl = REX_LOAD_U32(geo + 32u);
+      for (uint32_t si = 0u; si < sub_cnt; ++si) {
+        const uint32_t sub = REX_LOAD_U32(sub_tbl + si * 4u);
+        const int prev_vs = g_guest.bind_vs;
+        PPCContext ctx{};
+        doa4::source_material_hook(ctx, base, sub);
+        if (g_guest.bind_vs != prev_vs) {
+          ++promoted;
+          CHECK(REX_LOAD_U32(sub + 0x30u) == 2u);
+          CHECK(REX_LOAD_U32(sub + 0x18u) == 2u);
+          CHECK(REX_LOAD_U32(sub + 0x3Cu) == 1u);
+          const uint32_t tbl = sub + REX_LOAD_U32(sub + 0x1Cu);
+          CHECK(REX_LOAD_U32(tbl + 0x0Cu) == tx_descs[0]);
+          const uint32_t env_desc = REX_LOAD_U32(tbl + 0x40u + 0x0Cu);
+          CHECK(env_desc == tbl + 128u);
+          CHECK(REX_LOAD_U32(env_desc + 20u) == ((kRealRes + payload + tx0_off + 0x10000u) | 6u));
+        } else if (sp.check_tx25_untouched && oi == 2u && si == 1u) {
+          // Belly TV screen on DOA3 zac02 stays 1-stage sh=2!
+          CHECK(REX_LOAD_U32(sub + 0x18u) == 1u);
+          CHECK(REX_LOAD_U32(sub + 0x3Cu) == 0xFFFFFFFFu);
+        }
+      }
+    }
+    CHECK(promoted == sp.expected_promoted);
+    CHECK(g_guest.bind_vs == int(sp.expected_promoted) && g_guest.bind_ps == int(sp.expected_promoted));
+    if (doa4::surface_destroy_hook) doa4::surface_destroy_hook(kModel);
+  }
+  if (g_failures) DumpLog();
+}
+
+// DOA4 Online (issue #84): Kasumi DOA2U high ponytail (kas20/24/25/31/35) OBJ 31 sub[1] copied the inward-facing
+// inner shell (OBJ 0 sub[25]) instead of the outward-facing outer shell (OBJ 0 sub[26]) while keeping cull=0
+// (double-sided) and a 5.7 mm Y sort-center mismatch against OBJ 0.
+struct HairShellXprFixture {
+  uint32_t res = 0;
+  uint32_t bytes = 0;
+  uint32_t info0 = 0, info1 = 0;
+  uint32_t sub0_in = 0, sub0_out = 0;
+  uint32_t sub1_other = 0, sub1_alt = 0;
+  uint32_t ib1_sub1 = 0;
+  std::array<uint32_t, 3> vb1_addrs{};
+  Hash xpr_hash{};
+};
+
+HairShellXprFixture BuildInvertedHairShellXpr(uint32_t res, bool alt_is_inverted) {
+  uint8_t* base = Guest();
+  constexpr uint32_t kHdrSz = 0x1FF4u;  // payload = 12 + 0x1FF4 = 0x2000
+  constexpr uint32_t kPayload = 0x2000u;
+  constexpr uint32_t kDataSz = 0x2000u;
+  constexpr uint32_t kTotal = kPayload + kDataSz;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto put_u16 = [&](uint32_t addr, uint16_t v) { REX_STORE_U16(addr, v); };
+
+  HairShellXprFixture fx{};
+  fx.res = res;
+  fx.bytes = kTotal;
+  std::memset(base + res, 0, kTotal);
+
+  Put32(res + 0u, 0x58505232u);
+  Put32(res + 4u, kHdrSz);
+  Put32(res + 8u, kDataSz);
+  // 3 USER + 6 VBUF (0..2 for OBJ 0, 3..5 for OBJ 1) + 2 IBUF (0 for OBJ 0, 1 for OBJ 1) = 11 entries
+  Put32(res + 12u, 11u);
+
+  constexpr uint32_t kUser0Off = 0x100u, kUser1Off = 0x200u, kUser2Off = 0xE00u;
+  constexpr uint32_t kBufDescBase = 0x1300u;  // 8 descriptors x 0x20 bytes
+  auto set_ent = [&](uint32_t idx, uint32_t tag, uint32_t off, uint32_t sz) {
+    Put32(res + 16u + idx * 16u + 0u, tag);
+    Put32(res + 16u + idx * 16u + 4u, off);
+    Put32(res + 16u + idx * 16u + 8u, sz);
+  };
+  set_ent(0u, 0x55534552u, kUser0Off, 0x100u);
+  set_ent(1u, 0x55534552u, kUser1Off, 0xC00u);
+  set_ent(2u, 0x55534552u, kUser2Off, 0x500u);
+
+  constexpr uint32_t kVb0Size = 16u * 32u;  // 512 bytes
+  constexpr uint32_t kVb1Size = 12u * 32u;  // 384 bytes
+  constexpr uint32_t kIb0Size = 48u * 2u;   // 96 bytes (24 inner + 24 outer)
+  constexpr uint32_t kIb1Size = 31u * 2u;   // 62 bytes (7 other + 24 alt; odd count matching real kas20's 1717!)
+  const uint32_t vb_offs[6] = {0x000u, 0x200u, 0x400u, 0x600u, 0x800u, 0xA00u};
+  const uint32_t vb_szs[6] = {kVb0Size, kVb0Size, kVb0Size, kVb1Size, kVb1Size, kVb1Size};
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    const uint32_t off = kBufDescBase + i * 0x20u;
+    set_ent(3u + i, 0x56425546u, off, 20u);
+    const uint32_t desc = res + 12u + off;
+    Put32(desc + 12u, vb_offs[i] | 3u);  // low 2 D3D VBUF type bits, matching retail XPR2
+    Put32(desc + 16u, vb_szs[i] | 2u);   // low 2 D3D VBUF endian bits, matching retail XPR2
+  }
+  const uint32_t ib_offs[2] = {0xC00u, 0xD00u};
+  const uint32_t ib_szs[2] = {kIb0Size, kIb1Size};
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    const uint32_t off = kBufDescBase + (6u + i) * 0x20u;
+    set_ent(9u + i, 0x49425546u, off, 20u);
+    const uint32_t desc = res + 12u + off;
+    Put32(desc + 12u, ib_offs[i]);
+    Put32(desc + 16u, ib_szs[i]);
+  }
+  for (uint32_t k = 0u; k < 3u; ++k) fx.vb1_addrs[k] = res + kPayload + vb_offs[3u + k];
+
+  // Build unrelocated USER1 (2 objects) and USER2 (2 ObjInfos).
+  const uint32_t u1 = res + 12u + kUser1Off;
+  const uint32_t u2 = res + 12u + kUser2Off;
+  Put32(u1 + 20u, 2u);
+  Put32(u1 + 32u, 0x40u);  // geo_tbl relative to u1
+  Put32(u2 + 20u, 2u);
+  Put32(u2 + 32u, 0x40u);  // info_tbl relative to u2
+
+  const uint32_t geo_rel[2] = {0x60u, 0x560u};
+  const uint32_t info_rel[2] = {0x60u, 0x200u};
+  const float centers[2][3] = {{0.0f, -0.0659f, -0.0101f}, {0.0f, -0.0602f, -0.0101f}};
+  const uint32_t decl_ib[2] = {0u, 1u};
+  const uint32_t decl_vb[2] = {0u, 3u};
+  const uint32_t decl_vc[2] = {16u, 12u};
+
+  for (uint32_t oi = 0u; oi < 2u; ++oi) {
+    Put32(u1 + 0x40u + oi * 4u, geo_rel[oi]);
+    Put32(u2 + 0x40u + oi * 4u, info_rel[oi]);
+    const uint32_t geo = u1 + geo_rel[oi];
+    const uint32_t info = u2 + info_rel[oi];
+    if (oi == 0u) fx.info0 = info;
+    else fx.info1 = info;
+
+    Put32(geo + 20u, 2u);
+    Put32(geo + 32u, 0x40u);   // sub_tbl rel to geo
+    Put32(geo + 40u, 0x60u);   // decls rel to geo
+    const uint32_t decls = geo + 0x60u;
+    Put32(decls + 20u, 1u);
+    Put32(decls + 32u, 0x30u);  // decl_tbl rel to decls
+    Put32(decls + 0x30u, 0x40u);  // decl[0] rel to decls
+    const uint32_t decl = decls + 0x40u;
+    Put32(decl + 0x08u, decl_ib[oi]);
+    Put32(decl + 0x14u, decl_vc[oi]);
+    Put32(decl + 0x20u, 1u);    // dyn=1 (triple-buffered)
+    Put32(decl + 0x60u, decl_vb[oi]);
+    Put32(decl + 0x64u, 32u);   // stride=32
+
+    Put32(info + 20u, 2u);
+    Put32(info + 32u, 0x80u);   // isub_tbl rel to info
+    Put32(info + 0x4Cu, 8u);
+    for (uint32_t k = 0u; k < 3u; ++k) put_f32(info + 0x60u + k * 4u, centers[oi][k]);
+
+    for (uint32_t si = 0u; si < 2u; ++si) {
+      const uint32_t sub_off = 0x120u + si * 0x120u;
+      const uint32_t isub_off = 0x90u + si * 0x20u;
+      Put32(geo + 0x40u + si * 4u, sub_off);
+      Put32(info + 0x80u + si * 4u, isub_off);
+      const uint32_t sub = geo + sub_off;
+      const uint32_t isub = info + isub_off;
+      Put32(sub + 0x08u, 0u);  // decl idx 0
+      Put32(sub + 0x18u, 1u);  // 1 texture stage
+      Put32(sub + 0x1Cu, 0x80u);
+      Put32(sub + 0x50u, 1u);  // blend=1
+      Put32(sub + 0x54u, 6u);
+      Put32(sub + 0x58u, 7u);
+      Put32(sub + 0x5Cu, 0u);
+      Put32(sub + 0x60u, 1u);
+      Put32(sub + 0x64u, 2u);
+      Put32(sub + 0x68u, oi == 0u ? 1u : 0u);  // zw=1 on OBJ 0, zw=0 on OBJ 1
+      Put32(sub + 0x6Cu, 0u);
+      Put32(sub + 0x70u, oi == 0u ? 2u : 0u);  // cull=2 on OBJ 0, cull=0 on OBJ 1
+      Put32(isub + 8u, 8u);                     // Pass 8
+      if (oi == 0u) {
+        Put32(sub + 0x10u, si * 24u);
+        Put32(sub + 0x14u, 24u);
+        Put32(sub + 0x80u + 8u, 18u);  // tex=18
+        if (si == 0u) fx.sub0_in = sub;
+        else fx.sub0_out = sub;
+      } else if (si == 0u) {
+        Put32(sub + 0x10u, 0u);
+        Put32(sub + 0x14u, 7u);        // odd strip count so total IBUF byte size is 2 mod 4 (like kas20's 3434)
+        Put32(sub + 0x80u + 8u, 8u);   // tex=8 (unrelated strand)
+        fx.sub1_other = sub;
+      } else {
+        Put32(sub + 0x10u, 7u);
+        Put32(sub + 0x14u, 24u);
+        Put32(sub + 0x80u + 8u, 18u);  // tex=18 (ponytail ALT)
+        fx.sub1_alt = sub;
+      }
+    }
+  }
+
+  // Build 8 cylindrical ponytail vertices (2 rings x 4 angles around origin) with outward normals.
+  struct Vert { float x, y, z, nx, ny, nz, u, v; };
+  std::array<Vert, 8> cyl_out{};
+  for (uint32_t r = 0u; r < 2u; ++r) {
+    const float y = (r == 0u) ? 0.10f : -0.10f;
+    const float v = (r == 0u) ? 0.10f : 0.40f;
+    const float ang[4] = {0.0f, 1.5707963f, 3.1415926f, 4.7123889f};
+    for (uint32_t a = 0u; a < 4u; ++a) {
+      const float c = std::cos(ang[a]), s = std::sin(ang[a]);
+      cyl_out[r * 4u + a] = {0.05f * c, y, 0.05f * s, c, 0.0f, s, 0.25f * float(a), v};
+    }
+  }
+  auto write_vert = [&](uint32_t vb_addr, uint32_t vi, const Vert& vt, float n_sign) {
+    const uint32_t o = vb_addr + vi * 32u;
+    put_f32(o + 0u, vt.x); put_f32(o + 4u, vt.y); put_f32(o + 8u, vt.z);
+    put_f32(o + 12u, vt.nx * n_sign); put_f32(o + 16u, vt.ny * n_sign); put_f32(o + 20u, vt.nz * n_sign);
+    put_f32(o + 24u, vt.u); put_f32(o + 28u, vt.v);
+  };
+
+  // OBJ 0 VBUFs (0..2): verts 0..7 = inner shell (-normal), verts 8..15 = outer shell (+normal, permuted order!)
+  const uint32_t perm_out[8] = {3u, 0u, 1u, 2u, 7u, 4u, 5u, 6u};
+  for (uint32_t b = 0u; b < 3u; ++b) {
+    const uint32_t vb = res + kPayload + vb_offs[b];
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      write_vert(vb, i, cyl_out[i], -1.0f);
+      write_vert(vb, 8u + i, cyl_out[perm_out[i]], +1.0f);
+    }
+  }
+  // OBJ 0 IBUF: closed 4-quad cylinder (all 8 verts): sub[0] (inner, diagonal A) and sub[1] (outer, diagonal B).
+  const uint16_t ib0_in[24] = {
+      0, 1, 5, 0, 5, 4,  1, 2, 6, 1, 6, 5,
+      2, 3, 7, 2, 7, 6,  3, 0, 4, 3, 4, 7,
+  };
+  // Map cyl index c -> outer vertex index (8 + idx where perm_out[idx] == c)
+  auto out_v = [&](uint32_t c) -> uint16_t {
+    for (uint32_t k = 0u; k < 8u; ++k) if (perm_out[k] == c) return uint16_t(8u + k);
+    return 8u;
+  };
+  const uint16_t ib0_out[24] = {
+      out_v(0), out_v(4), out_v(1), out_v(1), out_v(4), out_v(5),
+      out_v(1), out_v(5), out_v(2), out_v(2), out_v(5), out_v(6),
+      out_v(2), out_v(6), out_v(3), out_v(3), out_v(6), out_v(7),
+      out_v(3), out_v(7), out_v(0), out_v(0), out_v(7), out_v(4),
+  };
+  const uint32_t ib0_addr = res + kPayload + ib_offs[0];
+  for (uint32_t k = 0u; k < 24u; ++k) {
+    put_u16(ib0_addr + k * 2u, ib0_in[k]);
+    put_u16(ib0_addr + (24u + k) * 2u, ib0_out[k]);
+  }
+
+  // OBJ 1 VBUFs (3..5): verts 0..3 = unrelated strand (normal=(0,1,0)), verts 4..11 = ALT ponytail (permuted!)
+  const uint32_t perm_alt[8] = {5u, 6u, 7u, 4u, 1u, 2u, 3u, 0u};
+  const float alt_n_sign = alt_is_inverted ? -1.0f : +1.0f;
+  for (uint32_t b = 0u; b < 3u; ++b) {
+    const uint32_t vb = fx.vb1_addrs[b];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      write_vert(vb, i, {0.2f + 0.01f * float(i), 0.3f, 0.2f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, +1.0f);
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      write_vert(vb, 4u + i, cyl_out[perm_alt[i]], alt_n_sign);
+    }
+  }
+  auto alt_v = [&](uint32_t c) -> uint16_t {
+    for (uint32_t k = 0u; k < 8u; ++k) if (perm_alt[k] == c) return uint16_t(4u + k);
+    return 4u;
+  };
+  const uint32_t ib1_addr = res + kPayload + ib_offs[1];
+  const uint16_t ib1_other[7] = {0, 1, 2, 0, 2, 3, 3};
+  for (uint32_t k = 0u; k < 7u; ++k) put_u16(ib1_addr + k * 2u, ib1_other[k]);
+  fx.ib1_sub1 = ib1_addr + 7u * 2u;
+  for (uint32_t k = 0u; k < 24u; ++k) {
+    const uint32_t cyl_c = alt_is_inverted ? ib0_in[k] : perm_out[ib0_out[k] - 8u];
+    put_u16(fx.ib1_sub1 + k * 2u, alt_v(cyl_c));
+  }
+
+  fx.xpr_hash = doa4::Sha256(std::span<const uint8_t>(base + res, kTotal));
+  return fx;
+}
+
+void CaseBindFixesInvertedHairAltShell() {
+  uint8_t* base = Guest();
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  constexpr uint32_t kResBroken = 0x00100000u;
+  constexpr uint32_t kResHealthy = 0x00110000u;
+  constexpr uint32_t kResRetail = 0x00120000u;
+  constexpr uint32_t kModelRetail = 0x00200300u;
+
+  const HairShellXprFixture broken = BuildInvertedHairShellXpr(kResBroken, /*alt_is_inverted=*/true);
+  const HairShellXprFixture healthy = BuildInvertedHairShellXpr(kResHealthy, /*alt_is_inverted=*/false);
+  HairShellXprFixture retail = BuildInvertedHairShellXpr(kResRetail, /*alt_is_inverted=*/true);
+  // Differentiate retail's SHA-256 from pkg_broken so it represents an unregistered retail model.
+  base[kResRetail + retail.bytes - 1u] = 0x5Au;
+
+  const Bytes healthy_before(base + kResHealthy, base + kResHealthy + healthy.bytes);
+  const Bytes retail_before(base + kResRetail, base + kResRetail + retail.bytes);
+
+  // Save expected outward-remapped indices and normals for broken.sub1_alt before bind mutates anything.
+  const uint32_t perm_alt[8] = {5u, 6u, 7u, 4u, 1u, 2u, 3u, 0u};
+  auto alt_v = [&](uint32_t c) -> uint16_t {
+    for (uint32_t k = 0u; k < 8u; ++k) if (perm_alt[k] == c) return uint16_t(4u + k);
+    return 4u;
+  };
+  const uint16_t expected_out_ib[24] = {
+      alt_v(0), alt_v(4), alt_v(1), alt_v(1), alt_v(4), alt_v(5),
+      alt_v(1), alt_v(5), alt_v(2), alt_v(2), alt_v(5), alt_v(6),
+      alt_v(2), alt_v(6), alt_v(3), alt_v(3), alt_v(6), alt_v(7),
+      alt_v(3), alt_v(7), alt_v(0), alt_v(0), alt_v(7), alt_v(4),
+  };
+  std::array<float, 24> broken_alt_normals_before{};
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const uint32_t o = broken.vb1_addrs[0] + (4u + i) * 32u;
+    broken_alt_normals_before[i * 3u + 0u] = get_f32(o + 12u);
+    broken_alt_normals_before[i * 3u + 1u] = get_f32(o + 16u);
+    broken_alt_normals_before[i * 3u + 2u] = get_f32(o + 20u);
+  }
+
+  Scratch s("inverted_hair_alt_shell");
+  doa4::doa2u::PackageFiles pkg_broken{
+      .name = "doa2u/kas20 kas20-ed.tpr",
+      .surface = s.Write("kas20/s.bin", LiveSurface(broken.xpr_hash, {1, 2, 3, 4}, 3, broken.bytes)),
+  };
+  doa4::doa2u::PackageFiles pkg_healthy{
+      .name = "doa2u/kas40 kas40-ed.tpr",
+      .surface = s.Write("kas40/s.bin", LiveSurface(healthy.xpr_hash, {1, 2, 3, 4}, 3, healthy.bytes)),
+  };
+  bool threw = false;
+  const auto ir = InstallNoThrow({pkg_broken, pkg_healthy}, &threw);
+  CHECK(!threw && ir.loaded == 2);
+
+  // Relocate USER1/USER2 pointers between begin and end just like sub_8277E158.
+  auto relocate_user12 = [&](uint32_t res) {
+    const uint32_t u1 = res + 12u + REX_LOAD_U32(res + 36u);
+    const uint32_t u2 = res + 12u + REX_LOAD_U32(res + 52u);
+    const uint32_t oc = REX_LOAD_U32(u1 + 20u);
+    const uint32_t gtbl = u1 + REX_LOAD_U32(u1 + 32u);
+    const uint32_t itbl = u2 + REX_LOAD_U32(u2 + 32u);
+    Put32(u1 + 32u, gtbl);
+    Put32(u2 + 32u, itbl);
+    for (uint32_t oi = 0u; oi < oc; ++oi) {
+      const uint32_t geo = u1 + REX_LOAD_U32(gtbl + oi * 4u);
+      const uint32_t info = u2 + REX_LOAD_U32(itbl + oi * 4u);
+      Put32(gtbl + oi * 4u, geo);
+      Put32(itbl + oi * 4u, info);
+      const uint32_t sc = REX_LOAD_U32(geo + 20u);
+      const uint32_t stbl = geo + REX_LOAD_U32(geo + 32u);
+      const uint32_t istbl = info + REX_LOAD_U32(info + 32u);
+      Put32(geo + 32u, stbl);
+      Put32(info + 32u, istbl);
+      for (uint32_t si = 0u; si < sc; ++si) {
+        Put32(stbl + si * 4u, geo + REX_LOAD_U32(stbl + si * 4u));
+        Put32(istbl + si * 4u, info + REX_LOAD_U32(istbl + si * 4u));
+      }
+    }
+  };
+
+  // 1. Broken kas20-style model is repaired in place before sub_8277E158 locks payload.
+  Put32(kModel, kResBroken);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel, kResBroken);
+    relocate_user12(kResBroken);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(REX_LOAD_U32(broken.sub1_alt + 0x70u) == 2u);     // cull 0 -> 2
+  CHECK(REX_LOAD_U32(broken.sub1_other + 0x70u) == 0u);   // unrelated strand untouched
+  CHECK(REX_LOAD_U32(broken.sub0_in + 0x70u) == 2u);
+  CHECK(REX_LOAD_U32(broken.sub0_out + 0x70u) == 2u);
+  for (uint32_t k = 0u; k < 24u; ++k) {
+    CHECK(REX_LOAD_U16(broken.ib1_sub1 + k * 2u) == expected_out_ib[k]);
+  }
+  // All 3 triple-buffered VBUFs have verts 4..11 normals negated and verts 0..3 untouched.
+  for (uint32_t b = 0u; b < 3u; ++b) {
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      const uint32_t o = broken.vb1_addrs[b] + i * 32u;
+      CHECK(std::fabs(get_f32(o + 12u)) < 1e-6f);
+      CHECK(std::fabs(get_f32(o + 16u) - 1.0f) < 1e-6f);
+      CHECK(std::fabs(get_f32(o + 20u)) < 1e-6f);
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      const uint32_t o = broken.vb1_addrs[b] + (4u + i) * 32u;
+      CHECK(std::fabs(get_f32(o + 12u) + broken_alt_normals_before[i * 3u + 0u]) < 1e-5f);
+      CHECK(std::fabs(get_f32(o + 16u) + broken_alt_normals_before[i * 3u + 1u]) < 1e-5f);
+      CHECK(std::fabs(get_f32(o + 20u) + broken_alt_normals_before[i * 3u + 2u]) < 1e-5f);
+    }
+  }
+  // OBJ 1 sort center synced to OBJ 0's (0.0, -0.0659, -0.0101).
+  CHECK(std::fabs(get_f32(broken.info1 + 0x60u) - 0.0f) < 1e-6f);
+  CHECK(std::fabs(get_f32(broken.info1 + 0x64u) - (-0.0659f)) < 1e-6f);
+  CHECK(std::fabs(get_f32(broken.info1 + 0x68u) - (-0.0101f)) < 1e-6f);
+  CHECK(CountLines("DOA2U inverted hair ALT shell repaired: model=00200000 submeshes=1") == 1);
+
+  // 2. Healthy kas40-style model (ALT already outward) is completely untouched.
+  Put32(kModel2, kResHealthy);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel2, kResHealthy);
+    // Do NOT relocate so we can byte-compare the whole resource pre-bind.
+    CHECK(Bytes(base + kResHealthy, base + kResHealthy + healthy.bytes) == healthy_before);
+    relocate_user12(kResHealthy);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(REX_LOAD_U32(healthy.sub1_alt + 0x70u) == 0u);
+  CHECK(std::fabs(get_f32(healthy.info1 + 0x64u) - (-0.0602f)) < 1e-6f);
+
+  // 3. Unregistered retail model is completely untouched.
+  Put32(kModelRetail, kResRetail);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kResRetail);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(Bytes(base + kResRetail, base + kResRetail + retail.bytes) == retail_before);
+  if (g_failures) DumpLog();
+}
+
+// Optional real-asset verification (skipped unless DOA4_TEST_KAS20_TPR points to a real kas20-ed.tpr).
+void CaseRealKas20PonytailBind() {
+  const char* tpr_env = std::getenv("DOA4_TEST_KAS20_TPR");
+  if (!tpr_env || !*tpr_env) {
+    std::printf("SKIPPED (DOA4_TEST_KAS20_TPR unset)\n");
+    return;
+  }
+  const fs::path tpr_path(tpr_env);
+  std::ifstream f(tpr_path, std::ios::binary);
+  CHECK(bool(f));
+  if (!f) return;
+  const Bytes tpr{std::istreambuf_iterator<char>(f), {}};
+  CHECK(tpr.size() > 0x18000u && tpr.size() <= 0x800000u);
+  if (tpr.size() <= 0x18000u || tpr.size() > 0x800000u) return;
+
+  uint8_t* base = Guest();
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  constexpr uint32_t kRealRes = 0x01000000u;
+#if defined(_WIN32)
+  CHECK(VirtualAlloc(base + kRealRes, 0x00800000u, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+#endif
+  std::memcpy(base + kRealRes, tpr.data(), tpr.size());
+  const Hash tpr_hash = doa4::Sha256(std::span<const uint8_t>(base + kRealRes, tpr.size()));
+
+  const uint32_t payload = 12u + REX_LOAD_U32(kRealRes + 4u);
+  const uint32_t res_cnt = REX_LOAD_U32(kRealRes + 12u);
+  std::vector<std::pair<uint32_t, uint32_t>> vbufs, ibufs;
+  for (uint32_t i = 0u; i < res_cnt; ++i) {
+    const uint32_t ent = kRealRes + 16u + i * 16u;
+    const uint32_t tag = REX_LOAD_U32(ent), off = REX_LOAD_U32(ent + 4u);
+    const uint32_t desc = kRealRes + 12u + off;
+    if (tag == 0x56425546u) vbufs.emplace_back(kRealRes + payload + (REX_LOAD_U32(desc + 12u) & ~3u), REX_LOAD_U32(desc + 16u) & ~3u);
+    else if (tag == 0x49425546u) ibufs.emplace_back(kRealRes + payload + (REX_LOAD_U32(desc + 12u) & ~3u), REX_LOAD_U32(desc + 16u));
+  }
+  const uint32_t u1 = kRealRes + 12u + REX_LOAD_U32(kRealRes + 36u);
+  const uint32_t u2 = kRealRes + 12u + REX_LOAD_U32(kRealRes + 52u);
+  const uint32_t gtbl = u1 + REX_LOAD_U32(u1 + 32u);
+  const uint32_t itbl = u2 + REX_LOAD_U32(u2 + 32u);
+  const uint32_t geo31 = u1 + REX_LOAD_U32(gtbl + 31u * 4u);
+  const uint32_t info0 = u2 + REX_LOAD_U32(itbl + 0u * 4u);
+  const uint32_t info31 = u2 + REX_LOAD_U32(itbl + 31u * 4u);
+  const uint32_t stbl31 = geo31 + REX_LOAD_U32(geo31 + 32u);
+  const uint32_t sub31_1 = geo31 + REX_LOAD_U32(stbl31 + 1u * 4u);
+  const uint32_t decls31 = geo31 + REX_LOAD_U32(geo31 + 40u);
+  const uint32_t decl31 = decls31 + REX_LOAD_U32(decls31 + REX_LOAD_U32(decls31 + 32u));
+  const uint32_t ib31_idx = REX_LOAD_U32(decl31 + 0x08u);
+  const uint32_t vb31_idx = REX_LOAD_U32(decl31 + 0x60u);
+  const uint32_t sidx31_1 = REX_LOAD_U32(sub31_1 + 0x10u);
+  const uint32_t nidx31_1 = REX_LOAD_U32(sub31_1 + 0x14u);
+  CHECK(nidx31_1 == 302u);
+  CHECK(REX_LOAD_U32(sub31_1 + 0x70u) == 0u);
+  const std::vector<uint8_t> ib31_before(base + ibufs[ib31_idx].first + sidx31_1 * 2u,
+                                         base + ibufs[ib31_idx].first + (sidx31_1 + nidx31_1) * 2u);
+  const uint16_t sample_v = REX_LOAD_U16(ibufs[ib31_idx].first + sidx31_1 * 2u);
+  const float sample_nx_before = get_f32(vbufs[vb31_idx].first + sample_v * 32u + 12u);
+  const float sample_ny_before = get_f32(vbufs[vb31_idx].first + sample_v * 32u + 16u);
+  const float sample_nz_before = get_f32(vbufs[vb31_idx].first + sample_v * 32u + 20u);
+
+  Scratch s("real_kas20_ponytail");
+  doa4::doa2u::PackageFiles pkg{
+      .name = "doa2u/kas20 kas20-ed.tpr",
+      .surface = s.Write("kas20/s.bin", LiveSurface(tpr_hash, {1, 2, 3, 4}, 3, uint32_t(tpr.size()))),
+  };
+  bool threw = false;
+  const auto ir = InstallNoThrow({pkg}, &threw);
+  CHECK(!threw && ir.loaded == 1);
+
+  Put32(kModel, kRealRes);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel, kRealRes);
+    // Relocate OBJ pointers for end-of-bind passes.
+    const uint32_t oc = REX_LOAD_U32(u1 + 20u);
+    Put32(u1 + 32u, gtbl);
+    Put32(u2 + 32u, itbl);
+    for (uint32_t oi = 0u; oi < oc; ++oi) {
+      const uint32_t g = u1 + REX_LOAD_U32(gtbl + oi * 4u);
+      const uint32_t inf = u2 + REX_LOAD_U32(itbl + oi * 4u);
+      Put32(gtbl + oi * 4u, g);
+      Put32(itbl + oi * 4u, inf);
+      const uint32_t sc = REX_LOAD_U32(g + 20u);
+      const uint32_t st = g + REX_LOAD_U32(g + 32u);
+      const uint32_t ist = inf + REX_LOAD_U32(inf + 32u);
+      Put32(g + 32u, st);
+      Put32(inf + 32u, ist);
+      for (uint32_t si = 0u; si < sc; ++si) {
+        Put32(st + si * 4u, g + REX_LOAD_U32(st + si * 4u));
+        Put32(ist + si * 4u, inf + REX_LOAD_U32(ist + si * 4u));
+      }
+    }
+    ctx.r3.u64 = 1;
+  }
+
+  CHECK(REX_LOAD_U32(sub31_1 + 0x70u) == 2u);
+  const std::vector<uint8_t> ib31_after(base + ibufs[ib31_idx].first + sidx31_1 * 2u,
+                                        base + ibufs[ib31_idx].first + (sidx31_1 + nidx31_1) * 2u);
+  CHECK(ib31_after != ib31_before);
+  for (uint32_t k = 0u; k < 3u; ++k) {
+    CHECK(std::fabs(get_f32(vbufs[vb31_idx + k].first + sample_v * 32u + 12u) + sample_nx_before) < 1e-5f);
+    CHECK(std::fabs(get_f32(vbufs[vb31_idx + k].first + sample_v * 32u + 16u) + sample_ny_before) < 1e-5f);
+    CHECK(std::fabs(get_f32(vbufs[vb31_idx + k].first + sample_v * 32u + 20u) + sample_nz_before) < 1e-5f);
+  }
+  for (uint32_t k = 0u; k < 3u; ++k) {
+    CHECK(std::fabs(get_f32(info31 + 0x60u + k * 4u) - get_f32(info0 + 0x60u + k * 4u)) < 1e-6f);
+  }
+  CHECK(CountLines("DOA2U inverted hair ALT shell repaired: model=00200000 submeshes=1") == 1);
+  if (g_failures) DumpLog();
+}
+
+// DOA4 Online: DOA2U additive effect objects (Zack C5 zac04 blue-fire taunt particles, zac02/zac06 alien trails)
+// were emitted with destBlend=2 (OG Xbox D3DBLEND_ONE) which on Xbox 360 Xenos maps to BlendFactor::kZero, producing
+// solid black squares around each flame quad, and with zwrite=1. Verify bind-time patching rewrites destBlend 2 -> 1
+// (kOne) and zwrite -> 0 exclusively on matching DOA2U additive submeshes while leaving non-matching submeshes and
+// unregistered retail models untouched.
+void CaseBindFixesAdditiveEffectBlend() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kRes2 = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+
+  struct SubSpec {
+    uint32_t blend, src, dst, op, atest, aref, zwrite, unk, cull;
+  };
+  struct BuiltXpr {
+    uint32_t sub_addrs[2][4]{};
+    Hash hash{};
+  };
+
+  auto build_xpr = [&](uint32_t res) -> BuiltXpr {
+    BuiltXpr out{};
+    std::memset(base + res, 0, kModelBytes);
+    Put32(res + 0, 0x58505232u);
+    Put32(res + 4, 0xE00u);
+    Put32(res + 8, kModelBytes - 12u - 0xE00u);
+    Put32(res + 12, 3u);
+    constexpr uint32_t kUser0Off = 0x100u;
+    constexpr uint32_t kUser1Off = 0x200u;
+    constexpr uint32_t kUser2Off = 0x900u;
+    Put32(res + 16, 0x55534552u); Put32(res + 20, kUser0Off); Put32(res + 24, 0x100u);
+    Put32(res + 32, 0x55534552u); Put32(res + 36, kUser1Off); Put32(res + 40, 0x700u);
+    Put32(res + 48, 0x55534552u); Put32(res + 52, kUser2Off); Put32(res + 56, 0x400u);
+
+    const uint32_t user1 = res + kUser1Off + 12u;
+    const uint32_t user2 = res + kUser2Off + 12u;
+    const uint32_t geo_tbl = user1 + 0x40u;
+    const uint32_t info_tbl = user2 + 0x40u;
+    Put32(user1 + 20, 2u); Put32(user1 + 32, geo_tbl);
+    Put32(user2 + 20, 2u); Put32(user2 + 32, info_tbl);
+
+    const std::vector<std::vector<SubSpec>> objs = {
+        {
+            {1, 6, 2, 0, 0, 0, 1, 0, 0},  // sub 0: broken zac04 additive fire (dst=2, zw=1)
+            {1, 6, 7, 0, 1, 2, 1, 0, 0},  // sub 1: standard alpha-blended hair (untouched)
+            {0, 6, 2, 0, 0, 0, 1, 0, 0},  // sub 2: blend=0 (untouched)
+            {1, 6, 2, 0, 1, 2, 1, 0, 0},  // sub 3: alphaTest=1 (untouched)
+        },
+        {
+            {1, 6, 2, 0, 0, 0, 0, 0, 0},  // sub 0: broken additive with zw already 0 (dst -> 1)
+        },
+    };
+    uint32_t geo_cur = geo_tbl + 0x20u;
+    uint32_t info_cur = info_tbl + 0x20u;
+    for (uint32_t oi = 0; oi < 2u; ++oi) {
+      const uint32_t geo = geo_cur, info = info_cur;
+      Put32(geo_tbl + oi * 4u, geo);
+      Put32(info_tbl + oi * 4u, info);
+      const uint32_t n = uint32_t(objs[oi].size());
+      const uint32_t sub_tbl = geo + 0x40u, isub_tbl = info + 0x60u;
+      Put32(geo + 20, n); Put32(geo + 32, sub_tbl);
+      Put32(info + 20, n); Put32(info + 32, isub_tbl);
+      uint32_t sub_cur = sub_tbl + 0x20u, isub_cur = isub_tbl + 0x20u;
+      for (uint32_t si = 0; si < n; ++si) {
+        const auto& s = objs[oi][si];
+        out.sub_addrs[oi][si] = sub_cur;
+        Put32(sub_tbl + si * 4u, sub_cur);
+        Put32(isub_tbl + si * 4u, isub_cur);
+        Put32(sub_cur + 0x50u, s.blend);
+        Put32(sub_cur + 0x54u, s.src);
+        Put32(sub_cur + 0x58u, s.dst);
+        Put32(sub_cur + 0x5cu, s.op);
+        Put32(sub_cur + 0x60u, s.atest);
+        Put32(sub_cur + 0x64u, s.aref);
+        Put32(sub_cur + 0x68u, s.zwrite);
+        Put32(sub_cur + 0x6cu, s.unk);
+        Put32(sub_cur + 0x70u, s.cull);
+        Put32(isub_cur + 4u, si);
+        Put32(isub_cur + 8u, 8u);
+        sub_cur += 0x80u;
+        isub_cur += 0x20u;
+      }
+      geo_cur = sub_cur + 0x20u;
+      info_cur = isub_cur + 0x20u;
+    }
+    out.hash = doa4::Sha256(std::span<const uint8_t>(base + res, kModelBytes));
+    return out;
+  };
+
+  const BuiltXpr x1 = build_xpr(kRes1);
+  const BuiltXpr x2 = build_xpr(kRes2);
+  base[kRes2 + 0x180u] = 0x5Au;
+
+  Scratch s("additive_effect_blend");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "zac04", x1.hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+  auto get32 = [&](uint32_t addr) { return REX_LOAD_U32(addr); };
+  // Registered DOA2U model: matching additive submeshes patched (dst 2->1, zwrite->0).
+  CHECK(get32(x1.sub_addrs[0][0] + 0x58u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][0] + 0x68u) == 0u);
+  CHECK(get32(x1.sub_addrs[1][0] + 0x58u) == 1u);
+  CHECK(get32(x1.sub_addrs[1][0] + 0x68u) == 0u);
+  // Non-matching submeshes untouched.
+  CHECK(get32(x1.sub_addrs[0][1] + 0x58u) == 7u && get32(x1.sub_addrs[0][1] + 0x68u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][2] + 0x58u) == 2u && get32(x1.sub_addrs[0][2] + 0x68u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][3] + 0x58u) == 2u && get32(x1.sub_addrs[0][3] + 0x68u) == 1u);
+  CHECK(CountLines("DOA2U additive effect blend fixed: model=00200000 submeshes=2") == 1);
+
+  // Unregistered retail model untouched.
+  Put32(kModelRetail, kRes2);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kRes2);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(get32(x2.sub_addrs[0][0] + 0x58u) == 2u && get32(x2.sub_addrs[0][0] + 0x68u) == 1u);
+  CHECK(get32(x2.sub_addrs[1][0] + 0x58u) == 2u);
+  if (g_failures) DumpLog();
+}
+
+// DOA4 Online: Zack DOA2U C6 (zac05) bone-1 mohawk swing chains have ultra-loose dynamics (disp=0.75, ret=0.80,
+// al=0.0, cap=0.075) that collapse flat (-40..-65 deg) across his face during fast DOA4 jumps/dashes. Verify
+// TuneSwingChainDescriptor() tunes matching registered DOA2U zac05 descriptors in place (idempotently), keeps the
+// simulated spike upright under jump motion, and leaves retail/unregistered and non-matching chains (e.g. zac01) alone.
+void CaseZackC6MohawkChainTuningPreventsCollapse() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kResRetail = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+  constexpr uint32_t kOwner1 = 0x00300000u;
+  constexpr uint32_t kOwnerRetail = 0x00360000u;
+  constexpr uint32_t kHolder1 = 0x00340000u;
+  constexpr uint32_t kHolderRetail = 0x00340010u;
+  constexpr uint32_t kDescZac05 = 0x00344000u;
+  constexpr uint32_t kDescZac01 = 0x00344100u;
+  constexpr uint32_t kDescRetail = 0x00344200u;
+  constexpr uint32_t kBind = 0x00346000u;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  std::memset(base + kRes1, 0, kModelBytes);
+  Put32(kRes1, 0x58505232u);
+  Put32(kRes1 + 4u, 0x100u);
+  Put32(kRes1 + 8u, kModelBytes - 12u - 0x100u);
+  const Hash hash = doa4::Sha256(std::span<const uint8_t>(base + kRes1, kModelBytes));
+  std::memcpy(base + kResRetail, base + kRes1, kModelBytes);
+  base[kResRetail + 0x180u] = 0x77u;
+
+  Scratch s("zack_c6_mohawk_tune");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "zac05", hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+  Put32(kModelRetail, kResRetail);
+  Put32(kHolder1, kModel1);
+  Put32(kHolderRetail, kModelRetail);
+  Put32(kOwner1 + 0x38708u, kHolder1);
+  Put32(kOwnerRetail + 0x38708u, kHolderRetail);
+  Put32(kBind, 0xffff002bu);  // pattern -1 (0xffff), obj 43
+
+  auto write_desc = [&](uint32_t addr, uint32_t owner, float disp, float rdec) {
+    std::memset(base + addr, 0, 0x80u);
+    base[addr + 0u] = 4u;  // count
+    base[addr + 1u] = 1u;  // bone 1 (head)
+    base[addr + 2u] = 1u;  // mode 1
+    put_f32(addr + 4u, 0.058f);
+    put_f32(addr + 8u, 0.01f);
+    put_f32(addr + 12u, disp);
+    put_f32(addr + 16u, 0.80f);
+    put_f32(addr + 20u, 0.0f);
+    put_f32(addr + 24u, 0.2302f);
+    put_f32(addr + 28u, 0.0665f);
+    put_f32(addr + 36u, 0.0f);
+    put_f32(addr + 40u, 0.10f);
+    put_f32(addr + 44u, 0.12f);
+    put_f32(addr + 52u, rdec);
+    put_f32(addr + 56u, 0.0f);
+    put_f32(addr + 60u, 0.50f);
+    put_f32(addr + 64u, 0.075f);
+    Put32(addr + 0x50u, kBind);
+    Put32(addr + 0x68u, owner);
+    Put32(addr + 0x6cu, 0u);
+  };
+
+  write_desc(kDescZac05, kOwner1, 0.75f, 0.844f);
+  write_desc(kDescZac01, kOwner1, 1.30f, 0.850f);
+  write_desc(kDescRetail, kOwnerRetail, 0.75f, 0.844f);
+
+  // 1. Registered zac05 descriptor is tuned in place and idempotent.
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac05);
+  CHECK(std::fabs(get_f32(kDescZac05 + 12u) - 0.25f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 16u) - 0.35f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 56u) - 0.15f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 64u) - 0.035f) < 1e-6f);
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac05);
+  CHECK(std::fabs(get_f32(kDescZac05 + 12u) - 0.25f) < 1e-6f);
+  CHECK(CountLines("DOA2U Zack C6 mohawk chain tuned: model=00200000") == 1);
+
+  // 2. Non-matching zac01 chain and unregistered retail model are untouched.
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac01);
+  CHECK(std::fabs(get_f32(kDescZac01 + 12u) - 1.30f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac01 + 16u) - 0.80f) < 1e-6f);
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescRetail);
+  CHECK(std::fabs(get_f32(kDescRetail + 12u) - 0.75f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescRetail + 16u) - 0.80f) < 1e-6f);
+
+  // 3. Physics check: simulate ch[0] under jump ascent (vy=0.10 m/frame, pitch=25 deg) before vs after tuning.
+  auto sim_min_local_elev_deg = [](float disp, float ret, float al, float cap) -> float {
+    const doa4::doa2u::ChainConfig cfg{0.058f, 0.01f, disp, ret, 0.844f, al, 1.0f, cap, true};
+    auto rot_x = [](doa4::doa2u::ChainVector v, float a) -> doa4::doa2u::ChainVector {
+      const float c = std::cos(a), s = std::sin(a);
+      return {v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c};
+    };
+    const doa4::doa2u::ChainVector anc_l{0.0f, 0.2302f, 0.0665f};
+    const doa4::doa2u::ChainVector rest_l{0.0f, 0.10f, 0.12f};
+    std::vector<doa4::doa2u::ChainNode> nodes(4);
+    doa4::doa2u::ChainEnvironment env{anc_l, rest_l, {0.0f, 0.0f, 0.0f}, -10.0f, {}};
+    nodes = doa4::doa2u::ResetChain(cfg, nodes, env);
+    float min_elev = 999.0f;
+    constexpr float kRad = 3.14159265358979323846f / 180.0f;
+    for (int f = 0; f < 65; ++f) {
+      const float pitch = (f < 30) ? 0.0f : (f < 45 ? 25.0f * kRad : (25.0f - float(f - 45) * 1.25f) * kRad);
+      const float py = (f < 30) ? 0.0f : (f < 45 ? float(f - 30) * 0.10f : std::max(0.0f, 1.50f - float(f - 45) * 0.08f));
+      const auto a_r = rot_x(anc_l, pitch);
+      env.anchor = {a_r[0], a_r[1] + py, a_r[2]};
+      env.rest = rot_x(rest_l, pitch);
+      nodes = doa4::doa2u::StepChain(cfg, nodes, env);
+      if (f >= 30) {
+        const doa4::doa2u::ChainVector tip_w{
+            (nodes[3][0] + nodes[3][4]) - nodes[0][0],
+            (nodes[3][1] + nodes[3][5]) - nodes[0][1],
+            (nodes[3][2] + nodes[3][6]) - nodes[0][2],
+        };
+        const auto tip_l = rot_x(tip_w, -pitch);
+        const float elev = std::atan2(tip_l[1], std::hypot(tip_l[0], tip_l[2])) / kRad;
+        if (elev < min_elev) min_elev = elev;
+      }
+    }
+    return min_elev;
+  };
+  const float untuned_min = sim_min_local_elev_deg(0.75f, 0.80f, 0.0f, 0.075f);
+  const float tuned_min = sim_min_local_elev_deg(get_f32(kDescZac05 + 12u), get_f32(kDescZac05 + 16u),
+                                                 get_f32(kDescZac05 + 56u), get_f32(kDescZac05 + 64u));
+  CHECK(untuned_min < -10.0f);
+  CHECK(tuned_min > 20.0f);
+  if (g_failures) DumpLog();
+}
+
+// Zack DOA3 Silver Alien (zac02) taunt light regression: chain 0 has only 4 nodes (indices 0..3), whereas DOA2U
+// zac02/zac06 have 6 nodes (0..5). trail() (kind == 9) must read the tip from nodes + (count - 1) * 64 using
+// REX_LOAD_U8(owner + 16), never hardcoded node index 5 (which read OOB into the trail pool and launched the orb upward).
+void CaseTrailEffectReadsTipFromChainNodeCount() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kEffOwner = 0x00300000u;
+  constexpr uint32_t kEffDesc = 0x00340000u;
+  constexpr uint32_t kNodes = 0x00342000u;
+  constexpr uint32_t kPool = 0x00342100u;  // immediately after 4 nodes (256 bytes), matching heap adjacency
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  auto run_once = [&](uint8_t node_count, float tip_x, float tip_y, float tip_z,
+                      float seg_x, float seg_y, float seg_z) {
+    std::memset(base + kEffOwner, 0, 0x38800u);
+    std::memset(base + kEffDesc, 0, 0x80u);
+    std::memset(base + kNodes, 0, 0x800u);
+    // Sentinel bogus values at node 5 (OOB for 4-node chain) to prove node 5 is NOT read when count == 4.
+    put_f32(kNodes + 5u * 64u + 0u, 99.0f);
+    put_f32(kNodes + 5u * 64u + 4u, 88.0f);
+    put_f32(kNodes + 5u * 64u + 8u, 77.0f);
+    put_f32(kNodes + 5u * 64u + 16u, 10.0f);
+    put_f32(kNodes + 5u * 64u + 20u, 20.0f);
+    put_f32(kNodes + 5u * 64u + 24u, 30.0f);
+    // Populate actual tip node (count - 1).
+    const uint32_t tip = kNodes + uint32_t(node_count - 1u) * 64u;
+    put_f32(tip + 0u, tip_x);
+    put_f32(tip + 4u, tip_y);
+    put_f32(tip + 8u, tip_z);
+    put_f32(tip + 16u, seg_x);
+    put_f32(tip + 20u, seg_y);
+    put_f32(tip + 24u, seg_z);
+
+    base[kEffOwner + 16u] = node_count;       // chain 0 node count
+    Put32(kEffOwner + 88u, kNodes);           // chain 0 nodes pointer
+    base[kEffOwner + 0x38748u] = 1u;          // phase == 1 (taunt light enabled)
+    base[kEffOwner + 0x3873eu] = 0u;          // player 0
+    REX_STORE_U16(0x83029060u, 240u);         // P0 HP
+    Put32(kEffDesc + 4u + 16u, kPool);        // s+16 = trail ring buffer pool
+    REX_STORE_U16(kEffDesc + 4u + 4u, 0x25u); // orb object id
+    Put32(kEffDesc + 72u, kEffOwner);
+    Put32(kEffDesc + 76u, 0u);
+
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::doa2u::EvaluateSourceEffect(ctx, base, kEffDesc, 9u);
+  };
+
+  // 1. 4-node DOA3 Silver Alien (zac02): reads node 3, ignoring sentinel at node 5.
+  run_once(4u, 1.25f, 1.80f, -0.40f, 0.05f, 0.10f, -0.02f);
+  CHECK(std::fabs(get_f32(kPool + 0u) - 1.30f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 4u) - 1.90f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 8u) - (-0.42f)) < 1e-6f);
+
+  // 2. 6-node DOA2U Alien (zac02/zac06): reads node 5.
+  run_once(6u, -0.50f, 2.10f, 0.30f, 0.02f, 0.04f, 0.06f);
+  CHECK(std::fabs(get_f32(kPool + 0u) - (-0.48f)) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 4u) - 2.14f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 8u) - 0.36f) < 1e-6f);
+}
+
+// DOA4 Online: DOA2U Xbox logo costumes (CAT op 11) glowing Xbox symbol detection, submesh collection, and per-frame
+// keyframe material + emissive constant upload on normal color draws.
+struct XboxLogoXprFixture {
+  uint32_t res = 0;
+  uint32_t bytes = 0;
+  Hash xpr_hash{};
+  Hash logo_tx_hash{};
+  uint32_t tx_logo_desc = 0;
+  uint32_t tx_other_desc = 0;
+  uint32_t sub_logo_front = 0;
+  uint32_t sub_logo_back = 0;
+  uint32_t sub_other = 0;
+  uint32_t sub_wrong_sh = 0;
+};
+
+XboxLogoXprFixture BuildXboxLogoXpr(uint32_t res, uint8_t logo_seed, uint8_t other_seed) {
+  uint8_t* base = Guest();
+  constexpr uint32_t kHeaderSize = 0x1000u;
+  constexpr uint32_t kPayloadOff = 12u + kHeaderSize;
+  constexpr uint32_t kDxt5_128Bytes = 128u * 128u;
+  constexpr uint32_t kDataSize = kDxt5_128Bytes * 2u;
+  constexpr uint32_t kTotalBytes = kPayloadOff + kDataSize;
+  std::memset(base + res, 0, kTotalBytes);
+
+  XboxLogoXprFixture fx{};
+  fx.res = res;
+  fx.bytes = kTotalBytes;
+
+  Put32(res + 0u, 0x58505232u);
+  Put32(res + 4u, kHeaderSize);
+  Put32(res + 8u, kDataSize);
+  Put32(res + 12u, 5u);
+
+  constexpr uint32_t kUser0Rel = 0x100u;
+  constexpr uint32_t kUser1Rel = 0x140u;
+  constexpr uint32_t kUser2Rel = 0x700u;
+  constexpr uint32_t kTx0Rel = 0x800u;
+  constexpr uint32_t kTx1Rel = 0x840u;
+
+  auto put_ent = [&](uint32_t i, uint32_t tag, uint32_t off, uint32_t sz) {
+    Put32(res + 16u + i * 16u + 0u, tag);
+    Put32(res + 16u + i * 16u + 4u, off);
+    Put32(res + 16u + i * 16u + 8u, sz);
+    Put32(res + 16u + i * 16u + 12u, 0u);
+  };
+  put_ent(0u, 0x55534552u, kUser0Rel, 0x20u);
+  put_ent(1u, 0x55534552u, kUser1Rel, 0x580u);
+  put_ent(2u, 0x55534552u, kUser2Rel, 0x80u);
+  put_ent(3u, 0x54583244u, kTx0Rel, 0x34u);
+  put_ent(4u, 0x54583244u, kTx1Rel, 0x34u);
+
+  fx.tx_other_desc = res + 12u + kTx0Rel;
+  fx.tx_logo_desc = res + 12u + kTx1Rel;
+  auto write_dxt5_desc = [&](uint32_t desc, uint32_t data_off) {
+    Put32(desc + 16u, 0x01000002u);           // tiled=0, pitch=4*32=128
+    Put32(desc + 20u, data_off | 20u);        // fmt=20 (DXT5)
+    Put32(desc + 24u, 0x000FE07Fu);           // 128x128
+    Put32(desc + 28u, 0x00000D10u);
+    Put32(desc + 32u, 0u);
+  };
+  write_dxt5_desc(fx.tx_other_desc, 0u);
+  write_dxt5_desc(fx.tx_logo_desc, kDxt5_128Bytes);
+
+  for (uint32_t i = 0u; i < kDxt5_128Bytes; ++i) {
+    base[res + kPayloadOff + i] = uint8_t((i * 11u + other_seed) & 0xFFu);
+    base[res + kPayloadOff + kDxt5_128Bytes + i] = uint8_t((i * 17u + logo_seed) & 0xFFu);
+  }
+  fx.logo_tx_hash = doa4::Sha256(std::span<const uint8_t>(base + res + kPayloadOff + kDxt5_128Bytes, kDxt5_128Bytes));
+
+  const uint32_t u1 = res + 12u + kUser1Rel;
+  const uint32_t geo_tbl = u1 + 0x40u;
+  const uint32_t geo = u1 + 0x50u;
+  const uint32_t sub_tbl = geo + 0x40u;
+  Put32(u1 + 20u, 1u);
+  Put32(u1 + 32u, geo_tbl);
+  Put32(geo_tbl + 0u, geo);
+  Put32(geo + 20u, 4u);
+  Put32(geo + 32u, sub_tbl);
+
+  auto write_sub = [&](uint32_t idx, uint32_t addr, uint32_t sh, uint32_t tx_idx, uint32_t tx_desc) {
+    Put32(sub_tbl + idx * 4u, addr);
+    Put32(addr + 0x18u, 1u);
+    Put32(addr + 0x1Cu, 0x80u);
+    Put32(addr + 0x20u, 0xC0u);
+    Put32(addr + 0x30u, sh);
+    const uint32_t st0 = addr + 0x80u;
+    Put32(st0 + 0x08u, tx_idx);
+    Put32(st0 + 0x0Cu, tx_desc);
+  };
+  fx.sub_logo_front = geo + 0x60u;
+  fx.sub_logo_back = geo + 0x180u;
+  fx.sub_other = geo + 0x2A0u;
+  fx.sub_wrong_sh = geo + 0x3C0u;
+  write_sub(0u, fx.sub_logo_front, 2u, 1u, fx.tx_logo_desc);
+  write_sub(1u, fx.sub_logo_back, 2u, 1u, fx.tx_logo_desc);
+  write_sub(2u, fx.sub_other, 2u, 0u, fx.tx_other_desc);
+  write_sub(3u, fx.sub_wrong_sh, 12u, 1u, fx.tx_logo_desc);
+
+  fx.xpr_hash = doa4::Sha256(std::span<const uint8_t>(base + res, kTotalBytes));
+  return fx;
+}
+
+void CaseXboxLogoGlowBindAndAnimate() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kResMatch = 0x00300000u;
+  constexpr uint32_t kResOther = 0x00320000u;
+  constexpr uint32_t kModelMatch = 0x00200000u;
+  constexpr uint32_t kModelOther = 0x00200100u;
+  constexpr uint32_t kFakeDevice = 0x00520000u;
+  constexpr uint32_t kShaders = 0x8357A970u;
+  constexpr uint32_t kLightState = 0x8357BFB0u;
+  constexpr uint32_t kFrameCounter = 0x831013E4u;
+
+  const XboxLogoXprFixture match = BuildXboxLogoXpr(kResMatch, 0xA3u, 0x19u);
+  const XboxLogoXprFixture other = BuildXboxLogoXpr(kResOther, 0x55u, 0x29u);
+  doa4::doa2u::SetXboxLogoTextureHashForTest(match.logo_tx_hash);
+
+  Scratch s("xbox_logo_glow");
+  bool threw = false;
+  const auto ir = InstallNoThrow(
+      {
+          {.name = "xbox_match", .surface = s.Write("match/s.bin", LiveSurface(match.xpr_hash, {1, 2, 3, 4}, 3, match.bytes))},
+          {.name = "xbox_other", .surface = s.Write("other/s.bin", LiveSurface(other.xpr_hash, {1, 2, 3, 4}, 3, other.bytes))},
+      },
+      &threw);
+  CHECK(!threw && ir.loaded == 2);
+
+  Put32(kModelMatch, kResMatch);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelMatch, kResMatch);
+    ctx.r3.u64 = 1;
+  }
+  Put32(kModelOther, kResOther);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelOther, kResOther);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(CountLines("DOA2U Xbox logo glow enabled: model=00200000 tx=1 submeshes=2") == 1);
+  CHECK(CountLines("DOA2U Xbox logo glow enabled: model=00200100") == 0);
+
+  // Set up fake D3D device, stage ambient (0.2, 0.2, 0.2) to simulate a dark stage, and normal color shader state.
+  std::memset(base + kFakeDevice, 0, 0x1000u);
+  Put32(0x83579C28u + 60u, kFakeDevice);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  for (uint32_t c = 0u; c < 3u; ++c) {
+    PutF(kLightState + 0x10u + c * 4u, 0.2f);
+    PutF(kLightState + 0x20u + c * 4u, 0.2f);
+  }
+  PutF(kLightState + 0x19Cu, 0.75f);  // draw alpha preserved
+
+  auto call_mat = [&](uint32_t sub, uint32_t frame) {
+    Put32(kFrameCounter, frame);
+    REX_STORE_U64(kFakeDevice + 16u, 0ULL);
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::source_material_hook(ctx, base, sub);
+  };
+
+  // Frame 0 (t=0%): amb=(1,1,1), diff=(0.5,0.5,0.5), em=(0, 0.5^2.2 ~ 0.2176, 0), pow=50
+  // -> c68=(0.2, 0.2 + 0.5^2.2, 0.2, 0.75).
+  const float em_mid_lin = std::pow(0.5f, 2.2f);
+  const float c68_g_frame0 = 0.2f + em_mid_lin;
+  g_guest.set_mat_colors = 0;
+  call_mat(match.sub_logo_front, 0u);
+  CHECK(g_guest.set_mat_colors == 1);
+  CHECK(std::fabs(g_guest.last_mat_alpha - 0.75f) < 1e-5f);
+  CHECK(std::fabs(g_guest.last_mat_vals[0] - 1.0f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[1] - 1.0f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[4] - 0.5f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[5] - 0.5f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[12] - 50.0f) < 1e-3f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3008u) - 0.2f) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3016u) - 0.2f) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3020u) - 0.75f) < 1e-4f);
+  CHECK((REX_LOAD_U64(kFakeDevice + 16u) & 0x0000400000000000ULL) != 0ULL);
+  CHECK(REX_LOAD_U32(kLightState + 0x1BCu) == 1u);
+
+  // Back-to-back logo draw on the same frame must produce identical c68 (no double emissive accumulation).
+  call_mat(match.sub_logo_back, 0u);
+  CHECK(g_guest.set_mat_colors == 2);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+
+  // Frame 20 (~25.6%, near dim trough): linearized amb.g ~ 0.49, em.g ~ 0.075 -> c68.g ~ 0.2*0.49 + 0.075 ~ 0.173.
+  call_mat(match.sub_logo_front, 20u);
+  const float dim_c68_g = GetF(kFakeDevice + 3012u);
+  CHECK(dim_c68_g > 0.14f && dim_c68_g < 0.22f);
+  CHECK(g_guest.last_mat_vals[1] < 0.55f);
+
+  // Frame 58 (~74.4%, near bright peak): amb.g ~ 2.48, diff.g ~ 1.24, em.g ~ 0.98, pow ~ 1.6 -> c68.g ~ 1.48.
+  call_mat(match.sub_logo_front, 58u);
+  const float bright_c68_g = GetF(kFakeDevice + 3012u);
+  CHECK(bright_c68_g > 1.40f && bright_c68_g < 1.55f);
+  CHECK(g_guest.last_mat_vals[1] > 2.35f);
+  CHECK(g_guest.last_mat_vals[5] > 1.18f);
+  CHECK(g_guest.last_mat_vals[12] < 3.0f);
+
+  // Frame 78 wraps cleanly back to Frame 0.
+  call_mat(match.sub_logo_front, 78u);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+
+  // Free Camera pause freezes the glow phase across advancing guest frames, advances by 1 on single-frame step,
+  // and resumes smoothly from the frozen phase without jumping when unpaused.
+  static bool g_fake_freecam_paused = false;
+  doa4::doa2u::SetXboxLogoGlowPausedQuery([]() -> bool { return g_fake_freecam_paused; });
+  call_mat(match.sub_logo_front, 78u + 58u);  // unpaused at peak (effective frame 58 mod 78)
+  const float peak_before_pause = GetF(kFakeDevice + 3012u);
+  CHECK(std::fabs(peak_before_pause - bright_c68_g) < 1e-4f);
+  g_fake_freecam_paused = true;
+  call_mat(match.sub_logo_front, 78u + 68u);  // +10 guest frames while paused -> still frozen at peak
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - peak_before_pause) < 1e-4f);
+  call_mat(match.sub_logo_front, 78u + 98u);  // +40 guest frames while paused (would be trough if not paused)
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - peak_before_pause) < 1e-4f);
+  // Single-frame step (unpaused for 1 frame, then paused again): advances effective frame from 58 -> 59.
+  g_fake_freecam_paused = false;
+  call_mat(match.sub_logo_front, 78u + 99u);
+  const float after_one_step = GetF(kFakeDevice + 3012u);
+  g_fake_freecam_paused = true;
+  call_mat(match.sub_logo_front, 78u + 115u);  // paused again -> holds steady at effective frame 59
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - after_one_step) < 1e-4f);
+  // Unpause and advance 19 frames (effective 59 + 19 = 78 -> wraps cleanly to frame 0).
+  g_fake_freecam_paused = false;
+  call_mat(match.sub_logo_front, 78u + 115u + 19u);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  doa4::doa2u::SetXboxLogoGlowPausedQuery(nullptr);
+
+  // Guest pause flag (0x82FCCC3F != 0) also freezes the glow pulse and resumes cleanly when cleared.
+  constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
+  REX_STORE_U8(kPauseFlagAddr, 1u);
+  call_mat(match.sub_logo_front, 78u + 115u + 19u + 20u);  // +20 frames while paused -> still at frame 0
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  REX_STORE_U8(kPauseFlagAddr, 0u);
+  call_mat(match.sub_logo_front, 78u + 115u + 19u + 20u + 20u);  // +20 unpaused frames -> dim trough
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - dim_c68_g) < 1e-4f);
+
+  // Non-logo submesh, wrong-shader submesh, and non-matching model must never trigger glow override.
+  const int before_skip = g_guest.set_mat_colors;
+  call_mat(match.sub_other, 58u);
+  call_mat(match.sub_wrong_sh, 58u);
+  call_mat(other.sub_logo_front, 58u);
+  CHECK(g_guest.set_mat_colors == before_skip);
+
+  // Shadow pass (shaders+0x940 != 0) must not trigger glow override.
+  Put32(kShaders + 0x940u, 1u);
+  call_mat(match.sub_logo_front, 58u);
+  CHECK(g_guest.set_mat_colors == before_skip);
+}
+
+void CaseRealXboxLogoGlowBind() {
+  const char* dir_env = std::getenv("DOA4_TEST_XBOX_LOGO_DIR");
+  if (!dir_env || !*dir_env) {
+    std::printf("SKIPPED (DOA4_TEST_XBOX_LOGO_DIR unset)\n");
+    return;
+  }
+  const fs::path dir(dir_env);
+  struct AssetCheck {
+    const char* file;
+    uint32_t expected_submeshes;
+  };
+  const AssetCheck checks[] = {
+      {"aya11-ed.tpr", 6u},
+      {"hel13-ed.tpr", 6u},
+      {"kas09-ed.tpr", 6u},
+      {"kas10-ed.tpr", 6u},
+      {"kor06-ed.tpr", 6u},
+      {"lei14-ed.tpr", 6u},
+      {"tin16-ed.tpr", 6u},
+      {"aya00-ed.tpr", 0u},
+  };
+
+  std::vector<std::pair<AssetCheck, Bytes>> loaded;
+  for (const auto& ac : checks) {
+    std::ifstream f(dir / ac.file, std::ios::binary);
+    CHECK(bool(f));
+    if (!f) continue;
+    Bytes tpr{std::istreambuf_iterator<char>(f), {}};
+    CHECK(tpr.size() > 0x10000u && tpr.size() <= 0x390000u);
+    if (tpr.size() > 0x10000u && tpr.size() <= 0x390000u) loaded.emplace_back(ac, std::move(tpr));
+  }
+  CHECK(loaded.size() == 8u);
+  if (loaded.size() != 8u) return;
+
+  Scratch s("real_xbox_logo_glow");
+  std::vector<doa4::doa2u::PackageFiles> pkgs;
+  for (size_t i = 0; i < loaded.size(); ++i) {
+    const Hash h = doa4::Sha256(std::span<const uint8_t>(loaded[i].second.data(), loaded[i].second.size()));
+    pkgs.push_back(doa4::doa2u::PackageFiles{
+        .name = loaded[i].first.file,
+        .surface = s.Write("pkg_" + std::to_string(i) + "/s.bin",
+                           LiveSurface(h, {1, 2, 3, 4}, 3, uint32_t(loaded[i].second.size()))),
+    });
+  }
+  bool threw = false;
+  const auto ir = InstallNoThrow(pkgs, &threw);
+  CHECK(!threw && ir.loaded == int(loaded.size()));
+
+  uint8_t* base = Guest();
+  constexpr uint32_t kRealRes = 0x00260000u;
+  constexpr uint32_t kFakeDevice = 0x00240000u;
+  constexpr uint32_t kShaders = 0x8357A970u;
+  constexpr uint32_t kLightState = 0x8357BFB0u;
+  constexpr uint32_t kFrameCounter = 0x831013E4u;
+  std::memset(base + kFakeDevice, 0, 0x1000u);
+  Put32(0x83579C28u + 60u, kFakeDevice);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  Put32(kFrameCounter, 58u);
+  for (uint32_t c = 0u; c < 3u; ++c) {
+    PutF(kLightState + 0x10u + c * 4u, 0.25f);
+    PutF(kLightState + 0x20u + c * 4u, 0.25f);
+  }
+  PutF(kLightState + 0x19Cu, 1.0f);
+
+  for (const auto& [ac, tpr] : loaded) {
+    std::memcpy(base + kRealRes, tpr.data(), tpr.size());
+    const uint32_t hdr_sz = REX_LOAD_U32(kRealRes + 4u);
+    const uint32_t payload = 12u + hdr_sz;
+    const uint32_t res_cnt = REX_LOAD_U32(kRealRes + 12u);
+    std::vector<uint32_t> tx_descs;
+    for (uint32_t i = 0u; i < res_cnt; ++i) {
+      const uint32_t ent = kRealRes + 16u + i * 16u;
+      if (REX_LOAD_U32(ent) == 0x54583244u) tx_descs.push_back(kRealRes + 12u + REX_LOAD_U32(ent + 4u));
+    }
+    auto relocate = [&]() {
+      const uint32_t payload_addr = kRealRes + payload;
+      for (const uint32_t td : tx_descs) {
+        const uint32_t w5 = REX_LOAD_U32(td + 20u);
+        Put32(td + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+      }
+      const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+      const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+      const uint32_t geo_tbl = u1 + REX_LOAD_U32(u1 + 32u);
+      Put32(u1 + 32u, geo_tbl);
+      for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+        const uint32_t geo = u1 + REX_LOAD_U32(geo_tbl + oi * 4u);
+        Put32(geo_tbl + oi * 4u, geo);
+        const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+        const uint32_t sub_tbl = geo + REX_LOAD_U32(geo + 32u);
+        Put32(geo + 32u, sub_tbl);
+        for (uint32_t si = 0u; si < sub_cnt; ++si) {
+          const uint32_t sub = geo + REX_LOAD_U32(sub_tbl + si * 4u);
+          Put32(sub_tbl + si * 4u, sub);
+          const uint32_t tcnt = REX_LOAD_U32(sub + 0x18u);
+          const uint32_t trel = REX_LOAD_U32(sub + 0x1Cu);
+          for (uint32_t st = 0u; st < tcnt; ++st) {
+            const uint32_t st_addr = sub + trel + st * 0x40u;
+            const uint32_t tidx = REX_LOAD_U32(st_addr + 8u);
+            if (tidx < tx_descs.size()) Put32(st_addr + 12u, tx_descs[tidx]);
+          }
+        }
+      }
+    };
+
+    Put32(kModel, kRealRes);
+    {
+      PPCContext ctx{};
+      doa4::SurfaceBindingScope scope(ctx, base, kModel, kRealRes);
+      relocate();
+      ctx.r3.u64 = 1;
+    }
+
+    g_guest.set_mat_colors = 0;
+    const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+    const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+    const uint32_t geo_tbl = REX_LOAD_U32(u1 + 32u);
+    for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+      const uint32_t geo = REX_LOAD_U32(geo_tbl + oi * 4u);
+      const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+      const uint32_t sub_tbl = REX_LOAD_U32(geo + 32u);
+      for (uint32_t si = 0u; si < sub_cnt; ++si) {
+        const uint32_t sub = REX_LOAD_U32(sub_tbl + si * 4u);
+        PPCContext ctx{};
+        ctx.r1.u64 = kStack;
+        doa4::source_material_hook(ctx, base, sub);
+      }
+    }
+    CHECK(uint32_t(g_guest.set_mat_colors) == ac.expected_submeshes);
+  }
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -7885,6 +9744,17 @@ const Case kCases[] = {
     {"bind_fixes_ayane_c20_visor_reflection_and_material", CaseBindFixesAyaneC20VisorReflectionAndMaterial},
     {"bind_ayane_c20_visor_skips_2stage_when_header_gap_nonzero", CaseBindAyaneC20VisorSkips2StageWhenHeaderGapNonZero},
     {"real_aya18_visor_bind", CaseRealAya18VisorBind},
+    {"bind_fixes_zack_silver_alien_chrome_reflection_and_material", CaseBindFixesZackSilverAlienChromeReflectionAndMaterial},
+    {"bind_fixes_zack_gold_alien_chrome_and_ignores_nonzero_tx_index", CaseBindFixesZackGoldAlienChromeAndIgnoresNonZeroTxIndex},
+    {"bind_zack_alien_skips_2stage_when_header_gap_nonzero", CaseBindZackAlienSkips2StageWhenHeaderGapNonZero},
+    {"real_zack_alien_chrome_bind", CaseRealZackAlienChromeBind},
+    {"bind_fixes_inverted_hair_alt_shell", CaseBindFixesInvertedHairAltShell},
+    {"real_kas20_ponytail_bind", CaseRealKas20PonytailBind},
+    {"bind_fixes_additive_effect_blend", CaseBindFixesAdditiveEffectBlend},
+    {"zack_c6_mohawk_chain_tuning_prevents_collapse", CaseZackC6MohawkChainTuningPreventsCollapse},
+    {"trail_effect_reads_tip_from_chain_node_count", CaseTrailEffectReadsTipFromChainNodeCount},
+    {"xbox_logo_glow_bind_and_animate", CaseXboxLogoGlowBindAndAnimate},
+    {"real_xbox_logo_glow_bind", CaseRealXboxLogoGlowBind},
 };
 
 int RunCase(const std::string& name) {

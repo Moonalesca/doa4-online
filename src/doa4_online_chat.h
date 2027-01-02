@@ -99,7 +99,7 @@ void RestoreRollbackSnapshot(
     const ChatRollbackSnapshot& snap,
     const std::function<bool(uint32_t addr, const uint8_t* in, uint32_t len)>& write_guest);
 
-// True if local pad slot 0 has any active button, trigger > 30, or stick axis > 8000.
+// True if local pad slot 0 has any active button (excluding Guide 0x0400), trigger > 30, or stick axis > 8000.
 bool HasFightPadInput(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
 // Context-sensitive Open / Close chat keybind helpers.
@@ -203,9 +203,11 @@ struct ChatLayout {
 
 ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos, bool top_left = false);
 
-// True on online Character/Stage Select screens where Xbox Back (0x0020) must be masked from
-// DOA4's guest pad read so pressing Back to toggle chat does not also act as Kick / B (Cancel).
-bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight);
+// True on online Character/Stage Select and pre-match Ready-Up screens where Xbox Back (0x0020)
+// must be masked from DOA4's guest pad read so pressing Back to toggle chat does not also act as
+// Kick / B (Cancel / Back to Lobby).
+bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight,
+                               bool in_ready_screen = false);
 
 // True only when an outgoing message can safely be submitted to sub_8243D228
 // (no XStringVerify in flight and DAT_833FBE00 StringVerifyOp* is non-null).

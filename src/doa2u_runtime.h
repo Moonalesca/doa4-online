@@ -51,11 +51,24 @@ bool Active();
 // DOA4 Online: keeps same-fighter DOA2U/DOA3 paired two-layer hair drawing after that fighter's nearby body Pass-8
 // sheer clothing (matching DOA2U's FIFO Queue A body-before-head order) without disturbing stage or P1-vs-P2 sorting.
 void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint32_t>>& items);
+// DOA4 Online: tunes Zack's DOA2U C6 (zac05) bone-1 mohawk swing-chain descriptors in-place before native reset/step
+// so the 10 forward-pitched spikes keep their silhouette under fast DOA4 jump/dash/crouch animations.
+void TuneSwingChainDescriptor(uint8_t* base, uint32_t descriptor);
 // Host-test only: overrides the SHA-256 digests used to identify Ayane's DOA2U C20 visor placeholder textures
 // (Beach render-target placeholder + dummy depth buffer) so unit tests can exercise the full bind/paint/2-stage/sh12
 // path on synthetic XPR2 buffers without embedding retail texture bytes.
 void SetAyaneC20VisorHashesForTest(const std::array<uint8_t, 32>& base_hash,
                                    const std::array<uint8_t, 32>& env_hash);
+// Host-test only: overrides the SHA-256 digests used to identify Zack's DOA2U/DOA3 alien suit TX2D[0] placeholder
+// textures (Silver Beach placeholder and Gold DOA3 cliff placeholder) on synthetic XPR2 buffers.
+void SetZackAlienChromeHashesForTest(const std::array<uint8_t, 32>& silver_hash,
+                                     const std::array<uint8_t, 32>& gold_hash);
+// Registers an optional pause-state query (e.g. freecam::runtime::ShouldFreezeTimers) so animated DOA2U material
+// effects (such as the Xbox logo glow pulse) freeze while Free Camera is paused and resume smoothly without jumping.
+void SetXboxLogoGlowPausedQuery(bool (*fn)());
+// Host-test only: overrides the SHA-256 digest used to identify the shared DOA2U 128x128 DXT5 Xbox logo texture
+// on synthetic XPR2 buffers without embedding retail texture bytes.
+void SetXboxLogoTextureHashForTest(const std::array<uint8_t, 32>& logo_hash);
 }  // namespace doa4::doa2u
 namespace doa4 {
 void ReportDoa2uSurface();

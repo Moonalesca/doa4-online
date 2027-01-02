@@ -115,16 +115,18 @@ void TestChallengerFlowA() {
   CHECK(out.send_to_leader->kind == Kind::kWait);
   CHECK(out.send_to_leader->sender_xuid == kP2);
   CHECK(out.send_to_leader->queue_gen == 1);
-  CHECK(out.send_to_leader->secs_left == 15);
+  CHECK(out.send_to_leader->secs_left == 20);
   CHECK(out.leader_xuid == kLeader);
   CHECK(!out.trigger_back_out);
+  CHECK(out.notify_challenger_turn);
   CHECK(out.hud.mode == HudMode::kChallengerWait);
-  CHECK(out.hud.secs_left == 15);
+  CHECK(out.hud.secs_left == 20);
 
-  // Within heartbeat interval: no duplicate send.
+  // Within heartbeat interval: no duplicate send, and no duplicate turn notification.
   in.now_ms = 1100;
   out = s.Tick(in);
   CHECK(!out.send_to_leader.has_value());
+  CHECK(!out.notify_challenger_turn);
   CHECK(out.hud.mode == HudMode::kChallengerWait);
 
   // At +250 ms: heartbeat re-sent.
@@ -142,7 +144,7 @@ void TestChallengerFlowA() {
   CHECK(!out.trigger_back_out);
   CHECK(out.hud.mode == HudMode::kChallengerReady);
 
-  // Well past 15s timeout (stepping per frame): stays ready, does NOT auto-back out.
+  // Well past 20s timeout (stepping per frame): stays ready, does NOT auto-back out.
   in.press_a = false;
   for (uint64_t t = 2500; t <= 30000; t += 500) {
     in.now_ms = t;
@@ -234,7 +236,8 @@ void TestQueueGenChangeResetsChallenger() {
   in.queue_gen = 2;
   out = s.Tick(in);
   CHECK(out.hud.mode == HudMode::kChallengerWait);
-  CHECK(out.hud.secs_left == 15);
+  CHECK(out.hud.secs_left == 20);
+  CHECK(out.notify_challenger_turn);
   CHECK(out.send_to_leader.has_value());
   CHECK(out.send_to_leader->kind == Kind::kWait);
   CHECK(out.send_to_leader->queue_gen == 2);
@@ -359,8 +362,132 @@ void TestFourPlayerTagSlot3Participates() {
   in.queue = {{kLeader, "P1"}, {kP2, "P2"}, {kP3, "P3"}, {kP4, "P4"}};
   auto out = s.Tick(in);
   CHECK(out.hud.mode == HudMode::kChallengerWait);
+  CHECK(out.notify_challenger_turn);
   CHECK(out.send_to_leader.has_value());
   CHECK(out.send_to_leader->sender_xuid == kP4);
+}
+
+void TestChallengerTurnNotificationAndChimeWav() {
+  CHECK(kTimeoutMs == 20000u);
+
+  // Leader never triggers challenger turn notification.
+  {
+    State s;
+    auto in = MakeInput(1000, kLeader, 1, 1);
+    auto out = s.Tick(in);
+    CHECK(!out.notify_challenger_turn);
+  }
+
+  // Spectator in slot 2 does NOT trigger until promoted into slot 1 on queue_gen bump.
+  {
+    State s;
+    auto in = MakeInput(1000, kP3, -1, 1);
+    in.queue = {{kLeader, "Leader"}, {kP2, "P2"}, {kP3, "P3"}};
+    auto out = s.Tick(in);
+    CHECK(!out.notify_challenger_turn);
+
+    in.now_ms = 1200;
+    in.queue_gen = 2;
+    in.role = 0;
+    in.queue = {{kLeader, "Leader"}, {kP3, "P3"}};
+    out = s.Tick(in);
+    CHECK(out.notify_challenger_turn);
+    CHECK(out.hud.mode == HudMode::kChallengerWait);
+    CHECK(out.hud.secs_left == 20);
+
+    // Subsequent frame does NOT re-trigger.
+    in.now_ms = 1300;
+    out = s.Tick(in);
+    CHECK(!out.notify_challenger_turn);
+  }
+
+  // Challenger already pressing A on frame 1 skips turn notification.
+  {
+    State s;
+    auto in = MakeInput(1000, kP2, 0, 1);
+    in.press_a = true;
+    auto out = s.Tick(in);
+    CHECK(!out.notify_challenger_turn);
+    CHECK(out.hud.mode == HudMode::kChallengerReady);
+  }
+
+  // Thread-safe one-shot latch.
+  (void)TakeChallengerTurnNotification();
+  CHECK(!TakeChallengerTurnNotification());
+  NoteChallengerTurn();
+  CHECK(TakeChallengerTurnNotification());
+  CHECK(!TakeChallengerTurnNotification());
+
+  // Synthesized WAV chime has valid RIFF/WAVE PCM header and non-zero energy in both notes.
+  const std::vector<uint8_t> wav = BuildTurnChimeWav();
+  CHECK(wav.size() > 44u);
+  CHECK(wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F');
+  CHECK(wav[8] == 'W' && wav[9] == 'A' && wav[10] == 'V' && wav[11] == 'E');
+  CHECK(wav[36] == 'd' && wav[37] == 'a' && wav[38] == 't' && wav[39] == 'a');
+  const uint32_t data_bytes = static_cast<uint32_t>(wav[40]) | (static_cast<uint32_t>(wav[41]) << 8) |
+                              (static_cast<uint32_t>(wav[42]) << 16) | (static_cast<uint32_t>(wav[43]) << 24);
+  CHECK(data_bytes == wav.size() - 44u);
+  const size_t n_samples = data_bytes / 2u;
+  int32_t peak_note1 = 0;
+  int32_t peak_note2 = 0;
+  for (size_t i = 0; i < n_samples; ++i) {
+    const uint16_t raw = static_cast<uint16_t>(wav[44u + i * 2u]) |
+                         (static_cast<uint16_t>(wav[45u + i * 2u]) << 8);
+    const int32_t s16 = static_cast<int16_t>(raw);
+    const int32_t mag = s16 < 0 ? -s16 : s16;
+    if (i < n_samples / 2u) {
+      if (mag > peak_note1) peak_note1 = mag;
+    } else {
+      if (mag > peak_note2) peak_note2 = mag;
+    }
+  }
+  CHECK(peak_note1 > 3000 && peak_note1 < 30000);
+  CHECK(peak_note2 > 3000 && peak_note2 < 30000);
+
+  // Volume scaling: 0% is pure silence, 50% is ~half peak of 100%, 200% is ~double without clipping,
+  // and out-of-range inputs clamp cleanly to [kTurnChimeVolumeMin, kTurnChimeVolumeMax].
+  auto peak_of = [](const std::vector<uint8_t>& buf) -> int32_t {
+    int32_t peak = 0;
+    const size_t n = (buf.size() - 44u) / 2u;
+    for (size_t i = 0; i < n; ++i) {
+      const uint16_t raw = static_cast<uint16_t>(buf[44u + i * 2u]) |
+                           (static_cast<uint16_t>(buf[45u + i * 2u]) << 8);
+      const int32_t s16 = static_cast<int16_t>(raw);
+      const int32_t mag = s16 < 0 ? -s16 : s16;
+      if (mag > peak) peak = mag;
+    }
+    return peak;
+  };
+  const int32_t peak_100 = peak_of(wav);
+  const int32_t peak_0 = peak_of(BuildTurnChimeWav(0));
+  const int32_t peak_neg = peak_of(BuildTurnChimeWav(-50));
+  const int32_t peak_50 = peak_of(BuildTurnChimeWav(50));
+  const int32_t peak_200 = peak_of(BuildTurnChimeWav(200));
+  const int32_t peak_over = peak_of(BuildTurnChimeWav(999));
+  CHECK(peak_0 == 0);
+  CHECK(peak_neg == 0);
+  CHECK(peak_50 > 0 && peak_50 < peak_100);
+  CHECK(std::abs(peak_50 * 2 - peak_100) <= 4);
+  CHECK(peak_200 > peak_100 && peak_200 < 32767);
+  CHECK(std::abs(peak_200 - peak_100 * 2) <= 4);
+  CHECK(peak_over == peak_200);
+}
+
+void TestShouldNotifyChallengerTurn() {
+  CHECK(ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, true, true));
+  // Disabled setting suppresses notification even when all other conditions hold.
+  CHECK(!ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, true, false));
+  // Missing latch, missing window, or non-wait HUD mode suppresses notification.
+  CHECK(!ShouldNotifyChallengerTurn(false, HudMode::kChallengerWait, true, true));
+  CHECK(!ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, false, true));
+  for (HudMode m : {HudMode::kNone, HudMode::kChallengerReady, HudMode::kBackingOut, HudMode::kLeaderWait}) {
+    CHECK(!ShouldNotifyChallengerTurn(true, m, true, true));
+  }
+  // Consuming the latch while disabled clears it so re-enabling later does not fire a stale ping.
+  (void)TakeChallengerTurnNotification();
+  NoteChallengerTurn();
+  CHECK(!ShouldNotifyChallengerTurn(TakeChallengerTurnNotification(), HudMode::kChallengerWait, true, false));
+  CHECK(!ShouldNotifyChallengerTurn(TakeChallengerTurnNotification(), HudMode::kChallengerWait, true, true));
 }
 
 }  // namespace
@@ -381,6 +508,8 @@ int main() {
   TestSpectatorInSlot2NotGatedInSingles();
   TestLeaderDoesNotFireOnQueueGenChange();
   TestFourPlayerTagSlot3Participates();
+  TestChallengerTurnNotificationAndChimeWav();
+  TestShouldNotifyChallengerTurn();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

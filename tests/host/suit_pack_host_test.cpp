@@ -400,6 +400,233 @@ static void TestCompress() {
   CK(pack && Same(pack->Find("soft").get(), soft));
 }
 
+// Helper: build a synthetic Xbox 360 XPR2 buffer with a given header size and texture body.
+static Bytes MakeXpr2(uint32_t header_body_size, uint8_t hdr_tag, const Bytes& tex_data) {
+  Bytes out(12 + header_body_size + tex_data.size(), 0);
+  out[0] = 'X';
+  out[1] = 'P';
+  out[2] = 'R';
+  out[3] = '2';
+  out[4] = uint8_t(header_body_size >> 24);
+  out[5] = uint8_t(header_body_size >> 16);
+  out[6] = uint8_t(header_body_size >> 8);
+  out[7] = uint8_t(header_body_size);
+  const uint32_t dsz = uint32_t(tex_data.size());
+  out[8] = uint8_t(dsz >> 24);
+  out[9] = uint8_t(dsz >> 16);
+  out[10] = uint8_t(dsz >> 8);
+  out[11] = uint8_t(dsz);
+  for (size_t i = 0; i < header_body_size; ++i) out[12 + i] = uint8_t((hdr_tag + i) & 0xFF);
+  if (!tex_data.empty()) std::memcpy(out.data() + 12 + header_body_size, tex_data.data(), tex_data.size());
+  return out;
+}
+
+static void TestZPackRoundTripAndXpr2Dedup() {
+  const fs::path dir = Fresh("zpack_roundtrip");
+  CK(PackGroupKey("aya00-ed.tpr") == "aya");
+  CK(PackGroupKey("VKS_ch_d_0.tpr") == "vks");
+  CK(PackGroupKey("12.bin") == "_misc");
+
+  // Two XPR2 files with DIFFERENT header sizes (3000 vs 5100) sharing identical 4 KiB texture blocks!
+  // Naive offset-0 4 KiB chunking would miss the shared texture blocks; XPR2-aligned chunking catches them all.
+  const Bytes shared_tex = Join({Soft(4096 * 16), A, B, C, D});
+  const Bytes own0 = Noise(101, 4096 * 4);
+  const Bytes own1 = Noise(102, 4096 * 4 + 333);
+  const Bytes aya0 = MakeXpr2(3000, 0x11, Join({shared_tex, own0}));
+  const Bytes aya1 = MakeXpr2(5100, 0x22, Join({shared_tex, own1}));
+  const Bytes aya_cat = Join({Soft(4096 * 6), Noise(555, 777)});
+  const Bytes kas0 = MakeXpr2(2048, 0x33, Join({Soft(4096 * 20), C, D}));
+  const Bytes empty_file;
+
+  SuitPackZWriter w;
+  std::string why;
+  CK(w.Create(dir, &why, 9));
+  // Group 0: aya
+  CK(w.AddToGroup("aya00-ed.tpr", aya0.data(), aya0.size(), &why));
+  CK(w.AddToGroup("aya01-ed.tpr", aya1.data(), aya1.size(), &why));
+  CK(w.AddToGroup("aya00-whole.cat", aya_cat.data(), aya_cat.size(), &why));
+  CK(w.FinishGroup(&why));
+  // Group 1: kas + empty
+  CK(w.AddToGroup("kas00-ed.tpr", kas0.data(), kas0.size(), &why));
+  CK(w.AddToGroup("empty.bin", empty_file.data(), 0, &why));
+  CK(w.Close(&why));
+
+  CK(w.group_count() == 2);
+  CK(w.file_count() == 5);
+  CK(w.compressed_size() < w.raw_input_size() / 4);  // substantial lossless shrinkage
+
+  WriteAll(dir / kZPackIndexName, w.Index());
+  const auto pack = SuitPack::Open(dir, &why);
+  CK(pack != nullptr && why.empty());
+  if (!pack) return;
+  CK(pack->is_zstd_pack());
+  CK(pack->zstd_group_count() == 2);
+  CK(pack->file_count() == 5);
+  CK(Same(pack->Find("aya00-ed.tpr").get(), aya0));
+  CK(Same(pack->Find("aya01-ed.tpr").get(), aya1));
+  CK(Same(pack->Find("aya00-whole.cat").get(), aya_cat));
+  CK(Same(pack->Find("kas00-ed.tpr").get(), kas0));
+  CK(Same(pack->Find("empty.bin").get(), empty_file));
+  CK(pack->Find("missing.tpr") == nullptr);
+}
+
+static void TestZPackDamage() {
+  const fs::path dir = Fresh("zpack_damage");
+  const Bytes a = Join({Soft(4096 * 4), A});
+  const Bytes b = Join({Soft(4096 * 4), B});
+  SuitPackZWriter w;
+  std::string why;
+  CK(w.Create(dir, &why, 3));
+  CK(w.AddToGroup("a.tpr", a.data(), a.size(), &why));
+  CK(w.AddToGroup("b.tpr", b.data(), b.size(), &why));
+  CK(w.Close(&why));
+  const Bytes idx = w.Index();
+  const Bytes zpack = ReadAll(dir / kZPackName);
+  WriteAll(dir / kZPackIndexName, idx);
+  CK(SuitPack::Open(dir, &why) != nullptr);
+
+  // Corrupt index checksum
+  Bytes bad_idx = idx;
+  bad_idx[0] ^= 1;
+  WriteAll(dir / kZPackIndexName, bad_idx);
+  CK(!SuitPack::Open(dir, &why) && why.find("version") != std::string::npos);
+
+  bad_idx = idx;
+  bad_idx[10] ^= 1;
+  WriteAll(dir / kZPackIndexName, bad_idx);
+  CK(!SuitPack::Open(dir, &why) && why.find("checksum") != std::string::npos);
+
+  // Missing suits.zpack
+  WriteAll(dir / kZPackIndexName, idx);
+  fs::remove(dir / kZPackName);
+  CK(!SuitPack::Open(dir, &why) && why.find("missing") != std::string::npos);
+
+  // Corrupted compressed bytes inside suits.zpack -> Open succeeds, Read fails cleanly (zstd frame checksum)
+  {
+    Bytes bad_zpack = zpack;
+    if (!bad_zpack.empty()) bad_zpack[bad_zpack.size() / 2] ^= 0xFF;
+    WriteAll(dir / kZPackName, bad_zpack);
+    const auto pack = SuitPack::Open(dir, &why);
+    CK(pack != nullptr);
+    if (pack) {
+      auto src = pack->Find("a.tpr");
+      CK(src != nullptr);
+      Bytes out(a.size());
+      CK(!src->Read(0, out.data(), out.size()));
+    }
+  }
+
+  // Restore valid pack -> works again
+  WriteAll(dir / kZPackName, zpack);
+  const auto ok_pack = SuitPack::Open(dir, &why);
+  CK(ok_pack && Same(ok_pack->Find("a.tpr").get(), a) && Same(ok_pack->Find("b.tpr").get(), b));
+}
+
+static void TestZPackManyThreads() {
+  const fs::path dir = Fresh("zpack_threads");
+  Files files;
+  SuitPackZWriter w;
+  std::string why;
+  CK(w.Create(dir, &why, 3));
+  for (int g = 0; g < 6; ++g) {
+    for (int f = 0; f < 5; ++f) {
+      std::string name = std::string(1, char('a' + g)) + "aa" + std::to_string(f) + ".tpr";
+      Bytes data = MakeXpr2(1024 + uint32_t(f * 256), uint8_t(g * 10 + f),
+                            Join({Soft(4096 * 8), Noise(uint32_t(g * 100 + f), 4096 * 2)}));
+      CK(w.AddToGroup(name, data.data(), data.size(), &why));
+      files.push_back({name, std::move(data)});
+    }
+    CK(w.FinishGroup(&why));
+  }
+  CK(w.Close(&why));
+  WriteAll(dir / kZPackIndexName, w.Index());
+  const auto pack = SuitPack::Open(dir, &why);
+  CK(pack != nullptr);
+  if (!pack) return;
+  std::atomic<int> wrong{0}, right{0};
+  std::vector<std::thread> pool;
+  for (int t = 0; t < 8; ++t) {
+    pool.emplace_back([&] {
+      for (const auto& [name, want] : files) {
+        (Same(pack->Find(name).get(), want) ? right : wrong)++;
+      }
+    });
+  }
+  for (std::thread& t : pool) t.join();
+  CK(wrong == 0 && right == int(8 * files.size()));
+}
+
+static void TestZPackParallelDeterminismAndCancel() {
+  const fs::path dir_st = Fresh("zpack_det_st");
+  const fs::path dir_mt = Fresh("zpack_det_mt");
+  const fs::path dir_cx = Fresh("zpack_det_cx");
+
+  std::vector<std::vector<std::pair<std::string, Bytes>>> groups;
+  for (int g = 0; g < 8; ++g) {
+    std::vector<std::pair<std::string, Bytes>> grp;
+    for (int f = 0; f < 4; ++f) {
+      std::string name = std::string(1, char('a' + g)) + "aa" + std::to_string(f) + ".tpr";
+      Bytes data = MakeXpr2(1024 + uint32_t(f * 128), uint8_t(g * 17 + f),
+                            Join({Soft(4096 * 6), Noise(uint32_t(g * 100 + f), 4096 * 2)}));
+      grp.push_back({std::move(name), std::move(data)});
+    }
+    groups.push_back(std::move(grp));
+  }
+
+  std::string why_st, why_mt;
+  SuitPackZWriter w_st, w_mt;
+  CK(w_st.Create(dir_st, &why_st, 6, 1));
+  CK(w_mt.Create(dir_mt, &why_mt, 6, 4));
+  for (const auto& grp : groups) {
+    for (const auto& [name, data] : grp) {
+      CK(w_st.AddToGroup(name, data.data(), data.size(), &why_st));
+      CK(w_mt.AddToGroup(name, data.data(), data.size(), &why_mt));
+    }
+    CK(w_st.FinishGroup(&why_st));
+    CK(w_mt.FinishGroup(&why_mt));
+  }
+  CK(w_st.Close(&why_st));
+  CK(w_mt.Close(&why_mt));
+
+  const Bytes idx_st = w_st.Index();
+  const Bytes idx_mt = w_mt.Index();
+  const Bytes pack_st = ReadAll(dir_st / kZPackName);
+  const Bytes pack_mt = ReadAll(dir_mt / kZPackName);
+  CK(idx_st == idx_mt);
+  CK(pack_st == pack_mt);
+  CK(w_st.group_count() == 8 && w_mt.group_count() == 8);
+  CK(w_st.compressed_size() == w_mt.compressed_size());
+
+  WriteAll(dir_mt / kZPackIndexName, idx_mt);
+  const auto pack = SuitPack::Open(dir_mt, &why_mt);
+  CK(pack != nullptr && pack->is_zstd_pack());
+  if (pack) {
+    for (const auto& grp : groups) {
+      for (const auto& [name, data] : grp) {
+        CK(Same(pack->Find(name).get(), data));
+      }
+    }
+  }
+
+  // Cancellation during batched parallel compression stops cleanly and releases file handles.
+  std::atomic<bool> cancel{false};
+  SuitPackZWriter w_cx;
+  std::string why_cx;
+  CK(w_cx.Create(dir_cx, &why_cx, 6, 4, &cancel));
+  for (size_t g = 0; g < 3; ++g) {
+    for (const auto& [name, data] : groups[g]) {
+      CK(w_cx.AddToGroup(name, data.data(), data.size(), &why_cx));
+    }
+    CK(w_cx.FinishGroup(&why_cx));
+  }
+  cancel.store(true);
+  CK(!w_cx.Close(&why_cx));
+  CK(why_cx.find("cancel") != std::string::npos);
+  std::error_code rm_ec;
+  fs::remove_all(dir_cx, rm_ec);
+  CK(!rm_ec);
+}
+
 int main() {
   TestRoundTrip();
   TestParts();
@@ -410,6 +637,10 @@ int main() {
   TestManyThreads();
   TestCompress();
   TestCompressParts();
+  TestZPackRoundTripAndXpr2Dedup();
+  TestZPackDamage();
+  TestZPackManyThreads();
+  TestZPackParallelDeterminismAndCancel();
   const int checks = g_checks.load();
   const int failures = g_failures.load();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);

@@ -619,6 +619,13 @@ static void PostMatchCashAndDisplayHelpers() {
         std::numeric_limits<int32_t>::max());
 }
 
+static void IsUnrankedBoutRows() {
+  CHECK(!ec::IsUnrankedBout(false, false, false));
+  CHECK(ec::IsUnrankedBout(true, false, false));
+  CHECK(ec::IsUnrankedBout(false, true, false));
+  CHECK(ec::IsUnrankedBout(false, false, true));
+}
+
 int main() {
   Constants();
   DefaultBlobsMatch824BB948();
@@ -631,6 +638,7 @@ int main() {
   BuildMatchOutcomeRows();
   IsAlpha152InBoutRows();
   PostMatchCashAndDisplayHelpers();
+  IsUnrankedBoutRows();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

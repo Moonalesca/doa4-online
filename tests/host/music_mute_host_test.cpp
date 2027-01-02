@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace mm = doa4::music_mute;
@@ -115,6 +116,34 @@ void TestUnmutedLeavesBgmUntouched() {
   CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.8f);
 }
 
+// The sounds of the DOA2U stages follow the game's effects volume: slot [0] over 100 steps of the constant, 0 to 1.
+void TestEffectsVolume() {
+  constexpr uint32_t kTestStepAddr = 0x2000u;
+  std::vector<uint8_t> mem(0x20000u, 0);
+  const auto volume = [&] { return mm::EffectsVolume(mem.data(), kTestPtrAddr, kTestStepAddr); };
+  const auto with = [&](float raw, float step) {
+    WriteBeFloat(mem.data(), kTestTableAddr + 0u, raw);
+    WriteBeFloat(mem.data(), kTestStepAddr, step);
+    return volume();
+  };
+  CHECK(!mm::EffectsVolume(nullptr).has_value());
+  CHECK(!volume().has_value());  // no volume table yet
+  WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
+  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.125f);  // the music's volume says nothing here
+  WriteBeFloat(mem.data(), kTestTableAddr + 8u, 0.25f);
+  CHECK(with(1.5f, 0.03125f) == 0.48f);
+  CHECK(with(0.0f, 0.03125f) == 0.0f);
+  CHECK(with(3.125f, 0.03125f) == 1.0f);
+  CHECK(with(5.0f, 0.03125f) == 1.0f);
+  CHECK(with(-1.0f, 0.03125f) == 0.0f);
+  const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+  CHECK(with(nan, 0.03125f) == 1.0f && with(inf, 0.03125f) == 1.0f && with(-inf, 0.03125f) == 1.0f);
+  // without a sensible constant the slot counts as it stands
+  for (float step : {0.0f, 0.00001f, -0.03125f, nan, inf}) CHECK(with(0.75f, step) == 0.75f);
+  CHECK(with(0.0015f, 0.00002f) == 0.0015f / (100.0f * 0.00002f));
+  CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.125f);
+}
+
 void TestAlreadyZeroStaysZero() {
   std::vector<uint8_t> mem(0x20000u, 0);
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
@@ -150,6 +179,7 @@ int main() {
   TestMutedZeroesOnlyBgmAndRestores();
   TestUnmutedLeavesBgmUntouched();
   TestAlreadyZeroStaysZero();
+  TestEffectsVolume();
   TestConcurrentWriteNotClobbered();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

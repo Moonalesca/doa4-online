@@ -65,11 +65,12 @@ DEFAULT_COMPILE_TIMEOUT = 1800  # seconds for each compile
 # of the 75 host tests was placed once (C or C++ standard, POSIX, Linux or compiler, Windows-only, SDK or third party;
 # 71 at first, the four 0.3.8 runners' includes checked at the 0.3.8 merge: all standard or already listed; tlhelp32.h
 # added with the DOA2U import runner test, one-pick Task 3; share.h added when the real online M1 runners came in:
-# src/retail/rp_hash.cpp and rpo_live.cpp include it for _wfsopen's _SH_DENYWR, inside their _WIN32 blocks).
+# src/retail/rp_hash.cpp and rpo_live.cpp include it for _wfsopen's _SH_DENYWR, inside their _WIN32 blocks;
+# mmsystem.h added with the stages' effects mixer, src/doa4_host_sfx.cpp).
 # The first three rows are the Windows-only ones found there (tests/tools/test_release_tools.py checks that every
 # header found inside a Windows-only block is one of them); the last row is others of the kind, which no test names yet.
 WINDOWS_HEADERS = frozenset((
-    "windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h", "psapi.h",
+    "windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h", "psapi.h", "mmsystem.h",
     "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h", "winioctl.h", "wrl/client.h",
     "mstcpip.h", "wlanapi.h", "tlhelp32.h", "share.h",
     "io.h", "direct.h", "conio.h",
@@ -84,10 +85,14 @@ MSVC_CALL = re.compile(r"(?<![\w.>:])(_[a-z]\w*|\w+_s)\s*\(")
 # Names of that spelling that are portable all the same (a project function, a C11 Annex K name with a fallback):
 # Add a name here only with a comment that says where it is defined for every platform.
 PORTABLE_CALLS = frozenset((
-    "_exit",       # POSIX <unistd.h> child-process exit after fork()
-    "_mm_getcsr",  # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
-    "_mm_setcsr",  # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
-    "on_s",        # local helper lambda in src/doa4_suitconv_neck.cpp (not C11 Annex K)
+    "_exit",             # POSIX <unistd.h> child-process exit after fork()
+    "_mm_getcsr",        # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
+    "_mm_setcsr",        # x86 SSE intrinsic (<xmmintrin.h> / <immintrin.h>, Clang/GCC/MSVC)
+    "_mm_set_epi8",      # x86 SSE2 intrinsic (<emmintrin.h>/<tmmintrin.h>, #if defined(__SSSE3__), Clang/GCC/MSVC)
+    "_mm_loadu_si128",   # x86 SSE2 intrinsic (<emmintrin.h>/<tmmintrin.h>, #if defined(__SSSE3__), Clang/GCC/MSVC)
+    "_mm_storeu_si128",  # x86 SSE2 intrinsic (<emmintrin.h>/<tmmintrin.h>, #if defined(__SSSE3__), Clang/GCC/MSVC)
+    "_mm_shuffle_epi8",  # x86 SSSE3 intrinsic (<tmmintrin.h>, #if defined(__SSSE3__), Clang/GCC/MSVC)
+    "on_s",              # local helper lambda in src/doa4_suitconv_neck.cpp (not C11 Annex K)
 ))
 
 

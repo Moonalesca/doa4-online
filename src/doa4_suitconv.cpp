@@ -352,7 +352,7 @@ void RunConvert(Job& job) {
     if (!ref_codes.count(code)) ctx.twist_rigid_body.insert(obj);  // rule A2
 
   stage("maps");
-  const c::Maps maps = c::FitMaps(body, ref, chan2id, gr.leg_midline, job.level >= Level::kX044);
+  const c::Maps maps = c::FitMaps(body, ref, chan2id, gr.leg_midline, job.level >= Level::kX044, job.level >= Level::kX046);
   if (tr.on()) {
     tr.K("torso_y_scale", trace::Hx(maps.info.torso_y_scale));
     tr.K("torso_x_scale_hips", trace::Hx(maps.info.torso_x_scale_hips));
@@ -469,20 +469,53 @@ void RunConvert(Job& job) {
     for (const auto& [a, b] : smap.items()) s += (s.empty() ? "" : ",") + std::to_string(a) + ":" + std::to_string(b);
     tr.K("smap", s.empty() ? "-" : s);
   }
-  // kX046: cloth that hangs from the pelvis follows the legs' scales below the hips (core::HangMaps): every authored
-  // MULTI_CLOTH sheet with the pelvis as its root bone, and the skirt sheets this level newly ports.
+  // kX046: cloth vertices that hang from the pelvis follow the legs' scales below the hips (core::HangMaps): every
+  // vertex written by an authored MULTI_CLOTH sheet with the pelvis as its root bone, and by the skirt sheets this level
+  // newly ports. Rigid non-cloth meshes sharing the pelvis object (e.g. panties in another decl or unwritten meshes in
+  // the same decl) stay on base_maps so they match the pelvis skin without crotch poke-through.
   std::optional<c::Maps> hang_maps;
   if (x046) {
     if (sr.port_cloth) {
       const be::Reader rd(*suit.cat);
-      for (const cloth::Found& f : cloth::FindCloth(suit, keep))
-        for (const cloth::ClothEntry& ce : f.cloths)
-          if (rd.U32(ce.off + rd.U32(ce.off + 0x20) + 0x30) == 2) ctx.hang_objs.insert(ce.obj);
+      for (const cloth::Found& f : cloth::FindCloth(suit, keep)) {
+        for (const cloth::ClothEntry& ce : f.cloths) {
+          if (rd.U32(ce.off + rd.U32(ce.off + 0x20) + 0x30) != 2) continue;
+          if (ce.obj < 0 || static_cast<size_t>(ce.obj) >= suit.geo.size()) continue;
+          const auto& decls = suit.geo[static_cast<size_t>(ce.obj)].decls;
+          const int64_t gw = ce.off + rd.U32(ce.off + 0x30);
+          const uint32_t nwrite = rd.U32(gw + 0x24);
+          int64_t p = gw + rd.U32(gw + 0x14);
+          for (uint32_t seen = 0; seen < nwrite; p += 4) {
+            const uint32_t w = rd.U32(p);
+            if (w & 0x80000000u) continue;
+            const int64_t dk = (w >> 24) & 0x7F;
+            const uint32_t off = w & 0xFFFFFFu;
+            if (dk >= 0 && static_cast<size_t>(dk) < decls.size()) {
+              const uint32_t stride = decls[static_cast<size_t>(dk)].Stride();
+              if (stride > 0 && (off % stride) == 0) ctx.hang_verts[{ce.obj, dk}].insert(off / stride);
+            }
+            ++seen;
+          }
+        }
+      }
     }
-    if (eff.hang_sheet && suit.cat && suit.cat->size() >= 12 && c::U32(*suit.cat, 8) != 0)
-      for (const sheet::Kind2Sheet& s : chains::ReadDoax2Sheets(*suit.cat, keep))
-        if (s.bone == 2) ctx.hang_objs.insert(s.obj);
-    if (!ctx.hang_objs.empty()) {
+    if (eff.hang_sheet && suit.cat && suit.cat->size() >= 12 && c::U32(*suit.cat, 8) != 0) {
+      for (const sheet::Kind2Sheet& s : chains::ReadDoax2Sheets(*suit.cat, keep)) {
+        if (s.bone != 2 || static_cast<size_t>(s.obj) >= suit.geo.size()) continue;
+        const auto& decls = suit.geo[static_cast<size_t>(s.obj)].decls;
+        for (uint32_t w : s.map_words) {
+          if (w == 0xFFFFFFFFu) break;
+          const int64_t dk = (w >> 24) & 0x7F;
+          const uint32_t off = w & 0xFFFFFEu;
+          if (dk >= 0 && static_cast<size_t>(dk) < decls.size()) {
+            const uint32_t stride = decls[static_cast<size_t>(dk)].Stride();
+            if (stride > 0 && (off % stride) == 0)
+              ctx.hang_verts[{static_cast<int64_t>(s.obj), dk}].insert(off / stride);
+          }
+        }
+      }
+    }
+    if (!ctx.hang_verts.empty()) {
       hang_maps.emplace(c::HangMaps(maps, body, ref, chan2id));
       ctx.hang_maps = &*hang_maps;
       ctx.hang_model = &suit;

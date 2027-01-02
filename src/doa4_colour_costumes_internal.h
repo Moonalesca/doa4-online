@@ -15,6 +15,7 @@
 
 #include "doa4_colour_costumes.h"
 #include "doa4_colour_make.h"
+#include "doa4_suit_pack.h"
 
 namespace doa4::colour_costumes {
 
@@ -85,6 +86,6 @@ Parsed ParseManifest(const SlotTable& slots, std::string text, std::vector<std::
 // passes by its hash is put there. A refusal leaves it as it is.
 std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& folder, const SlotDef& d,
                                                const std::string& file, std::optional<CheckedFile>* checked,
-                                               std::string* why);
+                                               std::string* why, const suits::SuitPack* pack = nullptr);
 
 }  // namespace doa4::colour_costumes

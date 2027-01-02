@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -31,12 +32,21 @@
 
 namespace doa4::suits {
 
-inline constexpr char kPackName[] = "suits.pack";  // the first part
+inline constexpr char kPackName[] = "suits.pack";  // the first part (D4SPACK1)
 inline constexpr char kPackIndexName[] = "suits.idx";
+inline constexpr char kZPackName[] = "suits.zpack";      // compressed per-character pack (D4SPACK2)
+inline constexpr char kZPackIndexName[] = "suits.zidx";
 inline constexpr size_t kPackBlock = 4096;
 inline constexpr uint32_t kPackPart = uint32_t(16) << 20;  // compressing one takes about 0.3 s
 inline constexpr uint64_t kPackPartLimit = 1024;           // more parts than this is a damaged index (a full import has 35)
 inline constexpr uint64_t kPackIndexLimit = uint64_t(64) << 20;  // a full import's index is about 1 MiB
+inline constexpr uint32_t kZPackMaxGroupUncompressed = uint32_t(128) << 20;
+inline constexpr uint32_t kZPackTargetGroupCap = uint32_t(64) << 20;
+inline constexpr size_t kZPackCacheBudgetBytes = size_t(128) << 20;
+inline constexpr int kZPackDefaultLevel = 12;
+
+// Character grouping key for D4SPACK2 (first 3 ASCII letters lowercased, or "_misc").
+std::string PackGroupKey(std::string_view filename);
 
 std::string PackPartName(uint64_t part);  // "suits.pack", "suits.pack.1", ...
 
@@ -56,17 +66,43 @@ class SuitPack : public std::enable_shared_from_this<SuitPack> {
   // The file called `name`, or null when the pack does not hold it.
   std::shared_ptr<const afs::Source> Find(std::string_view name) const;
   size_t file_count() const { return files_.size(); }
+  bool is_zstd_pack() const { return is_zstd_; }
+  uint32_t zstd_group_count() const { return uint32_t(zgroups_.size()); }
+  std::vector<std::string> FileNames() const;
 
  private:
   friend class PackedSource;
+  friend class ZPackedSource;
   struct Entry {
     uint64_t size = 0;
+    uint32_t group = 0;  // D4SPACK2 group index (unused in D4SPACK1)
     std::vector<PackExtent> extents;
     std::vector<uint64_t> starts;  // extents[i] begins at starts[i] in the file
   };
+  struct ZGroup {
+    uint64_t comp_offset = 0;
+    uint32_t comp_size = 0;
+    uint32_t uncomp_size = 0;
+  };
+  struct ZCacheSlot {
+    uint32_t group = 0;
+    uint64_t last_use = 0;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+  };
+  static std::shared_ptr<const SuitPack> OpenV2(const std::filesystem::path& folder, std::string* why);
   bool ReadPack(uint64_t offset, uint8_t* dst, size_t n) const;  // the range is inside the pack
+  std::shared_ptr<const std::vector<uint8_t>> LoadZGroup(uint32_t group) const;
+
+  bool is_zstd_ = false;
   std::vector<std::shared_ptr<const afs::Source>> parts_;
   uint32_t part_size_ = 0;
+  std::shared_ptr<const afs::Source> zpack_;
+  std::vector<ZGroup> zgroups_;
+  std::vector<std::unique_ptr<std::mutex>> zgroup_locks_;
+  mutable std::mutex zcache_mu_;
+  mutable std::vector<ZCacheSlot> zcache_;
+  mutable size_t zcache_bytes_ = 0;
+  mutable uint64_t zcache_clock_ = 0;
   std::map<std::string, Entry, std::less<>> files_;
 };
 
@@ -133,5 +169,71 @@ class SuitPackWriter {
 // later, not NTFS, another system), and the file is then as it was. No other program may have the file open for writing. Nothing
 // interrupts it (CancelSynchronousIo does not, and a process that is ended waits for it): keep the file small.
 bool CompressOnDisk(const std::filesystem::path& file, std::string* why);
+
+// Writes a D4SPACK2 per-character XPR2-aligned deduplicated zstd pack (<folder>/suits.zpack + suits.zidx).
+// Callers add files grouped by PackGroupKey (e.g. one character at a time), calling FinishGroup between characters
+// so peak RAM stays small (~20-64 MiB) and each character decompresses independently in ~15-45 ms.
+class SuitPackZWriter {
+ public:
+  SuitPackZWriter();
+  ~SuitPackZWriter();
+  SuitPackZWriter(const SuitPackZWriter&) = delete;
+  SuitPackZWriter& operator=(const SuitPackZWriter&) = delete;
+
+  bool Create(const std::filesystem::path& folder, std::string* why, int zstd_level = kZPackDefaultLevel,
+              int max_parallel_groups = 0, const std::atomic<bool>* cancel = nullptr);
+  bool AddToGroup(std::string_view name, const uint8_t* data, size_t size, std::string* why);
+  bool FinishGroup(std::string* why);
+  bool Close(std::string* why);
+  void Abandon();
+
+  std::vector<uint8_t> Index() const;
+  uint64_t compressed_size() const { return comp_written_; }
+  uint64_t raw_input_size() const { return raw_added_; }
+  uint32_t group_count() const { return uint32_t(groups_.size() + pending_groups_.size()); }
+  size_t file_count() const { return files_.size(); }
+
+ private:
+  struct ZGroupOut {
+    uint64_t comp_offset = 0;
+    uint32_t comp_size = 0;
+    uint32_t uncomp_size = 0;
+  };
+  struct ZFileOut {
+    uint64_t size = 0;
+    uint32_t group = 0;
+    std::vector<PackExtent> extents;
+  };
+  struct ChunkLoc {
+    uint32_t offset = 0;
+    uint32_t length = 0;
+  };
+  bool WriteRaw(const uint8_t* data, size_t size, std::string* why);
+  bool FlushFile(std::string* why);
+  bool FlushPendingGroups(std::string* why);
+  void CloseHandleOnly();
+  uint32_t DeduplicateSlice(const uint8_t* data, uint32_t len);
+
+  std::filesystem::path folder_;
+  int zstd_level_ = kZPackDefaultLevel;
+  int max_parallel_groups_ = 1;
+  const std::atomic<bool>* cancel_ = nullptr;
+  void* cctx_ = nullptr;  // ZSTD_CCtx*
+#if defined(_WIN32)
+  void* handle_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+  bool open_ = false;
+  bool broken_ = false;
+  uint64_t comp_written_ = 0;
+  uint64_t raw_added_ = 0;
+  uint32_t cur_group_files_ = 0;
+  std::vector<uint8_t> group_buf_;
+  std::unordered_map<uint64_t, std::vector<ChunkLoc>> group_chunks_;
+  std::vector<std::vector<uint8_t>> pending_groups_;
+  std::vector<ZGroupOut> groups_;
+  std::map<std::string, ZFileOut, std::less<>> files_;
+};
 
 }  // namespace doa4::suits

@@ -1,0 +1,7 @@
+name=DOA2U-upscaler-43be170f45cd.zip
+sha256=b7397318e5a0a438fa204d15ea5a8f36fd7d8598db179bbd2f2b90b31b6e4b29
+zip_bytes=33202737
+unpacked_bytes=39926106
+files=14
+content_id=43be170f45cdcaf0967a356b2411a71adcaf308db769c9cc12a3e7442f19714f
+library_version=1

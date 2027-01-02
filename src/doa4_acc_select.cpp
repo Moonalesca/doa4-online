@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "doa4_random_costume.h"
+
 namespace doa4::acc_select {
 namespace {
 
@@ -214,6 +216,45 @@ int ResolvePreviewSlotFromTable(const uint8_t* preview_table_4x8, uint32_t panel
 int ResolveMatchFighterSlot(uint32_t panel, uint32_t idx) {
   const uint32_t team = panel & 1u;
   return (team < 2u && idx < 2u) ? int(idx * 2u + team) : -1;
+}
+
+bool IsAccessoryGirl(uint8_t character) {
+  switch (character) {
+    case 1:   // Tina
+    case 5:   // Kasumi
+    case 7:   // Helena
+    case 10:  // Kokoro
+    case 12:  // Lei Fang
+    case 13:  // Ayane
+    case 15:  // Lisa
+    case 20:  // Christie
+    case 21:  // Hitomi
+      return true;
+    default:
+      return false;
+  }
+}
+
+acc::AccessorySelection RollRandomAccessories(const std::function<uint32_t()>& draw31) {
+  auto roll_category = [&](acc::Category cat) -> uint8_t {
+    const uint8_t count = acc::SelectableDesignCount(cat);
+    if (count == 0u || !draw31) return 0u;
+    // 40% independent wear chance per category (~78.4% chance of >= 1 accessory across HEAD/EYES/FEET).
+    if (random_costume::UniformBelow(5u, draw31) >= 2u) return 0u;
+    const uint8_t sel_idx = static_cast<uint8_t>(1u + random_costume::UniformBelow(count, draw31));
+    const uint8_t real_design = acc::SelectableDesignId(cat, sel_idx);
+    if (real_design == 0u) return 0u;
+    const uint8_t cc = acc::ColorCount(cat, real_design);
+    const uint8_t color = cc > 1u ? static_cast<uint8_t>(1u + random_costume::UniformBelow(cc, draw31)) : uint8_t(1u);
+    const acc::AccessoryRecipe* rec = acc::FindByDesignColor(cat, real_design, color);
+    if (!rec) rec = acc::FindByDesignColor(cat, real_design, 1u);
+    return rec ? rec->id : uint8_t(0u);
+  };
+  return {
+      roll_category(acc::Category::kHead),
+      roll_category(acc::Category::kEyes),
+      roll_category(acc::Category::kFeet),
+  };
 }
 
 }  // namespace doa4::acc_select

@@ -50,8 +50,10 @@ const MinRoomExpiryS = 2 * 5
 
 // Build is one entry of the "builds" setting; an empty refuse_text means served.
 type Build struct {
-	Id         string `json:"id"`
-	RefuseText string `json:"refuse_text"`
+	Id             string `json:"id"`
+	RefuseText     string `json:"refuse_text"`
+	CrossplayGroup string `json:"crossplay_group,omitempty"`
+	Console        bool   `json:"console,omitempty"`
 }
 
 // Settings is the settings file. Every key is optional; Defaults gives the
@@ -224,6 +226,17 @@ func (st Settings) Check() error {
 		}
 		if len(b.RefuseText) > wire.MaxRefuseText {
 			return fmt.Errorf("builds[%d].refuse_text: %d bytes, at most %d", i, len(b.RefuseText), wire.MaxRefuseText)
+		}
+		if len(b.CrossplayGroup) > wire.MaxBuildId {
+			return fmt.Errorf("builds[%d].crossplay_group: %d bytes, at most %d", i, len(b.CrossplayGroup), wire.MaxBuildId)
+		}
+		for j := 0; j < len(b.CrossplayGroup); j++ {
+			if c := b.CrossplayGroup[j]; c < 0x20 || c > 0x7E {
+				return fmt.Errorf("builds[%d].crossplay_group: byte %d outside 0x20-0x7E", i, j)
+			}
+		}
+		if b.Console && b.RefuseText == "" && b.CrossplayGroup == "" {
+			return fmt.Errorf("builds[%d]: console build requires crossplay_group", i)
 		}
 	}
 	if st.RoomCap < 1 || st.RoomCap > rooms.MaxCap {
@@ -478,7 +491,12 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	lg := logx.New(logw)
 	builds := make([]reqside.Build, len(st.Builds))
 	for i, b := range st.Builds {
-		builds[i] = reqside.Build{Id: b.Id, RefuseText: b.RefuseText}
+		builds[i] = reqside.Build{
+			Id:             b.Id,
+			RefuseText:     b.RefuseText,
+			CrossplayGroup: b.CrossplayGroup,
+			Console:        b.Console,
+		}
 	}
 	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
 	srv, err := reqside.NewServer(reqside.ServeConfig{

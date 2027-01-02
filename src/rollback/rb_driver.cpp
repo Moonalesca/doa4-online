@@ -139,9 +139,21 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
     if (n > record_room_.size()) return kSaveFailed;  // grew again between the two reads
   }
   b->record_bytes.resize(n * size_t(kFiberRecordBytes));
+  bool all_records_committed = false;
+  if (ops_.guest_ranges_committed != nullptr && n > 1) {
+    GuestRange stack_ranges[64];
+    std::vector<GuestRange> heap_ranges;
+    GuestRange* buf = stack_ranges;
+    if (n > std::size(stack_ranges)) {
+      heap_ranges.resize(n);
+      buf = heap_ranges.data();
+    }
+    for (size_t i = 0; i < n; ++i) buf[i] = GuestRange{record_room_[i], kFiberRecordBytes};
+    all_records_committed = ops_.guest_ranges_committed(buf, n);
+  }
   for (size_t i = 0; i < n; ++i) {
     const uint32_t rec = record_room_[i];
-    if (!ops_.guest_committed(rec, kFiberRecordBytes)) {  // R216: a page given back: skipped, counted, never read
+    if (!all_records_committed && !ops_.guest_committed(rec, kFiberRecordBytes)) {  // R216: a page given back: skipped, counted, never read
       ++fight_.records_skipped;
       totals_.records_skipped.fetch_add(1, std::memory_order_relaxed);
       continue;
@@ -157,11 +169,29 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
       return kSaveFailed;
     }
     uint64_t total_stack_bytes = 0;
-    for (GuestStackRange& s : b->guest_stacks) {
-      if (s.size == 0) continue;
-      if (!ops_.guest_committed(s.addr, s.size)) return kSaveFailed;
-      s.offset = uint32_t(total_stack_bytes);
-      total_stack_bytes += s.size;
+    if (ops_.guest_ranges_committed != nullptr && b->guest_stacks.size() > 1) {
+      GuestRange stack_ranges[64];
+      std::vector<GuestRange> heap_ranges;
+      GuestRange* buf = stack_ranges;
+      if (b->guest_stacks.size() > std::size(stack_ranges)) {
+        heap_ranges.resize(b->guest_stacks.size());
+        buf = heap_ranges.data();
+      }
+      size_t count = 0;
+      for (GuestStackRange& s : b->guest_stacks) {
+        if (s.size == 0) continue;
+        buf[count++] = GuestRange{s.addr, s.size};
+        s.offset = uint32_t(total_stack_bytes);
+        total_stack_bytes += s.size;
+      }
+      if (count > 0 && !ops_.guest_ranges_committed(buf, count)) return kSaveFailed;
+    } else {
+      for (GuestStackRange& s : b->guest_stacks) {
+        if (s.size == 0) continue;
+        if (!ops_.guest_committed(s.addr, s.size)) return kSaveFailed;
+        s.offset = uint32_t(total_stack_bytes);
+        total_stack_bytes += s.size;
+      }
     }
     b->guest_stack_bytes.resize(size_t(total_stack_bytes));
     for (const GuestStackRange& s : b->guest_stacks) {
@@ -371,20 +401,42 @@ RbLoad Driver::LoadFrame(uint32_t frame) {
   // T15 fix 1 F4 (ledger R220; the mirror of R216's save-side check): every record the block will write back is on
   // committed pages now. A page committed at F and given back since would fault the write-back with the threads parked
   // and memory half restored; refused here, before DrainGpu, with nothing written.
-  for (const uint32_t rec : b->records) {
-    if (!ops_.guest_committed(rec, kFiberRecordBytes)) {
-      totals_.records_uncommitted.fetch_add(1, std::memory_order_relaxed);
-      Log(1, "[rb] load %u refused: fiber record %08X's page is not committed now", frame, rec);
-      CountLoad(RbLoad::kNotLoadable);
-      return RbLoad::kNotLoadable;
+  bool need_per_range_check = true;
+  if (ops_.guest_ranges_committed != nullptr) {
+    GuestRange stack_ranges[64];
+    std::vector<GuestRange> heap_ranges;
+    const size_t total = b->records.size() + b->guest_stacks.size();
+    GuestRange* buf = stack_ranges;
+    if (total > std::size(stack_ranges)) {
+      heap_ranges.resize(total);
+      buf = heap_ranges.data();
+    }
+    size_t count = 0;
+    for (const uint32_t rec : b->records) buf[count++] = GuestRange{rec, kFiberRecordBytes};
+    for (const GuestStackRange& s : b->guest_stacks) {
+      if (s.size == 0) continue;
+      buf[count++] = GuestRange{s.addr, s.size};
+    }
+    if (count == 0 || ops_.guest_ranges_committed(buf, count)) {
+      need_per_range_check = false;
     }
   }
-  for (const GuestStackRange& s : b->guest_stacks) {
-    if (s.size == 0) continue;
-    if (!ops_.guest_committed(s.addr, s.size)) {
-      Log(1, "[rb] load %u refused: guest stack %08X+%u is not committed now", frame, s.addr, s.size);
-      CountLoad(RbLoad::kNotLoadable);
-      return RbLoad::kNotLoadable;
+  if (need_per_range_check) {
+    for (const uint32_t rec : b->records) {
+      if (!ops_.guest_committed(rec, kFiberRecordBytes)) {
+        totals_.records_uncommitted.fetch_add(1, std::memory_order_relaxed);
+        Log(1, "[rb] load %u refused: fiber record %08X's page is not committed now", frame, rec);
+        CountLoad(RbLoad::kNotLoadable);
+        return RbLoad::kNotLoadable;
+      }
+    }
+    for (const GuestStackRange& s : b->guest_stacks) {
+      if (s.size == 0) continue;
+      if (!ops_.guest_committed(s.addr, s.size)) {
+        Log(1, "[rb] load %u refused: guest stack %08X+%u is not committed now", frame, s.addr, s.size);
+        CountLoad(RbLoad::kNotLoadable);
+        return RbLoad::kNotLoadable;
+      }
     }
   }
   // Safe point: before DrainGpu.

@@ -10,7 +10,11 @@
 // simde_mm_dp_ps and with the raw _mm_dp_ps beside it.
 #pragma once
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <simde/x86/sse4.1.h>
+#else
 #include <immintrin.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -38,13 +42,25 @@ std::string CanonicalNaN(DotProduct dp) {
   static const volatile uint32_t kFinA[4] = {0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u};  // 1, 2, 3, 4
   static const volatile uint32_t kFinB[4] = {0x40A00000u, 0x40C00000u, 0x40E00000u, 0x41000000u};  // 5, 6, 7, 8
   auto load = [](const volatile uint32_t (&w)[4]) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return simde_mm_castsi128_ps(simde_mm_set_epi32(int(w[3]), int(w[2]), int(w[1]), int(w[0])));
+#else
     return _mm_castsi128_ps(_mm_set_epi32(int(w[3]), int(w[2]), int(w[1]), int(w[0])));
+#endif
   };
+#if defined(__aarch64__) || defined(_M_ARM64)
+  auto lanes = [](simde__m128 v, uint32_t (&out)[4]) {
+    alignas(16) uint32_t w[4];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(w), simde_mm_castps_si128(v));
+    for (int i = 0; i < 4; ++i) out[i] = w[i];
+  };
+#else
   auto lanes = [](__m128 v, uint32_t (&out)[4]) {
     alignas(16) uint32_t w[4];
     _mm_store_si128(reinterpret_cast<__m128i*>(w), _mm_castps_si128(v));
     for (int i = 0; i < 4; ++i) out[i] = w[i];
   };
+#endif
   uint32_t nan_lanes[4], fin_lanes[4];
   lanes(dp(load(kNanA), load(kNanB)), nan_lanes);
   lanes(dp(load(kFinA), load(kFinB)), fin_lanes);

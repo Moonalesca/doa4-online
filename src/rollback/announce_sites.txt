@@ -112,6 +112,12 @@ src/doa4_photo.cpp|std::copy(src, src + size_t(rect.width) * 4, &out.rgbx[size_t
 src/doa4_photo.cpp|std::fill(acc.begin(), acc.end(), 0.0);|1|host-buffer|the accumulator vector
 src/doa4_photo_hook.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);|1|read|snapshot state word
 src/doa4_photo_posix.cpp|std::memcpy(image->rgbx.data() + size_t(y) * rgbx->w * 4, static_cast<const uint8_t*>(rgbx->pixels) + y * rgbx->pitch,|1|host-buffer|an SDL surface into the image
+src/doa4_safari_stampede_shake_hooks.cpp|return std::bit_cast<float>(rex::memory::load_and_swap<uint32_t>(base + addr));|1|read|ReadBeFloat reads guest camera eye coordinate
+src/doa4_safari_stampede_shake_hooks.cpp|const uint32_t cooldown = rex::memory::load_and_swap<uint32_t>(base + ss::kReactionCooldownAddr);|1|read|g_crowd_ReactionCooldown
+src/doa4_safari_stampede_shake_hooks.cpp|const bool stage_paused = base[ss::kStagePausedAddr] != 0u;|1|read|g_stage_PausedFlag
+src/doa4_safari_stampede_shake_hooks.cpp|DOA4_RB_ANNOUNCE(base + ss::kReactionCooldownAddr, 4u);|1|not-a-write|announce of the next line
+src/doa4_safari_stampede_shake_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + ss::kReactionCooldownAddr, decision.next_cooldown);|1|announced|g_crowd_ReactionCooldown (0x831A73CC) update: 4 bytes
+src/doa4_safari_stampede_shake_hooks.cpp|const int32_t active_view = static_cast<int32_t>(static_cast<int8_t>(base[ss::kActiveViewAddr]));|1|read|g_cam_ViewSystem.activeView
 src/doa4_start_rules_hooks.cpp|return (uint32_t(base[a]) << 24) | (uint32_t(base[a + 1]) << 16) | (uint32_t(base[a + 2]) << 8) | uint32_t(base[a + 3]);|1|read|Be32
 src/doa4_start_rules_hooks.cpp|uint16_t Be16(const uint8_t* base, uint32_t a) { return uint16_t((uint32_t(base[a]) << 8) | uint32_t(base[a + 1])); }|1|read|Be16
 src/doa4_start_rules_hooks.cpp|DOA4_RB_ANNOUNCE(base + p, sr::kRecordMemoryBytes);|1|not-a-write|announce of the next line
@@ -293,18 +299,6 @@ src/rollback/rb_announce.h|#define DOA4_RB_ANNOUNCE(p, n) ::rex::savestate::Befo
 src/rollback/rb_announce.h|#define DOA4_RB_ANNOUNCE(p, n) ((void)0)|1|not-a-write|the macro's definition (plain form)
 src/rollback/rb_bracket.cpp|if (!read(r.base + kBigSizeOffset, &size)) {|1|read|CheckBigFree (T12 fix 2, K18): reads the big block's size word through the reader (rb_heap.cpp passes ReadGuestBe32, a load_and_swap read); no write
 src/rollback/rb_driver.h|// The cut: rb::ListFrame's last step (main guest thread, after the drain). Reads the fight byte base[0x830ACF85] == 2.|1|not-a-write|comment (DriverCut's declaration; the read is rb_driver_glue.cpp's fight row)
-src/rollback/rb_driver_glue.cpp|std::memcpy(out + done, src, chunk);|1|read|SaveViewRead (T15): a fiber record's bytes from the save view (SavePtr, one page at a time) into the host block; no guest write
-src/rollback/rb_driver_glue.cpp|std::memcpy(dst, in + done, chunk);|1|control|SaveViewWrite (T15, ledger R215 Q1): LoadFrame's write-back of frame F's fiber records through the save view, after Load(F), the other threads parked; no announce required: the save view is the load's own route (design 6.9; Load writes through it unannounced), and the bytes are F's as copied at F's cut before Boundary(F), so a page F lists already holds them after Load and a page F does not list is not in F's log
-src/rollback/rb_driver_glue.cpp|std::memcpy(ctx, bytes, std::min(n, sizeof(::PPCContext)));|1|host-buffer|WriteCtx (T15): the caller's PPCContext (a host struct, not guest memory) written back from the host block
-src/rollback/rb_driver_glue.cpp|const bool fight = base[kFightState] == 2;|1|read|DriverCut (T15; moved from ListFrame, T11 J11): reads the fight byte 0x830ACF85 (R-12); no write
-src/rollback/rb_driver_glue.cpp|std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));|1|read|CloseSpeculativeAdxf dead guest stack save (read-only)
-src/rollback/rb_driver_glue.cpp|std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));|1|read|CloseSpeculativeAdxf dead guest stack param-save save (read-only)
-src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));|1|not-a-write|announce of the next line
-src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));|1|announced|CloseSpeculativeAdxf dead guest stack restore
-src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));|1|not-a-write|announce of the next line
-src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));|1|announced|CloseSpeculativeAdxf dead guest stack param-save restore
-src/rollback/rb_driver_glue.cpp|(base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;|1|read|LoadNpFrame pre-load CRI ADXF reader handle
-src/rollback/rb_driver_glue.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);|1|read|LoadNpFrame post-load CRI ADXF reader handle
 src/rollback/rb_fiber.cpp|std::memset(reinterpret_cast<void*>(frame), 0, flow->base - frame);|1|host-buffer|MakeInitialFrame (T13): zeroes a flow's initial frame in its own host stack block (VirtualAlloc, not guest memory)
 src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(e.rsp), e.stack.data(), e.stack.size());|1|host-buffer|LoadFibers (T13): writes a saved flow's host stack bytes back into its own block (VirtualAlloc, not guest memory)
 src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(c.from), c.bytes.data(), c.bytes.size());|1|host-buffer|PutBackFlows (T16c, rulings Z4): the judge's put-back of a flow's present host stack bytes [min(rsp at F, rsp now), base) into its own block (VirtualAlloc, not guest memory)
@@ -654,8 +648,6 @@ src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + a[2], x.size());|1|not-a-write|
 src/retail/rpo_net.cpp|std::memcpy(m.base + a[2], x.data(), x.size());|1|announced|0.3.9 guest write announced on previous line
 src/retail/rpo_wire.cpp|if (p) std::copy(p, p + N, out->begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
 src/rollback/rb_rewind.cpp|v = std::min<uint64_t>(v * base + d, 0x100000000ull);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
-src/rollback/rb_rung2_glue.cpp|std::memcpy(p + off, in + done, chunk);|1|control|rung 2 D3D counter write-back through save view at load (other threads parked)
-src/rollback/rb_rung2_glue.cpp|std::memcpy(rec.data() + done, p + off, chunk);|1|read|rung 2 D3D counter snapshot read
 src/doa2u_surface.cpp|void WriteVertices(std::span<uint8_t> stream,size_t stride,size_t po,size_t no,|1|not-a-write|helper definition; its caller doa2u_runtime.cpp announces the target span
 src/doa2u_surface.h|void WriteVertices(std::span<uint8_t> stream, size_t stride,|1|not-a-write|helper declaration; its caller doa2u_runtime.cpp announces the target span
 src/doa4_afs_overlay.cpp|void Put32(uint8_t* p, uint32_t v) {|1|not-a-write|helper definition (host-only AFS overlay header/name vector)
@@ -968,7 +960,9 @@ src/net/np_session.cpp|s.sweep_row[i] = Xxh3(base + lo, kBlock);|1|read|v0.13/0.
 src/net/np_session.cpp|ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.received_phase = base[doa4::unlocked_fps::kReceivedPhaseAddr];|1|read|online spectator received fight phase gate for unlocked FPS
 src/net/np_session.cpp|ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.pause_menu = base[doa4::unlocked_fps::kPauseMenuStateAddr];|1|read|online/offline in-fight pause overlay gate for unlocked FPS
 src/net/np_session.cpp|ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);|1|read|v0.13/0.4.0 read of guest memory
@@ -1007,3 +1001,322 @@ src/retail/rpo_ready_hooks.cpp|return rex::memory::load_and_swap<uint64_t>(base 
 src/retail/rpo_ready_hooks.cpp|std::memcpy(buf, base + entry, 16);|1|read|v0.13/0.4.0 read of guest memory
 src/retail/rpo_ready_hooks.cpp|const uint8_t room_mode = rex::memory::load<uint8_t>(base + kRoomObj + 4u);|1|read|v0.13/0.4.0 read of guest memory
 src/retail/rpo_ready_hooks.cpp|const uint8_t queue_gen = rex::memory::load<uint8_t>(base + kRoomObj + 57u);|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_doa2u_stage_guards.h|const uint8_t* p = base + addr;|1|read|read-only pointer into guest memory
+src/doa4_doa2u_stage_guards.h|std::memcpy(&v, &bits, sizeof(v));|1|host-buffer|bit-cast memcpy between host locals
+src/doa4_doa2u_stage_guards.h|DOA4_RB_ANNOUNCE(base + addr, 4u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_guards.h|base[addr] = uint8_t(v >> 24), base[addr + 1u] = uint8_t(v >> 16), base[addr + 2u] = uint8_t(v >> 8), base[addr + 3u] = uint8_t(v);|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_guards.h|std::memcpy(&bits, &v, sizeof(bits));|1|host-buffer|bit-cast memcpy between host locals
+src/doa4_doa2u_stage_restore.h|return static_cast<uint16_t>((uint32_t(base[addr]) << 8) | uint32_t(base[addr + 1u]));|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + addr, 2u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[addr] = static_cast<uint8_t>(v >> 8), base[addr + 1u] = static_cast<uint8_t>(v);|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + edges + i * 12u + 11u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[edges + i * 12u + 11u] = on ? w.orig_mat11[i] : uint8_t(0);|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at, 12u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|std::memcpy(base + at, e.orig_bytes, 12u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stage_restore.h|if (base[at + 11u] == 0u) {|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at + 11u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at + 11u] = e.orig_bytes[7];|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at, 12u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|std::memset(base + at, 0, 12u);|1|announced|DOA2U stage guest memset
+src/doa4_doa2u_stage_restore.h|if (base[edges + i * 12u + 11u] != want) return false;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (std::memcmp(base + at, e.orig_bytes, 11u) != 0) return false;|1|read|compare guest memory bytes
+src/doa4_doa2u_stage_restore.h|if (base[at + 11u] != want11) return false;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (std::memcmp(base + at, kZero, 12u) != 0) return false;|1|read|compare guest memory bytes
+src/doa4_doa2u_stage_restore.h|return base[st + (base[st] == kIdle ? 3u : 2u)] == stage;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (base[st] == kIdle) {|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (base[st + 3u] != id) continue;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + st + 2u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[st + 2u] = kNone;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|if (loading_too && base[st + 2u] == id) return static_cast<int32_t>(s);|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|const uint32_t id = base[st + 2u];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|const uint8_t state = base[st];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + st + 2u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[st + 2u] = kNone;|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|const uint32_t s = base[at.active_slot];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (!valid || s >= kSlots || base[at.slot_stage + s] != stage) return false;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (base[SlotAt(s)] != kIdle || base[SlotAt(s) + 3u] != stage) return false;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|own_env.assign(base + EnvAt(stage), base + EnvAt(stage) + at.env_size);|1|read|copy guest memory into host vector
+src/doa4_doa2u_stage_restore.h|own_world_env.assign(base + WorldEnvAt(stage), base + WorldEnvAt(stage) + at.env_size);|1|read|copy guest memory into host vector
+src/doa4_doa2u_stage_restore.h|own_fog.assign(base + FogAt(stage), base + FogAt(stage) + at.fog_size);|1|read|copy guest memory into host vector
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + EnvAt(stage), own_env.size());|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|std::memcpy(base + EnvAt(stage), own_env.data(), own_env.size());|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + WorldEnvAt(stage), own_world_env.size());|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|std::memcpy(base + WorldEnvAt(stage), own_world_env.data(), own_world_env.size());|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + FogAt(stage), own_fog.size());|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|std::memcpy(base + FogAt(stage), own_fog.data(), own_fog.size());|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stage_restore.h|own_slope[0] = base[at.slope_a];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|own_slope[1] = base[at.slope_b];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_a] = 1u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_b] = 1u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_a] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_b] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|if (base[at.slope_a] != 1u || base[at.slope_b] != 1u) return false;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_a] = own_slope[0];|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.slope_b] = own_slope[1];|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|guards::ReadBe32(base, at.list_row), ReadBe16(base, at.list_entries), base[at.list_shown]};|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.list_shown, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.list_shown] = shown;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + at.list_shown, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[at.list_shown] = own_list.shown;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|const uint8_t priority = base[s.SlotAt(slot) + 1u], id = base[s.SlotAt(slot) + 2u];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|if (base[st] != StageSwap::kIdle) {|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|} else if (base[st + 2u] != StageSwap::kNone) {|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + st + 2u, 1u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[st + 2u] = StageSwap::kNone;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|r.before = base[rule];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + rule, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[rule] = kNoReplay;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|r.during = base[rule];|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|r.changed_by_game = base[rule] != kNoReplay;|1|read|guest memory read
+src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + rule, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stage_restore.h|base[rule] = r.before;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stage_restore.h|r.after = base[rule];|1|read|guest memory read
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(existing_descs[i].data(), src.data() + 12u + ro, 40u);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data(), "XPR2", 4);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data() + new_hdr_end, src.data() + old_data_base, old_data_sz);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(ent, "TX2D", 4);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data() + desc_file_off, desc, 40u);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint16_t>(base + addr);|1|read|guest memory big-endian read
+src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint32_t>(base + addr);|1|read|guest memory big-endian read
+src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint64_t>(base + addr);|1|read|guest memory big-endian read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + addr, 2u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|rex::memory::store_and_swap<uint16_t>(base + addr, v);|1|announced|DOA2U stage StoreBe helper write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + addr, 4u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|rex::memory::store_and_swap<uint32_t>(base + addr, v);|1|announced|DOA2U stage StoreBe helper write
+src/doa4_doa2u_stages.cpp|if (base[kPreviewStageAddr] == g_aqu_stage_id && base[kPreviewReadyAddr] == 1u) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kPreviewStageAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kPreviewStageAddr] = 0xFFu;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot < 2u && base[kStageIdTableAddr + slot] == g_aqu_stage_id) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + addr, 4u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|rex::memory::store_and_swap<float>(base + addr, v);|1|announced|DOA2U stage StoreBe helper write
+src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<float>(base + addr);|1|read|guest memory big-endian read
+src/doa4_doa2u_stages.cpp|std::memcpy(&out, &bits, sizeof(out));|1|host-buffer|bit-cast memcpy between host locals
+src/doa4_doa2u_stages.cpp|std::memcpy(&bits, &f, sizeof(bits));|1|host-buffer|bit-cast memcpy between host locals
+src/doa4_doa2u_stages.cpp|const uint8_t  cmode  = base[rec0 + 0x44u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t  wstun  = base[sblk + 0x92u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t  wca    = base[sblk + 0xA8u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t  wreact = base[sblk + 0xE4u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t  wstart = base[sblk + 0xF0u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t fstate = base[rec0 + 0x37u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|g_gl1_snowman_present = SnowmanOnlineRound(match_id, g_online_round_counter, base[kGameModeAddr]);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|g_gl1_snowman_present = g_snowman_dice.NextRound(base[kGameModeAddr]);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|(base[doa4::unlocked_fps::kPauseFlagAddr] != 0u);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t view_idx = base[kActiveViewIdxAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const bool in_fight = (base[kFightPhaseAddr] != 0u) && !g_in_stage_select;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t fstate = base[rec0 + 0x37u];|2|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t stage_cmode = base[rec0 + 0x44u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t launch_st = base[sblk + 0x168u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const bool over_cliff = (base[fp_sblk + 0xECu] != 0u) || (fpos[p][1] < -0.55f) || (fpos[p][2] > 6.75f);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t cur_es = base[vfrec + 0x50u];  // edgeState (0x83033B94 = kFighterRecBaseAddr + 0x50)|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t cur_st = base[vfrec + 0x33u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t st0 = base[kFighterRecBaseAddr + 0x33u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t st1 = base[kFighterRecBaseAddr + kFighterRecStride + 0x33u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + vfrec + 0x50u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[vfrec + 0x50u] = 1u;  // edgeState = 1 (0x83033B94)|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t pst = base[pfrec + 0x33u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + pfrec + 0x50u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[pfrec + 0x50u] = 1u;  // edgeState = 1|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t cmode = base[rec0 + 0x44u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t wstun = base[sblk + 0x92u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + raw_alloc, 0x410u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + raw_alloc, base + g_swap.own_table - 0x10u, 0x410u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|2|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot < 2u && base[kStageIdTableAddr + slot] == g_aqu_stage_id) {|2|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t view_idx = base[kActiveViewIdxAddr];|2|read|guest memory read
+src/doa4_doa2u_stages.cpp|const bool in_preview = (base[kFightPhaseAddr] == 0u);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (base[kFighterActiveBaseAddr + side * kFighterRecStride + 0x20u] == 0u) continue;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + aqu_env, kStageEnvStride);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + aqu_env, base + saf_env, kStageEnvStride);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + aqu_wenv, kStageEnvStride);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + aqu_wenv, base + saf_wenv, kStageEnvStride);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + aqu_fog, kStageFogStride);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + aqu_fog, base + saf_fog, kStageFogStride);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|3|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot < 2u && base[kStageIdTableAddr + slot] == g_aqu_stage_id) {|3|read|guest memory read
+src/doa4_doa2u_stages.cpp|char c = static_cast<char>(base[name_ptr + k]);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|std::memcpy(ce.orig_bytes, base + e_addr, 12u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|wb.orig_mat11[i] = base[p4 + (e0 + i) * 12u + 11u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|4|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot >= 2u || base[kStageIdTableAddr + slot] != g_aqu_stage_id) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t sid = base[row_addr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|std::memcpy(rand_row, base + row_addr, 16u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|std::memcpy(aqu_thumb, base + row_addr + 4u, 8u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|std::memcpy(saf_thumb, base + row_addr + 4u, 8u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|std::memcpy(pol_thumb, base + row_addr + 4u, 8u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst, 16u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + dst, rand_row, 16u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst, 16u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memset(base + dst, 0, 16u);|1|announced|DOA2U stage guest memset
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 0u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[dst + 0u] = kVirtualStageDoa2uRandom;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 1u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[dst + 1u] = 1u;  // selectable in Tag / Team too|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst, 16u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memset(base + dst, 0, 16u);|2|announced|DOA2U stage guest memset
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 0u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[dst + 0u] = vid;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 1u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[dst + 1u] = 1u;  // selectable in Tag / Team too|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + dst + 4u, saf_thumb, 8u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + dst + 4u, pol_thumb, 8u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + dst + 4u, aqu_thumb, 8u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|if (base[g_swap.our_list + i * 16u] == want_id) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (!found && base[ptr + i * 16u] == initial_stage_id) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t active = base[kPreviewSlotAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (active == 0xFFu) active = base[kCurSlotAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (base[st] == 0xFFu && base[st + 3u] == g_aqu_stage_id && !g_swap.SlotFilesMatch(base, target, g_aqu_stage_id)) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + st + 2u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[st + 2u] = 0xFFu;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t raw = base[kRoomMatchStageAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kRoomMatchStageAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kRoomMatchStageAddr] = static_cast<uint8_t>((raw & 0x80u) | g_aqu_stage_id);|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kRoomMatchStageAddr, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kRoomMatchStageAddr] = saved_raw_stage;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kMatchChosenStageAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kMatchChosenStageAddr] = id;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kNextStageAddr] = id;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kNextStageSecondAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kNextStageSecondAddr] = 0xFFu;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t req = base[kNextStageAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t second = base[kNextStageAddr + 1u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kNextStageAddr] = g_aqu_stage_id;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);|3|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kNextStageAddr] = g_aqu_stage_id;|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t room_stage = base[kRoomMatchStageAddr] & 0x7Fu;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kPreviewSlotWantedAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kPreviewSlotWantedAddr] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kPreviewSlotWantedAddr + 1u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kPreviewSlotWantedAddr + 1u] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kStageSceneActiveAddr, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kStageSceneActiveAddr] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|if (base[kFightPhaseAddr] == 0u || g_in_stage_select) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t view_idx = base[kActiveViewIdxAddr];|3|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (InOnlineRoom() && IsDoa2uMatchStageId(base[kRoomMatchStageAddr] & 0x7Fu)) return true;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[doa4::doa2u_stages::kCurSlotAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot >= 2u || base[doa4::doa2u_stages::kStageIdTableAddr + slot] != doa4::doa2u_stages::g_aqu_stage_id) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t b = base[seg + 0x0Bu];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t started = base[0x83101900u + side * 0x250u + 0xF0u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + 0x83101900u + side * 0x250u + 0x1Du, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[0x83101900u + side * 0x250u + 0x1Du] = 5u;  // nextReactionState = 5 (slope roll-down)|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Eu, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x0Eu] = 0u;  // flip_slot = 0|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Fu, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x0Fu] = 0u;  // kind = 0|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x10u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x10u] = 0u;  // mode = 0|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x11u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x11u] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x12u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x12u] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x13u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x13u] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Eu, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x0Eu] = 0u;  // flip_slot = 0 (stay in AQU slot)|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Fu, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x0Fu] = 0u;  // kind = 0|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x10u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x10u] = 0u;  // mode = 0 (subtract delta from fighters + camera)|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x11u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x11u] = 0u;|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x12u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x12u] = 0u;|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_ptr + 0x13u, 1u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_ptr + 0x13u] = 0u;|2|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t vstate0 = base[vfrec0 + 0x33u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|doa4::doa2u_stages::g_gl1_slope_prev_edge_state = base[vfrec0 + 0x50u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t vi = base[doa4::doa2u_stages::kActiveViewIdxAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|uint8_t vi = base[doa4::doa2u_stages::kActiveViewIdxAddr];|2|read|guest memory read
+src/doa4_doa2u_stages.cpp|doa4::doa2u_stages::g_gl1_slope_prev_edge_state = base[vfrec + 0x50u];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + 0x830CA6B2u, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[0x830CA6B2u] = static_cast<uint8_t>(vside);|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|if (seg == 0u || base[seg + 11u] != 0x21u) continue;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_pos, 24u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + out_pos, base + rec, 24u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_pos + 0x0Cu, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_pos + 0x0Cu] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_pos + 0x0Du, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[out_pos + 0x0Du] = 0u;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|std::memcpy(saved_out, base + out_pos, 24u);|1|read|read guest memory into host buffer
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + out_pos, 24u);|2|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|std::memcpy(base + out_pos, saved_out, 24u);|1|announced|DOA2U stage guest memcpy
+src/doa4_doa2u_stages.cpp|const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t room_stage = InOnlineRoom() ? (base[kRoomMatchStageAddr] & 0x7Fu) : uint8_t(0xFFu);|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (base[kStageIdTableAddr + slot] == room_stage) {|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|DOA4_RB_ANNOUNCE(base + kStageIdTableAddr + slot, 1u);|1|not-a-write|announce of the next line
+src/doa4_doa2u_stages.cpp|base[kStageIdTableAddr + slot] = g_aqu_stage_id;|1|announced|DOA2U stage guest write
+src/doa4_doa2u_stages.cpp|const uint8_t* const a = base + kStageSlotsAddr;|1|read|read-only pointer into guest memory
+src/doa4_doa2u_stages.cpp|header != 0u && IsGuestRwMapped(header + 0x24Fu, 1u) ? unsigned(base[header + 0x24Fu]) : 0xFFu,|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|5|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|6|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot >= 2u || base[kStageIdTableAddr + slot] != g_aqu_stage_id) return false;|1|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t stage = slot < 2u ? base[kStageIdTableAddr + slot] : uint8_t(0xFFu);|1|read|guest memory read
+src/doa4_doa2u_vbuf_ring.h|if (std::memcmp(base + e->src, base + Slot(*e, e->cur), e->size) != 0) Show(base, *e, (e->cur + 1u) % kSlots);|1|read|compare guest memory bytes
+src/doa4_doa2u_vbuf_ring.h|DOA4_RB_ANNOUNCE(base + Slot(e, slot), e.size);|1|not-a-write|announce of the next line
+src/doa4_doa2u_vbuf_ring.h|std::memcpy(base + Slot(e, slot), base + e.src, e.size);|1|announced|DOA2U stage guest memcpy
+src/rollback/rb_driver_glue.cpp|std::memcpy(out + done, src, chunk);|1|read|SaveViewRead (T15): a fiber record's bytes from the save view (SavePtr, one page at a time) into the host block; no guest write
+src/rollback/rb_driver_glue.cpp|std::memcpy(dst, in + done, chunk);|1|control|SaveViewWrite (T15, ledger R215 Q1): LoadFrame's write-back of frame F's fiber records through the save view, after Load(F), the other threads parked; no announce required: the save view is the load's own route (design 6.9; Load writes through it unannounced), and the bytes are F's as copied at F's cut before Boundary(F), so a page F lists already holds them after Load and a page F does not list is not in F's log
+src/rollback/rb_driver_glue.cpp|std::memcpy(ctx, bytes, std::min(n, sizeof(::PPCContext)));|1|host-buffer|WriteCtx (T15): the caller's PPCContext (a host struct, not guest memory) written back from the host block
+src/rollback/rb_driver_glue.cpp|std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));|1|read|CloseSpeculativeAdxf dead guest stack save (read-only)
+src/rollback/rb_driver_glue.cpp|std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));|1|read|CloseSpeculativeAdxf dead guest stack param-save save (read-only)
+src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));|1|not-a-write|announce of the next line
+src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));|1|announced|CloseSpeculativeAdxf dead guest stack restore
+src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));|1|not-a-write|announce of the next line
+src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));|1|announced|CloseSpeculativeAdxf dead guest stack param-save restore
+src/rollback/rb_driver_glue.cpp|const bool fight = rb_needed && (base[kFightState] == 2);|1|read|DriverCut: reads the fight byte 0x830ACF85 (R-12); no write
+src/rollback/rb_driver_glue.cpp|(base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;|1|read|LoadNpFrame pre-load CRI ADXF reader handle
+src/rollback/rb_driver_glue.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);|1|read|LoadNpFrame post-load CRI ADXF reader handle
+src/rollback/rb_driver_glue.cpp|(base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;|2|read|LoadNpFrame/LoadRpoCut CRI ADXF reader handle read
+src/rollback/rb_driver_glue.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);|2|read|LoadNpFrame/LoadRpoCut CRI ADXF reader handle read
+src/rollback/rb_rung2_glue.cpp|std::memcpy(p + off, in + done, chunk);|1|control|rung 2 D3D counter write-back through save view at load (other threads parked)
+src/rollback/rb_rung2_glue.cpp|std::memcpy(rec.data() + done, p + off, chunk);|1|read|rung 2 D3D counter snapshot read
+src/rollback/rb_rung2_glue.cpp|if (p != nullptr) std::memcpy(to.data() + size_t(key - kDataFirstKey) * kPage, p, kPage);|1|host-buffer|KeepBytes: copies guest .data page into host vector
+src/doa4_costume_moves_hooks.cpp|const uint8_t desc_kind = desc_addr != 0u ? *rex::memory::GuestPtr<const uint8_t*>(base, desc_addr) : 0u;|1|read|sub_8233F568 reads loose-part descriptor kind before original runs
+src/doa4_costume_moves_hooks.cpp|const bool tag_mode = base[doa4::acc::kTagFlagAddr] != 0u;|1|read|sub_8233F568 checks Tag mode flag
+src/doa4_costume_moves_hooks.cpp|uint8_t* const part_kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);|1|not-a-write|sub_8233F568 derived pointer; write rowed at *part_kind_ptr = desc_kind;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(part_kind_ptr, 1);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*part_kind_ptr = desc_kind;|1|announced|sub_8233F568 restores spliced DOAX2 loose-part kind in Tag mode: 1 byte
+src/doa4_costume_moves_hooks.cpp|const uint32_t selector = rex::memory::load_and_swap<uint32_t>(base + doa4::acc::kTagPartnerSelectorAddr);|1|read|sub_824227D0 reads Tag partner selector
+src/doa4_costume_moves_hooks.cpp|const uint8_t model_slot = base[partner_rec + doa4::acc::kTagPartnerModelSlotOffset];|1|read|sub_824227D0 reads Tag partner model slot
+src/doa4_costume_moves_hooks.cpp|uint8_t* const flags_ptr = rex::memory::GuestPtr<uint8_t*>(base, flags_addr);|1|not-a-write|sub_824227D0 derived pointer; write rowed at store_and_swap
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(flags_ptr, 2);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|rex::memory::store_and_swap<uint16_t>(flags_ptr, uint16_t(flags & ~doa4::acc::kModelRecordReattachBit));|1|announced|sub_824227D0 clears mid-fight Tag reattach bit for spliced DOAX2 loose parts: 2 bytes
+src/doa4_costume_moves_hooks.cpp|const uint8_t count = std::min<uint8_t>(base[record + doa4::acc::kModelLoosePartCountOffset],|1|read|sub_82337708 reads loose-part count for Tag partner OOB guard
+src/doa4_costume_moves_hooks.cpp|uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);|1|not-a-write|sub_82337708 derived pointer; write rowed at *kind_ptr = 0u;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(kind_ptr, 1);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*kind_ptr = 0u;|1|announced|sub_82337708 masks Tag partner spliced DOAX2 loose-part kind before original call: 1 byte
+src/doa4_costume_moves_hooks.cpp|uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, masked_addrs[i]);|1|not-a-write|sub_82337708 derived pointer; write rowed at *kind_ptr = 1u;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(kind_ptr, 1);|2|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*kind_ptr = 1u;|1|announced|sub_82337708 restores Tag partner spliced DOAX2 loose-part kind after original call: 1 byte
+src/doa4_jukebox_player.cpp|std::memcpy(out_pkt.data() + 4u, trailer_pkt.data() + 4u, full_bytes);|1|host-buffer|RewriteTrailingXma1ContinuationPacket copies continuation bytes into host vector
+src/doa4_jukebox_player.cpp|std::memcpy(xwb_prev_pkt_.data(), pkt_span.data(), kXmaPacketSize);|1|host-buffer|DecodeXwbChunk caches previous XMA1 packet in host array
+src/doa4_motto.cpp|std::fill(out.begin(), out.end(), uint8_t(0));|1|host-buffer|EncodeUtf16BeBuffer zeroes host output buffer
+src/doa4_motto.cpp|std::fill(out.begin(), out.end(), uint8_t(0));|2|host-buffer|EncodeUtf16BeBuffer zeroes host output buffer
+src/doa4_motto_hooks.cpp|uint8_t* const dst = rex::memory::GuestPtr<uint8_t*>(base, ctx.r5.u32);|1|not-a-write|sub_824C9878 derived pointer; write rowed at std::memcpy
+src/doa4_motto_hooks.cpp|DOA4_RB_ANNOUNCE(dst, encoded.size());|1|not-a-write|announce of the next line
+src/doa4_motto_hooks.cpp|std::memcpy(dst, encoded.data(), encoded.size());|1|announced|sub_824C9878 writes custom UTF-16BE motto into guest buffer: 44 bytes
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, saved_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, live_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, 0u);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|std::min<uint8_t>(base[kCommittedTeamCounts], 2u),|1|read|sub_82523120 reads committed team 0 count
+src/doa4_suits_hooks.cpp|std::min<uint8_t>(base[kCommittedTeamCounts + 1u], 2u),|1|read|sub_82523120 reads committed team 1 count
+src/doa4_suits_hooks.cpp|const uint8_t ch = base[kCommittedCharacters + off];|3|read|sub_82523120 reads committed character for random accessory eligibility
+src/doa4_suits_hooks.cpp|const uint8_t cos = base[kCommittedCostumes + off];|3|read|sub_82523120 reads committed costume for random accessory eligibility
+src/doa4_suits_hooks.cpp|const uint16_t base_tpr = uint16_t((uint16_t(base[rec_ea]) << 8) | uint16_t(base[rec_ea + 1u]));|1|read|sub_82523120 reads model TPR file id
+src/doa4_suits_hooks.cpp|const uint16_t base_cat = uint16_t((uint16_t(base[rec_ea + 2u]) << 8) | uint16_t(base[rec_ea + 3u]));|1|read|sub_82523120 reads model CAT file id
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};|13|read|GuestBytes read-only view for select drawer
+src/retail/rpo_live.cpp|std::copy_n(rm->by_character.begin(), n, retail_max.begin());|1|host-buffer|CachedMemberFilterCatalog copies retail_max into host std::array

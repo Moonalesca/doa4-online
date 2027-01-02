@@ -30,6 +30,7 @@
 
 #include "doa4_alpha_colours.h"
 #include "doa4_costume_moves.h"
+#include "doa4_doa2u_stages.h"
 #include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_rung2_glue.h"
 
@@ -138,6 +139,7 @@ class Rung2Hook final : public JudgeHook {
   static bool OpCounters(void* c) {
     ::doa4::alpha_colours::RestoreTrailState(H(c)->alpha_trail_);
     ::doa4::costume_moves::Restore(H(c)->moves_);
+    ::doa4::doa2u_stages::RestoreRollbackHostState(H(c)->doa2u_stage_);
     return ::doa4::np::det::CountersSet(H(c)->counters_.values.data(), ::doa4::np::det::kGlueCounterCount);
   }
   // T19 Step 6a (ledger R430 (2)): the re-run hold, in place of the audio units' and the SDK values' restore.
@@ -190,6 +192,7 @@ class Rung2Hook final : public JudgeHook {
   ::doa4::np::det::GlueCounters counters_;
   ::doa4::alpha_colours::TrailArray alpha_trail_{};
   ::doa4::costume_moves::State moves_{};
+  ::doa4::doa2u_stages::RollbackSnap doa2u_stage_{};
   rewind::UnitsSnap units_;
   rewind::AudioSnap audio_;
   uint32_t device_ = 0;
@@ -475,6 +478,7 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   const bool device_ok = ReadBe32(judge::kD3dDevicePtr, &device_);
   alpha_trail_ = ::doa4::alpha_colours::SnapshotTrailState();
   moves_ = ::doa4::costume_moves::Snapshot();
+  doa2u_stage_ = ::doa4::doa2u_stages::SnapshotRollbackState();
   const bool decl_ok =
       device_ok && rung2::DeviceInRange(device_) && ReadBytes(device_ + rung2::kDeclOffset, decl_, sizeof decl_);
   auto read_fn = [this](uint32_t a, uint8_t* o, uint32_t n) { return ReadBytes(a, o, n); };

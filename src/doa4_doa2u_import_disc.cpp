@@ -125,8 +125,26 @@ bool IsDoa2uCostumeAsset(std::string_view name) {
   return true;
 }
 
+// What the three DOA2U stages are made from, by whole names. The importer keeps the same entries for later
+// (tools/doa2u_importer/stages/kept.py, ENTRIES). A change here needs another kExtractStamp.
+bool IsDoa2uStageAsset(std::string_view name) {
+  static constexpr std::string_view kNames[] = {
+      "stage_GL1.xpr", "sGL1_dat.bin", "stage_BC.xpr", "sBC_dat.bin",   "stage_SEA.xpr", "sSEA_dat.bin", "env_GL.wva",
+      "env_BC.wva",    "env_SEA.wva",  "stage_GL2.xpr", "sGL2_dat.bin", "pdg01.xpr",     "pdg01.cat",
+  };
+  for (std::string_view k : kNames) {
+    if (SameNoCase(name, k)) return true;
+  }
+  return false;
+}
+
+// The stamp's second line: which entries this version's extract keeps. A folder of an older version has none, so it is
+// taken for another image's and made anew.
+constexpr std::string_view kExtractStamp = "extract 2\n";
+
 // Inspect an AFS entry directly inside the XDVDFS image; when it is a real AFS\0 archive with a valid filename table
-// and skipping non-costume entries saves space, build a compact valid AFS\0 plan preserving all original entry indices.
+// and skipping the entries that no import uses saves space, build a compact valid AFS\0 plan preserving all original
+// entry indices.
 std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa2uAfs(xdvdfs::Source& source, const xdvdfs::Entry& afs_entry) {
   if (afs_entry.size < 16) return std::nullopt;
   uint8_t hdr[8];
@@ -165,7 +183,7 @@ std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa2uAfs(xdvdfs::Source& source,
     size_t nlen = 0;
     while (nlen < 32 && raw_name[nlen] != '\0') ++nlen;
     const std::string_view name(raw_name, nlen);
-    if (orig_sz == 0 || !IsDoa2uCostumeAsset(name)) continue;
+    if (orig_sz == 0 || !(IsDoa2uCostumeAsset(name) || IsDoa2uStageAsset(name))) continue;
     if (uint64_t(orig_off) < header_end || uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
     if (cursor > 0xFFFFFFFFull) return std::nullopt;
     WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u, uint32_t(cursor));
@@ -207,7 +225,7 @@ bool RemoveOurs(const fs::path& path, std::error_code* ec) {
   return fs::remove(path, *ec) && !*ec;
 }
 
-DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp_line,
+DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp,
                    const fs::path& target_dir, const std::function<bool()>& cancelled,
                    const std::function<void(uint64_t, uint64_t)>& progress, uint64_t chunk);
 
@@ -221,14 +239,15 @@ DiscResult ExtractDoa2uFiles(const fs::path& image, const fs::path& target_dir, 
   const fs::path absolute = fs::absolute(image, ec);
   const auto ticks = fs::last_write_time(image, ec).time_since_epoch().count();
   const std::string stamp = Utf8(absolute.empty() ? image : absolute) + "\t" + std::to_string(source.size()) + "\t" +
-                            std::to_string(ec ? 0 : static_cast<long long>(ticks)) + "\n";
+                            std::to_string(ec ? 0 : static_cast<long long>(ticks)) + "\n" + std::string(kExtractStamp);
   return Extract(source, Utf8(image), stamp, target_dir, cancelled, progress, chunk);
 }
 
 DiscResult ExtractDoa2uFilesFrom(xdvdfs::Source& source, const std::string& image_name, const fs::path& target_dir,
                                  std::function<bool()> cancelled, std::function<void(uint64_t, uint64_t)> progress,
                                  uint64_t chunk) {
-  const std::string stamp = image_name + "\t" + std::to_string(source.size()) + "\t0\n";
+  const std::string stamp =
+      image_name + "\t" + std::to_string(source.size()) + "\t0\n" + std::string(kExtractStamp);
   return Extract(source, image_name, stamp, target_dir, cancelled, progress, chunk);
 }
 
@@ -310,7 +329,7 @@ std::optional<uint64_t> Doa2uExtractBytes(const fs::path& image) {
 
 namespace {
 
-DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp_line,
+DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp,
                    const fs::path& target_dir, const std::function<bool()>& cancelled,
                    const std::function<void(uint64_t, uint64_t)>& progress, uint64_t chunk) {
   if (chunk == 0) chunk = kDiscChunk;
@@ -326,15 +345,15 @@ DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const 
   }
 
   // The source stamp: files are kept only from this same image. A stamp that is missing or names another image (or
-  // this image changed) removes every name the extract writes, and this image's stamp is written before any copy, so a
-  // retry after a cancel or a failure keeps the files that were finished.
+  // this image changed, or an older version made the folder) removes every name the extract writes, and this image's
+  // stamp is written before any copy, so a retry after a cancel or a failure keeps the files that were finished.
   const fs::path stamp_path = out / "source.txt";
-  const bool same_source = ReadSmall(stamp_path) == stamp_line;
+  const bool same_source = ReadSmall(stamp_path) == stamp;
   if (!same_source) {
     for (const char* name : {"datadvd.afs", "datahdd.afs", "datahdd2.afs", "DOA2.xbe", "default.xbe"}) {
       for (const fs::path& p : {out / name, out / (std::string(name) + ".part")}) {
         if (!RemoveOurs(p, &ec)) {
-          return Result(DiscResult::kNoWriteAccess, Utf8(p) + ": left by another disc image; cannot be removed" +
+          return Result(DiscResult::kNoWriteAccess, Utf8(p) + ": left by an earlier copy; cannot be removed" +
                                                         ErrorText(ec));
         }
       }
@@ -342,7 +361,7 @@ DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const 
     const fs::path temp = out / "source.txt.tmp";
     {
       std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-      file.write(stamp_line.data(), std::streamsize(stamp_line.size()));
+      file.write(stamp.data(), std::streamsize(stamp.size()));
       file.close();
       if (!file) ec = std::make_error_code(std::errc::io_error);
     }

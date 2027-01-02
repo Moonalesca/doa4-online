@@ -46,7 +46,7 @@ RECOMP = re.compile(r"^dead_or_alive_4_recomp\.(0|[1-9][0-9]*)\.cpp$")
 
 # The census of the ReXGlue v0.13.0 base (wt-rbk-rx13). Row names are the ones refusals print.
 EXPECT = {
-    "recomp files": 168,
+    "recomp files": 167,
     "REX_STORE_U8(": 14094, "REX_STORE_U16(": 7682, "REX_STORE_U32(": 115465, "REX_STORE_U64(": 9029,
     "REX_STACK_STORE_U8(": 4995, "REX_STACK_STORE_U16(": 2582, "REX_STACK_STORE_U32(": 121081, "REX_STACK_STORE_U64(": 16006,
     "REX_MM_STORE_U8(": 0, "REX_MM_STORE_U16(": 0, "REX_MM_STORE_U32(": 2, "REX_MM_STORE_U64(": 0,

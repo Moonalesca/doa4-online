@@ -209,6 +209,16 @@ std::string SourceName(const std::filesystem::path& name);
 // retail rows against heads(character), model file sizes, model files as above, package role files by size and SHA-1,
 // identity), "<source>/<label>: <why>". Each file of a source is opened and checked once, before its outfits, and that
 // one held source serves every outfit naming it (a failed file refuses each outfit naming it, with the same reason).
-Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads);
+// Already-verified file source (exact name, size, and SHA-1) from an earlier LoadImport call on doax2_suits,
+// so library::Load reuses the open source without reopening SuitPack or re-decompressing/re-hashing 600+ MiB.
+struct PrecheckedFile {
+  uint64_t size = 0;
+  std::string sha1;
+  std::shared_ptr<const afs::Source> source;
+};
+using PrecheckedMap = std::map<std::string, PrecheckedFile>;
+
+Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads,
+            const PrecheckedMap* prechecked_legacy = nullptr);
 
 }  // namespace doa4::library

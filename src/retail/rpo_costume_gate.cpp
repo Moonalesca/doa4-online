@@ -8,6 +8,8 @@
 #include <random>
 #include <utility>
 
+#include "../doa4_random_costume.h"
+
 namespace doa4::rpo::gate {
 
 namespace {
@@ -18,6 +20,8 @@ RetailMax g_max_storage;
 std::atomic<const RetailMax*> g_max{nullptr};
 RetailSelect g_select_storage;
 std::atomic<const RetailSelect*> g_select{nullptr};
+RetailTagStages g_tag_stages_storage;
+std::atomic<const RetailTagStages*> g_tag_stages{nullptr};
 LoadFacts g_facts_storage;
 std::atomic<const LoadFacts*> g_facts{nullptr};
 
@@ -281,6 +285,36 @@ bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const Re
   return true;
 }
 
+bool ClampCrossplaySnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max) {
+  if (snap.size() != kSnapshotBytes) return false;
+  for (size_t i = 0; i < kProfileChars; ++i) {
+    const uint8_t c = s.profile_char[i];
+    snap[2 + i] = (c == kAlpha152Char) ? uint8_t(0) : ClampCount(c, snap[2 + i], max);
+  }
+  snap[25] = 1;
+  snap[26] = 1;
+  return true;
+}
+
+std::optional<RetailTagStages> CaptureRetailTagStages(uint8_t default_cursor, std::span<const uint8_t> allowed17) {
+  if (allowed17.size() != kTagStageCount) return std::nullopt;
+  RetailTagStages stages;
+  stages.default_cursor = default_cursor;
+  std::copy(allowed17.begin(), allowed17.end(), stages.allowed.begin());
+  return stages;
+}
+
+void SetRetailTagStages(std::optional<RetailTagStages> stages) {
+  if (!stages) {
+    g_tag_stages.store(nullptr, std::memory_order_release);
+    return;
+  }
+  g_tag_stages_storage = *stages;
+  g_tag_stages.store(&g_tag_stages_storage, std::memory_order_release);
+}
+
+const RetailTagStages* CapturedRetailTagStages() { return g_tag_stages.load(std::memory_order_acquire); }
+
 void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
                   bool include_alpha152) {
   for (size_t i = 0; i < row.size(); ++i) {
@@ -388,6 +422,7 @@ int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players
 catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
                                    std::span<const LocalAppliedItem> applied) {
   catalog::Catalog out;
+  out.random_select_accessories = extras.random_select_accessories;
   const uint8_t limit = std::min<uint8_t>(retail_max.count, catalog::kCharCount);
   for (uint8_t c = 0; c < limit; ++c) {
     // 1. Replacing custom entries keep their original retail slot index.
@@ -397,6 +432,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       catalog::CatalogEntry e;
       e.character = c;
       e.kind = catalog::EntryKind::kCustomReplaced;
+      e.category = item.category;
       e.costume_index = uint8_t(item.costume);
       e.first_model = uint8_t(item.model);
       e.underwear = 1;
@@ -439,6 +475,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       catalog::CatalogEntry e;
       e.character = c;
       e.kind = catalog::EntryKind::kCustomAppended;
+      e.category = item.category;
       e.costume_index = uint8_t(next_costume++);
       e.first_model = uint8_t(item.model);
       e.underwear = u;
@@ -472,6 +509,17 @@ FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const cata
     if (c >= max.count || c >= kMaxCharacters) continue;
     const uint8_t count = catalog::TotalCountFor(cat, c, max.by_character[c]);
     if (count == 0) continue;
+    if (cat != nullptr && random_costume::IsDoax2CappedCharacter(c)) {
+      const uint32_t costume = random_costume::PickWeightedIndex(
+          c, count,
+          [cat, c](uint32_t cos) {
+            const catalog::CatalogEntry* e = catalog::FindByCostume(*cat, c, uint8_t(cos));
+            return e != nullptr && e->kind != catalog::EntryKind::kRetailAddition &&
+                   e->category == catalog::EntryCategory::kDoax2;
+          },
+          draw);
+      return {c, costume};
+    }
     return {c, (draw() & 0x7FFFFFFFu) % count};
   }
   return {5, 0};
@@ -638,6 +686,8 @@ void ResetForTest() {
   g_max_storage = RetailMax{};
   g_select.store(nullptr, std::memory_order_release);
   g_select_storage = RetailSelect{};
+  g_tag_stages.store(nullptr, std::memory_order_release);
+  g_tag_stages_storage = RetailTagStages{};
   g_facts.store(nullptr, std::memory_order_release);
   g_facts_storage = LoadFacts{};
   g_in_room.store(false, std::memory_order_release);

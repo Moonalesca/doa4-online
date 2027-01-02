@@ -12,12 +12,14 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "doa4_costumes.h"
 #include "doa4_library_layout.h"
+#include "retail/rpo_catalog.h"
 
 namespace doa4::costume_filter {
 
@@ -27,13 +29,11 @@ inline constexpr size_t kTeamCount = 2;
 inline constexpr size_t kTeamMaxSlots = 15;
 
 // True when the Costume Set Filter (Left/Right set cycling, filtered Up/Down, badge, and scoped RANDOM)
-// may run for `player`. Disabled for ALL slots during DOA ONLINE shared room select (Winner Stays / Tag /
-// Survival): shared select replicates raw controller inputs in lockstep without replicating per-player
-// filter categories, so filtering only the local slot diverges local and Host cursors and causes Host's
-// Packet 23 to load a different costume than the Joiner picked. Offline play and DOA ONLINE Mode 3
-// private select (where each peer sends its chosen model directly in Packet 19) remain enabled.
-inline bool SlotFilterAllowed(int player, bool in_shared_room_select) {
-  return player >= 0 && player < kPlayers && !in_shared_room_select;
+// may run for `player`. Enabled offline, in DOA ONLINE Mode 3 private select, and in DOA ONLINE shared
+// room select (where every peer receives every member's v3 catalog categories and simulates lockstep
+// Left/Right + filtered Up/Down identically on all active slots).
+inline bool SlotFilterAllowed(int player, bool /*in_shared_room_select*/ = false) {
+  return player >= 0 && player < kPlayers;
 }
 
 enum class Category : uint8_t {
@@ -47,7 +47,23 @@ enum class Category : uint8_t {
 
 inline constexpr size_t kCategoryCount = 6;
 
-const char* CategoryLabel(Category category);
+inline constexpr const char* CategoryLabel(Category category) {
+  switch (category) {
+    case Category::kAll:
+      return "ALL";
+    case Category::kDoa4:
+      return "DOA4";
+    case Category::kDoa2u:
+      return "DOA2U";
+    case Category::kDoa3:
+      return "DOA3";
+    case Category::kDoax2:
+      return "DOAX2";
+    case Category::kCustom:
+      return "CUSTOM";
+  }
+  return "ALL";
+}
 
 // Classifies an installed library entry into its costume set category by its source, compared byte for byte:
 // doa2u -> DOA2U; doa3 -> DOA3; doax2_suits (library::IsDoax2SuitsSource) -> DOAX2; everything else -> CUSTOM: the colour
@@ -152,6 +168,10 @@ struct Catalog {
                            std::span<const CommittedEntry> opponent_committed) const;
 };
 
+// Maps between costume_filter::Category and rpo::catalog::EntryCategory for wire v3 catalogs.
+rpo::catalog::EntryCategory ToRpoEntryCategory(Category category);
+Category CategoryFromRpoEntry(rpo::catalog::EntryKind kind, rpo::catalog::EntryCategory category);
+
 // Builds a Catalog from startup Apply results (InstallLobbyCostumes).
 // `max_before[c]` is the retail DOA4 costume count for character c before library rows were applied.
 Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& max_before,
@@ -159,11 +179,24 @@ Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& 
                               std::span<const size_t> applied_rows,
                               std::span<const library::Entry> list);
 
-// Startup catalog registry (written once during InstallLobbyCostumes, read-only afterwards).
+// Builds a Catalog from an RPO v3 catalog (local or remote room member) and startup retail_max.
+// Used inside DOA ONLINE rooms for BOTH local and remote slots so Host and Joiner filter identically.
+Catalog BuildCatalogFromRpo(const rpo::catalog::Catalog* cat, std::span<const uint8_t> retail_max);
+
+// Startup catalog registry (written during InstallLobbyCostumes and rebuilt on Extras toggles).
+// Published as an immutable shared_ptr snapshot so UI-thread rebuilds never race with guest-thread readers.
 void SetCatalog(Catalog catalog);
 void ClearCatalog();
-const Catalog& LiveCatalog();
+std::shared_ptr<const Catalog> LiveCatalogSnapshot();
 bool AnyFilteredCharacters();
+
+// Optional per-slot catalog provider for DOA ONLINE shared room select (mirrors doa2u_select::SetRemoteDimsProvider).
+// Returning a non-null shared_ptr overrides LiveCatalogSnapshot() for that slot (both local and remote in a room).
+using SlotCatalogProvider = std::function<std::shared_ptr<const Catalog>(int player)>;
+void SetSlotCatalogProvider(SlotCatalogProvider provider, std::function<bool()> any_remote);
+void ClearSlotCatalogProvider();
+bool AnyFilteredCharactersOrRemote();
+std::shared_ptr<const Catalog> CatalogForPlayer(int player);
 
 // ---- Per-player active filter state (main/guest thread) ----
 struct PlayerState {

@@ -97,7 +97,7 @@ func (f *fixture) join(m Member, sid [8]byte, want uint8) [16]byte {
 }
 
 func (f *fixture) listed(asker uint32, build string) []Listing {
-	return f.tab.Search(asker, build, 25)
+	return f.tab.Search(asker, build, 25, nil)
 }
 
 func TestSearchListsOnlyForAnotherPlayerOfTheSameBuild(t *testing.T) {
@@ -141,11 +141,11 @@ func TestSearchMaxAndOrder(t *testing.T) {
 	f.create(mem(1, "b"), sidOf(1), 2, 0)
 	f.create(mem(2, "b"), sidOf(2), 2, 0)
 	f.create(mem(3, "b"), sidOf(3), 2, 0)
-	got := f.tab.Search(9, "b", 2)
+	got := f.tab.Search(9, "b", 2, nil)
 	if len(got) != 2 || got[0].Sid != sidOf(1) || got[1].Sid != sidOf(2) {
 		t.Fatalf("Search max 2: %+v, want the first two rooms created, in that order", got)
 	}
-	if n := len(f.tab.Search(9, "b", 0)); n != 0 {
+	if n := len(f.tab.Search(9, "b", 0, nil)); n != 0 {
 		t.Fatalf("Search max 0: %d rooms, want 0", n)
 	}
 }
@@ -154,7 +154,7 @@ func TestSearchMaxAndOrder(t *testing.T) {
 func (f *fixture) wantOrder(what string, asker uint32, max int, want ...byte) {
 	f.t.Helper()
 	var got []byte
-	for _, l := range f.tab.Search(asker, "b", max) {
+	for _, l := range f.tab.Search(asker, "b", max, nil) {
 		got = append(got, l.Sid[0])
 	}
 	if !bytes.Equal(got, want) {
@@ -258,7 +258,7 @@ func TestSearchListsNoFullRoomsForClientsUpTo0445(t *testing.T) {
 			t.Fatalf("Invite: status %d", st)
 		}
 		var got []byte
-		for _, l := range f.tab.Search(9, c.build, 25) {
+		for _, l := range f.tab.Search(9, c.build, 25, nil) {
 			got = append(got, l.Sid[0])
 		}
 		if !bytes.Equal(got, c.want) {
@@ -605,7 +605,7 @@ func TestVerdict(t *testing.T) {
 		if v := f.rec.last(t).Verdict; v != c.want {
 			t.Errorf("%s: snapshot verdict %d, want %d", c.name, v, c.want)
 		}
-		if l := f.tab.Search(3, "b", 25); len(l) != 1 || l[0].Verdict != c.want {
+		if l := f.tab.Search(3, "b", 25, nil); len(l) != 1 || l[0].Verdict != c.want {
 			t.Errorf("%s: full room's entry %+v, want one with verdict %d", c.name, l, c.want)
 		}
 	}
@@ -650,14 +650,14 @@ func TestLimitPerAddress(t *testing.T) {
 func TestDefaultMaxPerAddrIsFour(t *testing.T) {
 	f := newFixture(t, Config{})
 	for n := uint32(1); n <= 4; n++ {
-		if _, st, why := f.tab.CreateWhy(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 || why != "" {
+		if _, st, why := f.tab.CreateWhy(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil, nil); st != 0 || why != "" {
 			t.Fatalf("default: Create %d from one address: status %d cause %q, want 0 and no cause", n, st, why)
 		}
 	}
-	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "same", sidOf(5), 1, 1, nil, nil, nil); st != 2 || why != "per_addr" {
+	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "same", sidOf(5), 1, 1, nil, nil, nil, nil); st != 2 || why != "per_addr" {
 		t.Fatalf("default: fifth Create from one address: status %d cause %q, want 2 and \"per_addr\"", st, why)
 	}
-	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "other", sidOf(5), 1, 1, nil, nil, nil); st != 0 || why != "" {
+	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "other", sidOf(5), 1, 1, nil, nil, nil, nil); st != 0 || why != "" {
 		t.Fatalf("default: Create from another address after the refusal: status %d cause %q, want 0", st, why)
 	}
 }
@@ -865,7 +865,7 @@ func TestNotifyMayCallBackIntoTheTable(t *testing.T) {
 		seen++
 		n := seen
 		mu.Unlock()
-		tab.Search(99, "b", 25)
+		tab.Search(99, "b", 25, nil)
 		tab.SameRoom(s.Token, 1, 2)
 		if n == 2 { // the join: the joiner leaves from inside the callback
 			tab.Leave(2, s.Sid)
@@ -1800,7 +1800,7 @@ func TestCreateWhyMaxPingValidationAndOmitZero(t *testing.T) {
 	for i, tc := range cases {
 		sid := sidOf(byte(i + 1))
 		host := mem(uint32(i+1), "b")
-		_, st, why := f.tab.CreateWhy(host, "a-"+tc.name, sid, 4, 0, nil, mustEncodeRecord(t, tc.rec), []byte("q"))
+		_, st, why := f.tab.CreateWhy(host, "a-"+tc.name, sid, 4, 0, nil, mustEncodeRecord(t, tc.rec), []byte("q"), nil)
 		if st != StatusDone || why != "" {
 			t.Fatalf("%s: CreateWhy = (%d, %q), want (0, \"\")", tc.name, st, why)
 		}
@@ -1825,7 +1825,7 @@ func TestCreateWhyMaxPingValidationAndOmitZero(t *testing.T) {
 		sid := sidOf(byte(50 + i))
 		host := mem(uint32(50+i), "b")
 		_, st, why := f.tab.CreateWhy(host, "bad-"+string(rune('a'+i)), sid, 4, 0, nil,
-			mustEncodeRecord(t, map[string]string{"rpo_max_ping": bad}), nil)
+			mustEncodeRecord(t, map[string]string{"rpo_max_ping": bad}), nil, nil)
 		if st != StatusRefused || why != CauseMaxPing {
 			t.Fatalf("bad %q: CreateWhy = (%d, %q), want (%d, %q)", bad, st, why, StatusRefused, CauseMaxPing)
 		}
@@ -1839,7 +1839,7 @@ func TestClaimWhyPreservesMaxPingAndProbeTargetFollowsNewHost(t *testing.T) {
 	h2 := mem(2, "b")
 
 	// Create with max ping 100.
-	origTok, st, why := f.tab.CreateWhy(h1, "a1", s, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "100", "map": "1"}), []byte("q1"))
+	origTok, st, why := f.tab.CreateWhy(h1, "a1", s, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "100", "map": "1"}), []byte("q1"), nil)
 	if st != StatusDone || why != "" {
 		t.Fatalf("CreateWhy: (%d, %q)", st, why)
 	}
@@ -1886,7 +1886,7 @@ func TestClaimWhyPreservesMaxPingAndProbeTargetFollowsNewHost(t *testing.T) {
 	}
 	// Need a third member to keep room alive during second migration.
 	s2 := sidOf(8)
-	f.tab.CreateWhy(mem(10, "b"), "a10", s2, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil)
+	f.tab.CreateWhy(mem(10, "b"), "a10", s2, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil, nil)
 	f.join(mem(11, "b"), s2, StatusDone)
 	f.tab.Delete(10, s2)
 	if _, st, why := f.tab.ClaimWhy(mem(11, "b"), "a11", s2, 4, 0, nil, nil); st != StatusDone || why != "" {
@@ -1899,7 +1899,7 @@ func TestClaimWhyPreservesMaxPingAndProbeTargetFollowsNewHost(t *testing.T) {
 
 	// Claiming a maxPingMs=0 room strips any spoofed rpo_max_ping in RoomClaim.Record.
 	s3 := sidOf(9)
-	f.tab.CreateWhy(mem(20, "b"), "a20", s3, 4, 0, nil, mustEncodeRecord(t, map[string]string{"mode": "free"}), nil)
+	f.tab.CreateWhy(mem(20, "b"), "a20", s3, 4, 0, nil, mustEncodeRecord(t, map[string]string{"mode": "free"}), nil, nil)
 	f.join(mem(21, "b"), s3, StatusDone)
 	f.tab.Delete(20, s3)
 	if _, st, why := f.tab.ClaimWhy(mem(21, "b"), "a21", s3, 4, 0, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "200"}), nil); st != StatusDone || why != "" {
@@ -1915,7 +1915,7 @@ func TestProbeTargetInviteBypassAndJoinBypass(t *testing.T) {
 	f := newFixture(t, Config{Cap: 4})
 	s := sidOf(12)
 	h := mem(1, "b")
-	f.tab.CreateWhy(h, "a1", s, 2, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "150"}), nil)
+	f.tab.CreateWhy(h, "a1", s, 2, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "150"}), nil, nil)
 
 	// Uninvited player requires probe.
 	maxPing, hostNum, bypass, pst := f.tab.ProbeTarget(s, 2)
@@ -1998,7 +1998,7 @@ func TestClampSlotsKeepsAPublicSlot(t *testing.T) {
 func TestJoinWithToken(t *testing.T) {
 	f := newFixture(t, Config{Cap: 4})
 	s := sidOf(20)
-	tok, st, _ := f.tab.CreateWhy(mem(1, "b"), "a1", s, 1, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil)
+	tok, st, _ := f.tab.CreateWhy(mem(1, "b"), "a1", s, 1, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil, nil)
 	if st != StatusDone {
 		t.Fatalf("CreateWhy: %d", st)
 	}
@@ -2079,7 +2079,7 @@ func TestCreateWhyAlpha152ValidationAndCanonicalization(t *testing.T) {
 	for i, tc := range cases {
 		sid := sidOf(byte(i + 1))
 		host := mem(uint32(i+1), "b")
-		_, st, why := f.tab.CreateWhy(host, "a-"+tc.name, sid, 4, 0, nil, mustEncodeRecord(t, tc.rec), []byte("q"))
+		_, st, why := f.tab.CreateWhy(host, "a-"+tc.name, sid, 4, 0, nil, mustEncodeRecord(t, tc.rec), []byte("q"), nil)
 		if st != StatusDone || why != "" {
 			t.Fatalf("%s: CreateWhy = (%d, %q), want (0, \"\")", tc.name, st, why)
 		}
@@ -2108,7 +2108,7 @@ func TestCreateWhyAlpha152ValidationAndCanonicalization(t *testing.T) {
 		sid := sidOf(byte(50 + i))
 		host := mem(uint32(50+i), "b")
 		_, st, why := f.tab.CreateWhy(host, "bad-"+string(rune('a'+i)), sid, 4, 0, nil,
-			mustEncodeRecord(t, map[string]string{"rpo_alpha152": bad}), nil)
+			mustEncodeRecord(t, map[string]string{"rpo_alpha152": bad}), nil, nil)
 		if st != StatusRefused || why != CauseAlpha152 {
 			t.Fatalf("bad %q: CreateWhy = (%d, %q), want (%d, %q)", bad, st, why, StatusRefused, CauseAlpha152)
 		}
@@ -2122,7 +2122,7 @@ func TestClaimWhyPreservesAlpha152(t *testing.T) {
 	h2 := mem(2, "b")
 
 	origTok, st, why := f.tab.CreateWhy(h1, "a1", s, 4, 0, nil,
-		mustEncodeRecord(t, map[string]string{"rpo_alpha152": "1", "rpo_max_ping": "100", "map": "1"}), []byte("q1"))
+		mustEncodeRecord(t, map[string]string{"rpo_alpha152": "1", "rpo_max_ping": "100", "map": "1"}), []byte("q1"), nil)
 	if st != StatusDone || why != "" {
 		t.Fatalf("CreateWhy: (%d, %q)", st, why)
 	}
@@ -2152,7 +2152,7 @@ func TestClaimWhyPreservesAlpha152(t *testing.T) {
 
 	// Empty record on ClaimWhy still injects rpo_alpha152="1".
 	s2 := sidOf(41)
-	f.tab.CreateWhy(mem(10, "b"), "a10", s2, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_alpha152": "1"}), nil)
+	f.tab.CreateWhy(mem(10, "b"), "a10", s2, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_alpha152": "1"}), nil, nil)
 	f.join(mem(11, "b"), s2, StatusDone)
 	f.tab.Delete(10, s2)
 	if _, st, why := f.tab.ClaimWhy(mem(11, "b"), "a11", s2, 4, 0, nil, nil); st != StatusDone || why != "" {
@@ -2165,7 +2165,7 @@ func TestClaimWhyPreservesAlpha152(t *testing.T) {
 
 	// Non-Alpha room strips spoofed rpo_alpha152="1" on ClaimWhy.
 	s3 := sidOf(42)
-	f.tab.CreateWhy(mem(20, "b"), "a20", s3, 4, 0, nil, mustEncodeRecord(t, map[string]string{"mode": "free"}), nil)
+	f.tab.CreateWhy(mem(20, "b"), "a20", s3, 4, 0, nil, mustEncodeRecord(t, map[string]string{"mode": "free"}), nil, nil)
 	f.join(mem(21, "b"), s3, StatusDone)
 	f.tab.Delete(20, s3)
 	if _, st, why := f.tab.ClaimWhy(mem(21, "b"), "a21", s3, 4, 0, mustEncodeRecord(t, map[string]string{"rpo_alpha152": "1"}), nil); st != StatusDone || why != "" {
@@ -2188,7 +2188,7 @@ func TestSearchOrdersNonAlphaAheadOfAlpha152(t *testing.T) {
 		if alpha {
 			rec["rpo_alpha152"] = "1"
 		}
-		if _, st, why := f.tab.CreateWhy(mem(uint32(id), build), "a-"+string(rune('0'+id)), sidOf(id), pub, 0, nil, mustEncodeRecord(t, rec), nil); st != StatusDone {
+		if _, st, why := f.tab.CreateWhy(mem(uint32(id), build), "a-"+string(rune('0'+id)), sidOf(id), pub, 0, nil, mustEncodeRecord(t, rec), nil, nil); st != StatusDone {
 			t.Fatalf("CreateWhy %d: (%d, %q)", id, st, why)
 		}
 	}
@@ -2215,7 +2215,7 @@ func TestSearchOrdersNonAlphaAheadOfAlpha152(t *testing.T) {
 		if alpha {
 			rec["rpo_alpha152"] = "1"
 		}
-		if _, st, why := g.tab.CreateWhy(mem(uint32(id), "0.4.45"), "o-"+string(rune('0'+id)), sidOf(id), pub, 0, nil, mustEncodeRecord(t, rec), nil); st != StatusDone {
+		if _, st, why := g.tab.CreateWhy(mem(uint32(id), "0.4.45"), "o-"+string(rune('0'+id)), sidOf(id), pub, 0, nil, mustEncodeRecord(t, rec), nil, nil); st != StatusDone {
 			t.Fatalf("CreateWhy old %d: (%d, %q)", id, st, why)
 		}
 	}
@@ -2226,10 +2226,328 @@ func TestSearchOrdersNonAlphaAheadOfAlpha152(t *testing.T) {
 	mkOld(5, 3, true)
 	mkOld(6, 3, false)
 	var got []byte
-	for _, l := range g.tab.Search(99, "0.4.45", 25) {
+	for _, l := range g.tab.Search(99, "0.4.45", 25, nil) {
 		got = append(got, l.Sid[0])
 	}
 	if !bytes.Equal(got, []byte{3, 6, 1, 5}) {
 		t.Fatalf("0.4.45 Search order = %v, want [3 6 1 5]", got)
 	}
+}
+
+func makeTestStage(name string, ver uint32, fpByte byte) wire.StageEntry {
+	var fp [32]byte
+	for i := range fp {
+		fp[i] = fpByte + byte(i)
+	}
+	return wire.StageEntry{Name: name, StagesVersion: ver, Fingerprint: fp}
+}
+
+func TestHasMatchingStagesAndIntersectStages(t *testing.T) {
+	stA := makeTestStage("aquarium", 1, 0x10)
+	stAPrime := makeTestStage("aquarium", 2, 0x90)
+	stB := makeTestStage("frozen_peaks", 1, 0x20)
+	stC := makeTestStage("new_zack_island", 1, 0x30)
+	stD := makeTestStage("stage_d", 1, 0x40)
+
+	// Empty required matches anyone, including empty.
+	if !HasMatchingStages(nil, nil) || !HasMatchingStages([]wire.StageEntry{stA}, nil) {
+		t.Fatalf("empty required must match any player stages")
+	}
+	// Exact match and superset match.
+	if !HasMatchingStages([]wire.StageEntry{stA, stB, stC}, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("exact match failed")
+	}
+	if !HasMatchingStages([]wire.StageEntry{stA, stB, stC, stD}, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("superset match failed")
+	}
+	// Missing stage fails.
+	if HasMatchingStages([]wire.StageEntry{stA, stB}, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("partial list must not match")
+	}
+	// Mismatched fingerprint fails.
+	if HasMatchingStages([]wire.StageEntry{stAPrime, stB, stC}, []wire.StageEntry{stA, stB, stC}) {
+		t.Fatalf("mismatched fingerprint must not match")
+	}
+	// Empty player fails non-empty required.
+	if HasMatchingStages(nil, []wire.StageEntry{stA}) {
+		t.Fatalf("empty player must not match non-empty required")
+	}
+
+	// IntersectStages across 0, 1, 2, 3 peers.
+	if got := IntersectStages(nil); got != nil {
+		t.Fatalf("IntersectStages(nil) = %+v, want nil", got)
+	}
+	if got := IntersectStages([][]wire.StageEntry{{stA, stB}, nil}); got != nil {
+		t.Fatalf("IntersectStages with empty peer = %+v, want nil", got)
+	}
+	if got := IntersectStages([][]wire.StageEntry{{stA, stB, stC}, {stC, stB, stD}, {stB, stC}}); len(got) != 2 || got[0].Name != stB.Name || got[1].Name != stC.Name {
+		t.Fatalf("IntersectStages 3 peers = %+v, want [frozen_peaks, new_zack_island]", got)
+	}
+	if got := IntersectStages([][]wire.StageEntry{{stA, stB}, {stAPrime, stB}}); len(got) != 1 || got[0].Name != stB.Name {
+		t.Fatalf("IntersectStages fingerprint mismatch = %+v, want [frozen_peaks]", got)
+	}
+	if got := IntersectStages([][]wire.StageEntry{{stA}, {stAPrime}}); got != nil {
+		t.Fatalf("IntersectStages disjoint = %+v, want nil", got)
+	}
+}
+
+func TestCreateWhyDoa2uStagesValidationAndClaimPreservation(t *testing.T) {
+	stA := makeTestStage("aquarium", 1, 0x10)
+	stAPrime := makeTestStage("aquarium", 1, 0x99)
+	stB := makeTestStage("frozen_peaks", 1, 0x20)
+	stC := makeTestStage("new_zack_island", 1, 0x30)
+
+	f := newFixture(t, Config{Cap: 6, MaxRooms: 16, MaxPerAddr: 16})
+
+	// rpo_doa2u_stages="1" refused without host stages.
+	if _, st, why := f.tab.CreateWhy(mem(1, "b"), "a1", sidOf(1), 4, 0, nil,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "1"}), nil, nil); st != StatusRefused || why != CauseDoa2uStages {
+		t.Fatalf("required without stages: (%d, %q), want (%d, %q)", st, why, StatusRefused, CauseDoa2uStages)
+	}
+	// Invalid rpo_doa2u_stages values refused.
+	for i, bad := range []string{"2", "true", "01", "", " 1", "1 ", "-1"} {
+		if _, st, why := f.tab.CreateWhy(mem(uint32(10+i), "b"), "bad-"+string(rune('a'+i)), sidOf(byte(10+i)), 4, 0, nil,
+			mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": bad}), nil, []wire.StageEntry{stA}); st != StatusRefused || why != CauseDoa2uStages {
+			t.Fatalf("bad %q: (%d, %q), want (%d, %q)", bad, st, why, StatusRefused, CauseDoa2uStages)
+		}
+	}
+	// "0" is canonicalized out and client-supplied rpo_doa2u_compat is stripped.
+	sOpt := sidOf(20)
+	if _, st, why := f.tab.CreateWhy(mem(20, "b"), "a20", sOpt, 4, 0, nil,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "0", "rpo_doa2u_compat": "0", "mode": "free"}), nil, []wire.StageEntry{stA, stB}); st != StatusDone || why != "" {
+		t.Fatalf("optional create: (%d, %q)", st, why)
+	}
+	if f.tab.IsDoa2uStagesRequired(sOpt) {
+		t.Fatalf("optional room reported IsDoa2uStagesRequired=true")
+	}
+	lrOpt := f.tab.Lookup(99, "b", sOpt, false)
+	decOpt := mustDecodeRecord(t, lrOpt.Listing.Record)
+	if _, has := decOpt["rpo_doa2u_stages"]; has {
+		t.Fatalf("optional room kept rpo_doa2u_stages: %v", decOpt)
+	}
+	if _, has := decOpt["rpo_doa2u_compat"]; has {
+		t.Fatalf("optional room kept spoofed rpo_doa2u_compat: %v", decOpt)
+	}
+
+	// Required room created with {A,B} strips spoofed rpo_doa2u_compat, sets rpo_doa2u_stages="1",
+	// and preserves both across host migration (ClaimWhy) even when claimer sends empty or spoofed record.
+	sReq := sidOf(21)
+	host := mem(21, "b")
+	host.Stages = []wire.StageEntry{stA, stB}
+	if _, st, why := f.tab.CreateWhy(host, "a21", sReq, 4, 0, nil,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "1", "rpo_doa2u_compat": "0", "map": "1"}), nil, host.Stages); st != StatusDone || why != "" {
+		t.Fatalf("required create: (%d, %q)", st, why)
+	}
+	if !f.tab.IsDoa2uStagesRequired(sReq) {
+		t.Fatalf("required room reported IsDoa2uStagesRequired=false")
+	}
+	jCompat := mem(22, "b")
+	jCompat.Stages = []wire.StageEntry{stA, stB, stC}
+	f.join(jCompat, sReq, StatusDone)
+	if st, _, _ := f.tab.Delete(host.Number, sReq); st != StatusDone {
+		t.Fatalf("Delete host: %d", st)
+	}
+	if !f.tab.IsDoa2uStagesRequired(sReq) {
+		t.Fatalf("IsDoa2uStagesRequired while hostAbsent = false, want true")
+	}
+	if _, st, why := f.tab.ClaimWhy(jCompat, "a22", sReq, 4, 0,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "0", "rpo_doa2u_compat": "0", "map": "2"}), nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy required: (%d, %q)", st, why)
+	}
+	if !f.tab.IsDoa2uStagesRequired(sReq) {
+		t.Fatalf("IsDoa2uStagesRequired after ClaimWhy = false, want true")
+	}
+	reqs := f.tab.JoinStageRequirements(sReq)
+	if len(reqs) != 2 || reqs[0] != stA || reqs[1] != stB {
+		t.Fatalf("JoinStageRequirements after ClaimWhy = %+v, want [A, B]", reqs)
+	}
+	// Compatible searcher omits rpo_doa2u_compat; incompatible searcher gets rpo_doa2u_compat="0".
+	compatList := f.tab.Search(99, "b", 25, []wire.StageEntry{stA, stB, stC})
+	incompatList := f.tab.Search(99, "b", 25, []wire.StageEntry{stAPrime, stB})
+	findSid := func(ls []Listing, sid [8]byte) map[string]string {
+		for _, l := range ls {
+			if l.Sid == sid {
+				return mustDecodeRecord(t, l.Record)
+			}
+		}
+		t.Fatalf("sid %x not found in Search", sid)
+		return nil
+	}
+	reqCompatDec := findSid(compatList, sReq)
+	if reqCompatDec["rpo_doa2u_stages"] != "1" || reqCompatDec["map"] != "2" {
+		t.Fatalf("compat Search required record = %v", reqCompatDec)
+	}
+	if _, has := reqCompatDec["rpo_doa2u_compat"]; has {
+		t.Fatalf("compat Search unexpectedly set rpo_doa2u_compat: %v", reqCompatDec)
+	}
+	reqIncompatDec := findSid(incompatList, sReq)
+	if reqIncompatDec["rpo_doa2u_stages"] != "1" || reqIncompatDec["rpo_doa2u_compat"] != "0" {
+		t.Fatalf("incompat Search required record = %v, want rpo_doa2u_compat=0", reqIncompatDec)
+	}
+
+	// ClaimWhy on optional room strips spoofed rpo_doa2u_stages and rpo_doa2u_compat.
+	jOpt := mem(23, "b")
+	f.join(jOpt, sOpt, StatusDone)
+	f.tab.Delete(20, sOpt)
+	if _, st, why := f.tab.ClaimWhy(jOpt, "a23", sOpt, 4, 0,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "1", "rpo_doa2u_compat": "0"}), nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy optional: (%d, %q)", st, why)
+	}
+	if f.tab.IsDoa2uStagesRequired(sOpt) {
+		t.Fatalf("optional room gained IsDoa2uStagesRequired after ClaimWhy")
+	}
+	optDec := findSid(incompatList, sOpt)
+	if _, has := optDec["rpo_doa2u_stages"]; has {
+		t.Fatalf("optional room gained rpo_doa2u_stages after ClaimWhy: %v", optDec)
+	}
+	if _, has := optDec["rpo_doa2u_compat"]; has {
+		t.Fatalf("optional room gained rpo_doa2u_compat after ClaimWhy: %v", optDec)
+	}
+
+	// Optional room active-bout lock via StartWithStages / End also annotates rpo_doa2u_compat="0".
+	if st := f.tab.StartWithStages(jOpt.Number, sOpt, [][]wire.StageEntry{{stA, stB}, {stA, stB, stC}}); st != StatusDone {
+		t.Fatalf("StartWithStages: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); len(got) != 2 || got[0] != stA || got[1] != stB {
+		t.Fatalf("optional JoinStageRequirements during bout = %+v, want [A, B]", got)
+	}
+	if got := findSid(f.tab.Search(99, "b", 25, []wire.StageEntry{stA}), sOpt); got["rpo_doa2u_compat"] != "0" {
+		t.Fatalf("optional mid-bout incompat Search = %v, want rpo_doa2u_compat=0", got)
+	}
+	if got := findSid(f.tab.Search(99, "b", 25, []wire.StageEntry{stA, stB}), sOpt); got["rpo_doa2u_compat"] != "" {
+		t.Fatalf("optional mid-bout compat Search = %v, want omitted", got)
+	}
+	if st := f.tab.End(jOpt.Number, sOpt); st != StatusDone {
+		t.Fatalf("End: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); got != nil {
+		t.Fatalf("optional JoinStageRequirements after End = %+v, want nil", got)
+	}
+
+	// LookupWithStages refuses incompatible viewer with StatusDoa2uStagesRequired (even with invite / inviteOnly).
+	f.tab.Invite(jCompat.Number, "p22", 50, sReq)
+	if lr := f.tab.LookupWithStages(50, "b", sReq, true, []wire.StageEntry{stA}); lr.Status != StatusDoa2uStagesRequired || lr.Listing.HostNumber != 0 {
+		t.Fatalf("LookupWithStages incompatible invited = %+v, want StatusDoa2uStagesRequired", lr)
+	}
+
+	// Search sorting: normal rooms (!alpha152 && !doa2uStagesRequired) ahead of special-rule rooms, oldest first within each group.
+	g := newFixture(t, Config{Cap: 6, MaxRooms: 16, MaxPerAddr: 16})
+	mk := func(id byte, alpha, req bool) {
+		rec := map[string]string{"mode": "ranked"}
+		var hs []wire.StageEntry
+		if alpha {
+			rec["rpo_alpha152"] = "1"
+		}
+		if req {
+			rec["rpo_doa2u_stages"] = "1"
+			hs = []wire.StageEntry{stA}
+		}
+		if _, st, why := g.tab.CreateWhy(mem(uint32(id), "b"), "g-"+string(rune('0'+id)), sidOf(id), 3, 0, nil, mustEncodeRecord(t, rec), nil, hs); st != StatusDone {
+			t.Fatalf("CreateWhy g %d: (%d, %q)", id, st, why)
+		}
+	}
+	mk(1, false, true)  // special (DOA2U) #1
+	mk(2, true, false)  // special (Alpha) #2
+	mk(3, false, false) // normal #1
+	mk(4, true, true)   // special (both) #3
+	mk(5, false, false) // normal #2
+	g.wantOrder("normal ahead of alpha/doa2u", 99, 25, 3, 5, 1, 2, 4)
+}
+
+func TestEvictHostAndClaimWhyClearActiveSharedStages(t *testing.T) {
+	stA := makeTestStage("aquarium", 1, 0x10)
+	stB := makeTestStage("frozen_peaks", 1, 0x20)
+
+	f := newFixture(t, Config{Cap: 4, Expiry: 10 * time.Second})
+
+	// 1. Optional room locked mid-bout: host departs (Delete -> evictHost), guest claims via ClaimWhy.
+	sOpt := sidOf(60)
+	h1 := mem(1, "b")
+	h1.Stages = []wire.StageEntry{stA, stB}
+	g1 := mem(2, "b")
+	g1.Stages = []wire.StageEntry{stA, stB}
+	if _, st, why := f.tab.CreateWhy(h1, "a1", sOpt, 4, 0, nil, nil, nil, h1.Stages); st != StatusDone || why != "" {
+		t.Fatalf("optional CreateWhy: (%d, %q)", st, why)
+	}
+	f.join(g1, sOpt, StatusDone)
+	if st := f.tab.StartWithStages(h1.Number, sOpt, [][]wire.StageEntry{h1.Stages, g1.Stages}); st != StatusDone {
+		t.Fatalf("StartWithStages: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); len(got) != 2 || got[0] != stA || got[1] != stB {
+		t.Fatalf("JoinStageRequirements pre-evict = %+v, want [A, B]", got)
+	}
+	nonImp := mem(3, "b")
+	f.join(nonImp, sOpt, StatusDoa2uStagesRequired)
+
+	if st, _, _ := f.tab.Delete(h1.Number, sOpt); st != StatusDone {
+		t.Fatalf("Delete host: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); got != nil {
+		t.Fatalf("JoinStageRequirements while hostAbsent = %+v, want nil", got)
+	}
+	if _, st, why := f.tab.ClaimWhy(g1, "a2", sOpt, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy optional: (%d, %q)", st, why)
+	}
+	if info, ok := f.tab.PlayerRoom(g1.Number); !ok || !info.Started {
+		t.Fatalf("ClaimWhy altered Started: (%+v, %v), want Started=true", info, ok)
+	}
+	if got := f.tab.ActiveSharedStages(sOpt); got != nil {
+		t.Fatalf("ActiveSharedStages post-ClaimWhy = %+v, want nil", got)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); got != nil {
+		t.Fatalf("JoinStageRequirements post-ClaimWhy = %+v, want nil", got)
+	}
+	f.join(nonImp, sOpt, StatusDone)
+
+	// 2. Host expiry eviction also clears optional activeSharedStages.
+	g := newFixture(t, Config{Cap: 4, Expiry: 10 * time.Second})
+	sExp := sidOf(61)
+	h2 := mem(10, "b")
+	h2.Stages = []wire.StageEntry{stA}
+	g2 := mem(11, "b")
+	g2.Stages = []wire.StageEntry{stA}
+	if _, st, why := g.tab.CreateWhy(h2, "a10", sExp, 4, 0, nil, nil, nil, h2.Stages); st != StatusDone || why != "" {
+		t.Fatalf("expiry optional CreateWhy: (%d, %q)", st, why)
+	}
+	g.join(g2, sExp, StatusDone)
+	if st := g.tab.StartWithStages(h2.Number, sExp, [][]wire.StageEntry{h2.Stages, g2.Stages}); st != StatusDone {
+		t.Fatalf("expiry StartWithStages: %d", st)
+	}
+	g.clk.advance(10 * time.Second)
+	res := g.tab.Expire()
+	if len(res.EvictedHosts) != 1 || res.EvictedHosts[0].Sid != sExp {
+		t.Fatalf("Expire evicted = %+v, want host of sExp", res.EvictedHosts)
+	}
+	if _, st, why := g.tab.ClaimWhy(g2, "a11", sExp, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy after expiry: (%d, %q)", st, why)
+	}
+	if got := g.tab.JoinStageRequirements(sExp); got != nil {
+		t.Fatalf("JoinStageRequirements after expiry ClaimWhy = %+v, want nil", got)
+	}
+	g.join(mem(12, "b"), sExp, StatusDone)
+
+	// 3. Required room still preserves requiredStages across evictHost + ClaimWhy.
+	sReq := sidOf(62)
+	h3 := mem(20, "b")
+	h3.Stages = []wire.StageEntry{stA, stB}
+	g3 := mem(21, "b")
+	g3.Stages = []wire.StageEntry{stA, stB}
+	if _, st, why := f.tab.CreateWhy(h3, "a20", sReq, 4, 0, nil,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "1"}), nil, h3.Stages); st != StatusDone || why != "" {
+		t.Fatalf("required CreateWhy: (%d, %q)", st, why)
+	}
+	f.join(g3, sReq, StatusDone)
+	if st := f.tab.StartWithStages(h3.Number, sReq, [][]wire.StageEntry{h3.Stages, g3.Stages}); st != StatusDone {
+		t.Fatalf("required StartWithStages: %d", st)
+	}
+	if st, _, _ := f.tab.Delete(h3.Number, sReq); st != StatusDone {
+		t.Fatalf("Delete required host: %d", st)
+	}
+	if _, st, why := f.tab.ClaimWhy(g3, "a21", sReq, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy required: (%d, %q)", st, why)
+	}
+	if got := f.tab.JoinStageRequirements(sReq); !f.tab.IsDoa2uStagesRequired(sReq) || len(got) != 2 || got[0] != stA || got[1] != stB {
+		t.Fatalf("required room lost requirements across ClaimWhy: req=%v stages=%+v", f.tab.IsDoa2uStagesRequired(sReq), got)
+	}
+	f.join(mem(22, "b"), sReq, StatusDoa2uStagesRequired)
 }

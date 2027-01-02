@@ -33,6 +33,7 @@
 #include "doa4_achievements.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa3_import_flow.h"
 #include "doa4_frame_data.h"
 #include "doa4_extras.h"
@@ -41,6 +42,8 @@
 #include "doa4_friends_view.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
+#include "doa4_jukebox_import.h"
+#include "doa4_storage_compact.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
 #include "doa4_pad_calibration_ui.h"
@@ -72,13 +75,21 @@ inline constexpr bool kExclusiveFullscreenSupported = false;
 struct MenuHost {
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
+  // Graphics renderer (gpu_driver / gpu.driver): read once at start, saved for next start.
+  std::string running_renderer = "doa4_native";
+  std::string* saved_renderer = nullptr;
+  std::string software_renderer_warning;  // non-empty when running on a CPU software renderer (e.g. llvmpipe)
   int running_scale = 1;              // resolution_scale the game started with
   // resolution_scale saved for the next start; owned by the app so it survives
   // the menu being closed and reopened. Changed only after a successful save.
   int* saved_scale = nullptr;
+  // Native renderer internal render scale percentage (doa4_native_scale_pct; 0 = follow resolution_scale).
+  int32_t running_native_scale_pct = 0;
+  int32_t* saved_native_scale_pct = nullptr;
   // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked): read once at start, saved for next start.
   int running_frame_rate = 60;
   int* saved_frame_rate = nullptr;
+  bool native_renderer = false;
   // force_1x_msaa (draw guest 2x MSAA targets as 1x): read once at start, saved for next start.
   bool running_force_1x_msaa = false;
   bool* saved_force_1x_msaa = nullptr;
@@ -102,6 +113,10 @@ struct MenuHost {
   // Switches the running game's anti-aliasing to graphics::kAntiAliasing[index]
   // (the SDK reads swap_post_effect only at start).
   std::function<void(int index)> set_post_effect;
+  // Live-toggles Xbox 360 DC_LUT display gamma on the native renderer.
+  std::function<void(bool on)> set_xbox_gamma;
+  // Live-switches unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked) on the native renderer.
+  std::function<void(int fps)> set_native_frame_rate;
   // Hotkeys Task 4 (spec Part 2 P2.C1): the app's one screen-mode change (the window calls, deferred, and the fullscreen,
   // fullscreen_exclusive and doa4_fullscreen_last saves), called by the display radios with the clicked mode; the
   // fullscreen hotkey calls the same function. Returns the first failed save's text, "" on success.
@@ -132,6 +147,8 @@ struct MenuHost {
   // to rebuild and republish the local costume catalog.
   std::function<bool()> rpo_in_room;
   std::function<void()> on_extra_costume_toggled;
+  std::function<void()> on_random_select_accessories_toggled;
+  std::function<void(bool)> on_streamer_mode_toggled;
   tweaks::ProtectFn protect;
   // DOAX2 swimsuits: the import's one-line status, and each suit not loaded with why.
   std::string suits_summary;
@@ -152,13 +169,17 @@ struct MenuHost {
   // suits_import is (the app shuts it down after this menu). Null: no DOA2U section.
   doa2u_import::Flow* doa2u_import = nullptr;
   bool doa2u_lobby = false;  // a lobby process (the app's Doa2uLobby): the section's Start is made only there (M6)
-  // Answered by the app when asked: the folders Flow::Start takes, and the two notes, computed once after the swap at start
-  // (why the finished import could not be put in place; the older-importer note, doa2u_import::ReimportNote). "" for none.
+  // Answered by the app when asked: the folders Flow::Start takes, and what to say beside the choice, read once after the swaps
+  // at start and once after each run (doa2u_import::ReadSection).
   struct Doa2uImportInfo {
     std::filesystem::path game_root, user_data, exe_folder;
-    std::string swap_problem, reimport_note;
+    doa2u_import::Section section;
   };
   std::function<Doa2uImportInfo()> doa2u_import_info;
+  // In that section: the choice of the stages' textures.
+  doa2u_upscale::ChoiceHooks stage_textures;
+  // Around Restart's start of the new game: the app ends what must not run on beside it, and takes that back when the start failed.
+  std::function<void()> before_relaunch, relaunch_called_off;
   // The DOA3 one-pick import: the app's one flow, shared with the start-up offer; borrowed as doa2u_import is (the app
   // shuts it down after this menu). Null: no DOA3 section.
   doa3_import::Flow* doa3_import = nullptr;
@@ -168,6 +189,26 @@ struct MenuHost {
     std::string swap_problem, reimport_note;
   };
   std::function<Doa3ImportInfo()> doa3_import_info;
+  // Jukebox music import runners & checkbox preferences (Task 6): borrowed from the app (shut down after this menu
+  // closes, so closing Esc never cancels a running music import and posted callbacks never reference MenuDialog).
+  struct MusicImportHooks {
+    jukebox_import::Runner* runner = nullptr;
+    bool* want_costumes = nullptr;
+    bool* want_stages = nullptr;
+    bool* want_music = nullptr;
+    std::function<void(bool do_costumes, bool do_music, const std::filesystem::path& source)> start;
+    std::function<void(bool do_costumes, bool do_stages, bool do_music, const std::filesystem::path& source)>
+        start_with_stages;
+  };
+  MusicImportHooks suits_music;
+  MusicImportHooks doa2u_music;
+  MusicImportHooks doa3_music;
+  struct StorageCompactHooks {
+    storage_compact::Runner* runner = nullptr;
+    std::function<storage_compact::StorageSummary()> inspect;
+    std::function<void()> start;
+  };
+  StorageCompactHooks storage_compact;
   std::filesystem::path save_dir;  // the ups.dat save package folder, or empty
   // Where the one-time save backup goes: outside the folder the game lists
   // its saves from.
@@ -273,6 +314,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawIntroSettings();
   // The Extras tab's "Earn extra and imported costumes" box (doa4_earned_extra_costumes; doa4_unlocks.h SetEarnedExtras).
   void DrawEarnedExtras(bool locked);
+  // The Game tab's Start-up checkbox for outdated imported costumes/stages (doa4_import_update_notice).
+  void DrawImportNoticeCheckbox();
   void DrawAspectSettings();
   void DrawDiscordSettings();
   void DrawOverlaySettings();
@@ -292,6 +335,9 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
+  // Builds the "Read release notes" action (defers closing the menu then opening the validated releases URL); empty if
+  // DOA4_RELEASE_REPO fails validation so the button stays disabled. Shared by the Game and Online tabs.
+  std::function<void()> MakeOpenReleaseNotes();
   void DrawFriendsTab(const friends_view::In& in, const friends_view::View& view);
   void DrawAchievementsTab();
   void DrawSuitsImport();
@@ -303,16 +349,18 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   // and its Import button's work is Flow::Start on the folders of host_.doa2u_import_info.
   void DrawDoa2uImport();
   bool Doa2uImportEnabled(std::string* why) const;
-  void StartDoa2uImport();
+  void StartDoa2uImport(bool stage_update);  // false: Flow::Start, true: Flow::StartStageUpdate
   // The DOA3 section right after DOA2U: mutually exclusive with DOA2U via online_view::Doa3ImportDisabledWhy.
   void DrawDoa3Import();
   bool Doa3ImportEnabled(std::string* why) const;
   void StartDoa3Import();
+  void DrawStorageCompact();
   // host_.defer, but a call queued before this menu was destroyed does nothing. The import flow is destroyed only after the
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();
   void DrawGameTab();
   void DrawPlayerNameSettings();
+  void DrawMottoSettings(bool locked);
   bool SessionLocked() const;
   bool Locked(online_view::Control control) const;  // LockedInSession(control, SessionLocked())
   // Logs the Online tab's state and the locks once per change (every frame the menu draws, whichever tab is shown).
@@ -350,6 +398,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void ApplyOutcome(const hotkeys::Outcome& outcome);
   // `control` is the button's own (kVideoRestart / kAudioRestart / kUpdateRestart): refused in an online session.
   void Restart(online_view::Control control);
+  bool StartGameAgain();  // Restart's new process; false: status_ says why there is none
   // The Extras tab's wipe: a button, then a confirmation with the second press.
   void DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked);
   void WipeNow(uint32_t profile);
@@ -428,6 +477,10 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   bool local_name_seeded_ = false;
   std::string local_name_note_;
   bool local_name_ok_ = true;
+  char motto_buf_[96] = {};
+  bool motto_seeded_ = false;
+  std::string motto_note_;
+  bool motto_ok_ = true;
   OnlineTab online_tab_;
   FriendsTab friends_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written

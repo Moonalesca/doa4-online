@@ -47,6 +47,7 @@
 #include "../../src/doa4_costumes.h"
 #include "../../src/doa4_file_rows.h"
 #include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_suit_pack.h"
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/retail/rpo_costume_gate.h"
 #include "../../src/doa4_tweaks.h"
@@ -4162,6 +4163,136 @@ int main() {
   TestLobbyOutcome();
   TestAppliedRows();
   TestBesideAllSwimsuits(image.has_value());  // without the game's tables; once more with them below
+  {
+    // LoadLazyInMemory: 0 generator calls at startup, 0 disk writes, exact size() reported immediately,
+    // triggers generator exactly once per slot on first Read() (even under concurrent threads), and falls back
+    // to stand-in bytes if the generator rejects or corrupts output.
+    World w;
+    FakeGuest g = PlantedGuest();
+    Gen gen;
+    Status s = LoadLazyInMemory(TestSlots(), TestDefs(), w.game, g.guest, gen.Fn());
+    CHECK(s.usable);
+    CHECK(s.Summary() == "colour costumes: 19 slots, 0 from files, 19 made in memory, 0 stand-ins");
+    CHECK(gen.Total() == 0);  // lazy: nothing generated at startup
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      CHECK(s.slots[i].tpr != nullptr && s.slots[i].tpr->size() == TestSlots()[i].size);
+      CHECK(!s.slots[i].stand_in && s.slots[i].in_memory);
+    }
+    // Read slot 3 from 4 threads simultaneously -> generator runs ONCE, returns exact bytes.
+    std::vector<std::thread> readers;
+    std::atomic<int> bad_reads{0};
+    for (int t = 0; t < 4; ++t) {
+      readers.emplace_back([&] {
+        std::vector<uint8_t> buf(size_t(TestSlots()[3].size));
+        if (!s.slots[3].tpr->Read(0, buf.data(), buf.size()) ||
+            doa4::gamefiles::Sha1Hex(buf.data(), buf.size()) != TestSlots()[3].sha1) {
+          ++bad_reads;
+        }
+      });
+    }
+    for (auto& th : readers) th.join();
+    CHECK(bad_reads.load() == 0);
+    CHECK(gen.Calls(3) == 1 && gen.Total() == 1);
+    // Remaining slots still un-materialized.
+    CHECK(gen.Calls(0) == 0);
+
+    // Generator failure on slot 2 -> falls back cleanly to padded stand-in bytes on Read().
+    Gen fail_gen;
+    fail_gen.post = [](size_t i, Made& r, std::string* why) {
+      if (i == 2) {
+        r.reset();
+        *why = "forced fail";
+      }
+    };
+    Status s2 = LoadLazyInMemory(TestSlots(), TestDefs(), w.game, g.guest, fail_gen.Fn());
+    CHECK(s2.usable && fail_gen.Total() == 0);
+    std::vector<uint8_t> fb(size_t(TestSlots()[2].size));
+    CHECK(s2.slots[2].tpr->Read(0, fb.data(), fb.size()));
+    CHECK(fail_gen.Calls(2) == 1);
+    CHECK(doa4::gamefiles::Sha1Hex(fb.data(), fb.size()) != TestSlots()[2].sha1);
+  }
+  {
+    // D4SPACK2-packed colour_costumes folder: Load() and MakeMissing() read directly from suits.zpack,
+    // handle missing manifest.txt without dropping packed slots, and let a newly generated loose slot
+    // override a missing/stale entry in suits.zpack.
+    std::printf("-- TestPackedZstdFolder\n");
+    World w;
+    FakeGuest g = PlantedGuest();
+    // Remove all loose .tpr files and replace with a D4SPACK2 pack grouped by character prefix.
+    for (size_t i = 0; i < kSlotCount; ++i) CHECK(fs::remove(w.File(i)));
+    {
+      doa4::suits::SuitPackZWriter zw;
+      std::string err;
+      CHECK(zw.Create(w.colours, &err, 3));
+      // Group Alpha slots ("alp") then Spartan slots ("spa").
+      for (int pass = 0; pass < 2; ++pass) {
+        const char* want_prefix = pass == 0 ? "alp" : "spa";
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          const std::string fname = SlotName(i) + ".tpr";
+          if (doa4::suits::PackGroupKey(fname) != want_prefix) continue;
+          const auto bytes = ColourBytes(i);
+          CHECK(zw.AddToGroup(fname, bytes.data(), bytes.size(), &err));
+        }
+        CHECK(zw.FinishGroup(&err));
+      }
+      CHECK(zw.Close(&err));
+      Write(w.colours / doa4::suits::kZPackIndexName, zw.Index());
+    }
+    CHECK(!fs::exists(w.File(0)) && !fs::exists(w.File(3)));
+
+    // 1. All 19 good in suits.zpack: MakeMissing does 0 work, Load serves all 19 with exact bytes.
+    Gen gen;
+    const MakeReport r = RunMake(w, g, Opt(gen));
+    CHECK(r.good == kSlotCount && r.made == 0 && r.not_made == 0 && r.notes.empty());
+    CHECK(gen.Total() == 0);
+    CHECK(!fs::exists(w.File(0)));
+    {
+      const Status s = Load(TestSlots(), w.colours, w.game, g.guest, &r);
+      CHECK(s.usable && s.notes.empty());
+      CHECK(s.Summary() == "colour costumes: 19 slots, 19 from files, 0 stand-ins");
+      CheckSlots(s, {});
+    }
+
+    // 2. Delete manifest.txt: MakeMissing rewrites manifest.txt keeping all 19 packed slots without regenerating!
+    CHECK(fs::remove(w.colours / "manifest.txt"));
+    Gen gen2;
+    const MakeReport r2 = RunMake(w, g, Opt(gen2));
+    CHECK(r2.good == kSlotCount && r2.made == 0 && r2.not_made == 0 && r2.notes.empty());
+    CHECK(gen2.Total() == 0);
+    {
+      const Status s2 = Load(TestSlots(), w.colours, w.game, g.guest, &r2);
+      CHECK(s2.usable && s2.notes.empty());
+      CheckSlots(s2, {});
+    }
+
+    // 3. Stale/corrupted slot 4 inside suits.zpack: MakeMissing regenerates ONLY slot 4 as a loose override,
+    //    manifest keeps all 19, and Load serves 18 from pack + 1 loose override cleanly!
+    World w3;
+    for (size_t i = 0; i < kSlotCount; ++i) CHECK(fs::remove(w3.File(i)));
+    {
+      doa4::suits::SuitPackZWriter zw;
+      std::string err;
+      CHECK(zw.Create(w3.colours, &err, 3));
+      for (size_t i = 0; i < kSlotCount; ++i) {
+        auto bytes = ColourBytes(i);
+        if (i == 4) bytes[0] ^= 0xFF;  // stale packed slot 4
+        CHECK(zw.AddToGroup(SlotName(i) + ".tpr", bytes.data(), bytes.size(), &err));
+      }
+      CHECK(zw.Close(&err));
+      Write(w3.colours / doa4::suits::kZPackIndexName, zw.Index());
+    }
+    Gen gen3;
+    const MakeReport r3 = RunMake(w3, g, Opt(gen3));
+    CHECK(r3.good == kSlotCount - 1 && r3.made == 1 && r3.not_made == 0 && r3.notes.empty());
+    CHECK(gen3.Calls(4) == 1 && gen3.Total() == 1);
+    CHECK(fs::is_regular_file(w3.File(4)) && !fs::exists(w3.File(0)));
+    {
+      const Status s3 = Load(TestSlots(), w3.colours, w3.game, g.guest, &r3);
+      CHECK(s3.usable && s3.notes.empty());
+      CHECK(s3.Summary() == "colour costumes: 19 slots, 19 from files, 0 stand-ins");
+      CheckSlots(s3, {});
+    }
+  }
 
   if (image) {
     g_image = &*image;

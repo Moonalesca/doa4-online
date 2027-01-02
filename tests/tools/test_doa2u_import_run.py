@@ -596,6 +596,23 @@ class RefusalTests(RunCase):
         self.run_import(FakeConvert(salt="run2"), clock=T2)   # the lock is free again: the run completes
         self.assertTrue(os.path.isdir(self.p("costumes_old", "doa2u-" + S2)))
 
+    def test_a_lock_that_cannot_be_taken_at_all(self):
+        """Only the system's own answer for a held lock means that another import is running. A drive without locks gives another one."""
+        path = self.p("costumes_work", "doa2u.lock")
+        module, name = ("msvcrt", "locking") if os.name == "nt" else ("fcntl", "flock")
+        for number, code in ((errno.EACCES, "locked"), (errno.EAGAIN, "locked"), (errno.EWOULDBLOCK, "locked"), (errno.ENOLCK, "no-lock"),
+                             (errno.EOPNOTSUPP, "no-lock"), (errno.EINVAL, "no-lock"), (errno.EIO, "no-lock")):
+            with self.subTest(errno.errorcode[number]):
+                with mock.patch("%s.%s" % (module, name), side_effect=OSError(number, "the reason")), self.assertRaises(ImportRefused) as cm:
+                    with importer._Lock(path):
+                        self.fail("the lock was taken")
+                self.assertEqual((cm.exception.code, cm.exception.path), (code, path))
+                self.assertEqual(cm.exception.reason, "another DOA2U import is running for this user data" if code == "locked" else
+                                 "this file cannot be locked (the reason), so a second import could not be kept out")
+                os.remove(path)     # no descriptor is left open
+                with importer._Lock(path):
+                    pass
+
     def test_zero_outfits_is_failure(self):
         self.first_run()
         before = tree(self.ud)
@@ -1439,7 +1456,7 @@ CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|oth
 GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
                                     r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
                                     r"@refused " + CODES + r" (\S.*)\Z")]
-VERSIONS = b'{"conversion_version": 1, "library_version": 5}\n'   # fix 4 Task 1: the neck role files
+VERSIONS = b'{"conversion_version": 1, "library_version": 6}\n'   # Kasumi C13 Santa hat pom-pom + ribbon variants
 
 
 def at_lines(text):
@@ -1545,10 +1562,10 @@ class FromGameTests(FromGameCase):
 
     def test_from_game_writes_versions(self):
         with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 5})
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 6})
         report = self.run_fg()
         self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
-        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 5})
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 6})
         # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
         # nothing), and refuses no-write
         shutil.rmtree(self.ud)

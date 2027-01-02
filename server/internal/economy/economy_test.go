@@ -41,6 +41,9 @@ func TestConstants(t *testing.T) {
 	if MaxBuyNewBits != 32 {
 		t.Fatalf("MaxBuyNewBits = %d, want 32", MaxBuyNewBits)
 	}
+	if MaxHumanAvatarBuyNewBits != 64 {
+		t.Fatalf("MaxHumanAvatarBuyNewBits = %d, want 64", MaxHumanAvatarBuyNewBits)
+	}
 	if MaxMigrationPlaytimeSec != 180_000 {
 		t.Fatalf("MaxMigrationPlaytimeSec = %d, want 180000", MaxMigrationPlaytimeSec)
 	}
@@ -366,6 +369,53 @@ func TestValidateBuy(t *testing.T) {
 		}
 	})
 
+	t.Run("first human avatar purchase (41 bits) accepted for all four types", func(t *testing.T) {
+		for _, bit := range []uint8{2, 3, 4, 5} {
+			next := applyFirstHumanAvatarUnlock(t, base, bit)
+			bal, err := ValidateBuy(base, next, 25_000, 20_000, false)
+			if err != nil {
+				t.Fatalf("ValidateBuy first human avatar bit %d: %v", bit, err)
+			}
+			if bal != 5_000 {
+				t.Fatalf("balance after human avatar bit %d = %d, want 5000", bit, bal)
+			}
+		}
+	})
+
+	t.Run("second human avatar purchase (1 bit) accepted", func(t *testing.T) {
+		afterFirst := applyFirstHumanAvatarUnlock(t, base, 2)
+		afterSecond := append([]byte(nil), afterFirst...)
+		afterSecond[0x0003] |= 1 << 3 // Woman
+		bal, err := ValidateBuy(afterFirst, afterSecond, 25_000, 20_000, false)
+		if err != nil {
+			t.Fatalf("ValidateBuy second human avatar: %v", err)
+		}
+		if bal != 5_000 {
+			t.Fatalf("balance = %d, want 5000", bal)
+		}
+	})
+
+	t.Run("human avatar purchase respects 64-bit ceiling", func(t *testing.T) {
+		ok64 := setBits(base, 0x0100, 63)
+		ok64[0x0003] |= 1 << 2
+		if _, err := ValidateBuy(base, ok64, 25_000, 20_000, false); err != nil {
+			t.Fatalf("ValidateBuy human avatar 64 bits: %v", err)
+		}
+		bad65 := setBits(base, 0x0100, 64)
+		bad65[0x0003] |= 1 << 2
+		if _, err := ValidateBuy(base, bad65, 25_000, 20_000, false); err == nil {
+			t.Fatal("ValidateBuy human avatar 65 bits succeeded, want error")
+		}
+	})
+
+	t.Run("free starter cannot set human avatar bit", func(t *testing.T) {
+		next := append([]byte(nil), base...)
+		next[0x0003] |= 1 << 2
+		if _, err := ValidateBuy(base, next, 10_000, 0, true); err == nil {
+			t.Fatal("ValidateBuy free starter with human avatar bit succeeded, want error")
+		}
+	})
+
 	t.Run("insufficient balance rejected", func(t *testing.T) {
 		next := setBits(base, 0x0100, 1)
 		if _, err := ValidateBuy(base, next, 10_000, 10_001, false); err == nil {
@@ -553,7 +603,49 @@ func TestValidateMilestone(t *testing.T) {
 		if nextMs, err := ValidateMilestone(base, maxBits, 4000, 0, thresholds); err != nil || nextMs != 3600 {
 			t.Fatalf("ValidateMilestone 32 bits = (%d, %v), want (3600, nil)", nextMs, err)
 		}
+		firstHuman := applyFirstHumanAvatarUnlock(t, base, 3)
+		if nextMs, err := ValidateMilestone(base, firstHuman, 4000, 0, thresholds); err != nil || nextMs != 3600 {
+			t.Fatalf("ValidateMilestone first human avatar (41 bits) = (%d, %v), want (3600, nil)", nextMs, err)
+		}
+		tooManyHuman := setBits(base, 0x0200, 64)
+		tooManyHuman[0x0003] |= 1 << 3
+		if _, err := ValidateMilestone(base, tooManyHuman, 4000, 0, thresholds); err == nil {
+			t.Fatal("ValidateMilestone accepted 65 new bits with human avatar")
+		}
 	})
+}
+
+// applyFirstHumanAvatarUnlock mirrors sub_824C2D80 + sub_824C25B0 for a player's first human
+// avatar unlock (Man=2, Woman=3, Boy=4, Girl=5): 1 avatar type bit + 16 skin variants (132..147)
+// + 8 starter eye/brow variants (80..85, 90, 96) + 16 starter hair items (0..15) = 41 new bits.
+func applyFirstHumanAvatarUnlock(t *testing.T, base []byte, avatarBit uint8) []byte {
+	t.Helper()
+	out := append([]byte(nil), base...)
+	// 1) avatarTypeBits[0] bit 2..5 (BE u32 at +0x0000)
+	out[0x0003] |= 1 << avatarBit
+	// 2) variantBits[4] bits 4..19 (variant IDs 132..147, BE u32 at +0x0030)
+	v4 := binary.BigEndian.Uint32(out[0x0030:0x0034]) | 0x000FFFF0
+	binary.BigEndian.PutUint32(out[0x0030:0x0034], v4)
+	// 3) variantBits[2] |= 0x043F0000 (IDs 80..85, 90) and variantBits[3] |= 0x1 (ID 96)
+	v2 := binary.BigEndian.Uint32(out[0x0028:0x002C]) | 0x043F0000
+	binary.BigEndian.PutUint32(out[0x0028:0x002C], v2)
+	v3 := binary.BigEndian.Uint32(out[0x002C:0x0030]) | 0x00000001
+	binary.BigEndian.PutUint32(out[0x002C:0x0030], v3)
+	// 4) itemBits[0] |= 0x0000FFFF (starter hair IDs 0..15, BE u32 at +0x1020)
+	i0 := binary.BigEndian.Uint32(out[0x1020:0x1024]) | 0x0000FFFF
+	binary.BigEndian.PutUint32(out[0x1020:0x1024], i0)
+	added := 0
+	for i := 0; i < OwnedSize; i++ {
+		b := out[i] &^ base[i]
+		for b != 0 {
+			b &= b - 1
+			added++
+		}
+	}
+	if added != 41 {
+		t.Fatalf("first human avatar helper added %d bits, want 41", added)
+	}
+	return out
 }
 
 func TestValidateAvatarPresent(t *testing.T) {

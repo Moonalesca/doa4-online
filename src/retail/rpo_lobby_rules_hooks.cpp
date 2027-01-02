@@ -74,6 +74,24 @@ uint32_t Alpha152IndicatorGuestPtr() {
   return addr;
 }
 
+uint32_t Doa2uStagesIndicatorGuestPtr() {
+  static uint32_t addr = 0u;
+  if (addr == 0u) addr = AllocPersistentUtf16Be(lr::kDoa2uStagesIndicatorText);
+  return addr;
+}
+
+uint32_t AlphaAndDoa2uIndicatorGuestPtr() {
+  static uint32_t addr = 0u;
+  if (addr == 0u) addr = AllocPersistentUtf16Be(lr::kAlphaAndDoa2uIndicatorText);
+  return addr;
+}
+
+uint32_t CrossplayIndicatorGuestPtr() {
+  static uint32_t addr = 0u;
+  if (addr == 0u) addr = AllocPersistentUtf16Be(lr::kCrossplayIndicatorText);
+  return addr;
+}
+
 int16_t LoadS16(const uint8_t* base, uint32_t addr) {
   return static_cast<int16_t>(rex::memory::load_and_swap<uint16_t>(base + addr));
 }
@@ -248,7 +266,9 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
   const int16_t win_streak = LoadS16(base, lr::kWinStreakAddr);
   const bool streak_visible = lr::IsWinStreakTextVisible(rules.game_mode, win_streak);
   const bool alpha152 = doa4::rpo::live::CurrentRoomAlpha152();
-  const lr::RulesCardLayout lay = lr::ComputeRulesCardLayout(rules, streak_visible, alpha152);
+  const bool doa2u_stages = doa4::rpo::live::CurrentRoomDoa2uStagesRequired();
+  const bool crossplay = doa4::rpo::live::CurrentRoomCrossplay();
+  const lr::RulesCardLayout lay = lr::ComputeRulesCardLayout(rules, streak_visible, alpha152, doa2u_stages, crossplay);
   const uint32_t color = (static_cast<uint32_t>(alpha_byte) << 24) | 0x00FFFFFFu;
 
   const uint32_t orig_w = LoadU32(base, lr::kCanvasVirtWAddr);
@@ -302,9 +322,15 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
   DrawText(ctx, base, sp, time_label_str, lay.time_label, color);
   DrawSprite(ctx, base, sp, lay.timer_icon, color);
 
-  if (lay.show_alpha152) {
-    const uint32_t alpha_color = (static_cast<uint32_t>(alpha_byte) << 24) | kAlphaIndicatorRgb;
-    DrawText(ctx, base, sp, Alpha152IndicatorGuestPtr(), lay.alpha152_text, alpha_color);
+  if (lay.show_crossplay || lay.show_alpha152 || lay.show_doa2u_stages) {
+    const uint32_t indicator_ptr =
+        lay.show_crossplay
+            ? CrossplayIndicatorGuestPtr()
+            : ((lay.show_alpha152 && lay.show_doa2u_stages)
+                   ? AlphaAndDoa2uIndicatorGuestPtr()
+                   : (lay.show_alpha152 ? Alpha152IndicatorGuestPtr() : Doa2uStagesIndicatorGuestPtr()));
+    const uint32_t indicator_color = (static_cast<uint32_t>(alpha_byte) << 24) | kAlphaIndicatorRgb;
+    DrawText(ctx, base, sp, indicator_ptr, lay.alpha152_text, indicator_color);
   }
 
   if (orig_w != 0u && orig_h != 0u) {

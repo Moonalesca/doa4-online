@@ -1,0 +1,7 @@
+name=DOA2U-upscaler-linux-228771acc796.zip
+sha256=54f6447855a58b50644857cfc863aa807cc1887a2fac284465e5b5a0d34e20ae
+zip_bytes=34743320
+unpacked_bytes=44981770
+files=13
+content_id=228771acc796eaefaf843e7e91f90af0849c0da75a9be0c46e04bd31ecab771a
+library_version=1

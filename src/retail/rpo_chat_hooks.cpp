@@ -29,6 +29,7 @@
 
 extern "C" {
 REX_EXTERN(__imp__sub_82430A68);
+REX_EXTERN(__imp__sub_824AF148);
 REX_EXTERN(__imp__sub_824B2150);
 }
 
@@ -55,6 +56,7 @@ SharedChatState& ChatState() {
 
 std::atomic<uint64_t> g_frame_counter{0};
 std::atomic<uint64_t> g_last_lobby_frame{0};
+std::atomic<uint64_t> g_last_ready_frame{0};
 std::atomic<bool> g_mask_guest_back{false};
 
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
@@ -165,6 +167,14 @@ REX_HOOK_RAW(sub_824B2150) {
   __imp__sub_824B2150(ctx, base);
 }
 
+// Stamp frame counter while DOA4's team-mode ready-up screen is actively stepping.
+REX_HOOK_RAW(sub_824AF148) {
+  if (live::Online()) {
+    doa4::rpo::chat::NoteReadyScreenFrame();
+  }
+  __imp__sub_824AF148(ctx, base);
+}
+
 // Snapshot native chat ring and bump monotonic message_seq on every received or locally echoed chat packet.
 REX_HOOK_RAW(sub_82430A68) {
   __imp__sub_82430A68(ctx, base);
@@ -198,6 +208,13 @@ bool QueueOutgoingMessage(std::string_view utf8) {
 
 bool ShouldMaskGuestBackButton() { return g_mask_guest_back.load(std::memory_order_relaxed); }
 
+void NoteReadyScreenFrame() {
+  g_last_ready_frame.store(g_frame_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  if (live::InRoom()) {
+    g_mask_guest_back.store(true, std::memory_order_relaxed);
+  }
+}
+
 void OnFrame(PPCContext& ctx, uint8_t* base) {
   const uint64_t frame = g_frame_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
   const uint32_t head = LoadU32(base, oc::kRingHeadAddr);
@@ -205,6 +222,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   const bool in_room = live::InRoom() && (head != 0u);
 
   if (!in_room) {
+    g_last_ready_frame.store(0u, std::memory_order_relaxed);
     g_mask_guest_back.store(false, std::memory_order_relaxed);
     SharedChatState& st = ChatState();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -221,14 +239,17 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
 
   const uint64_t lobby_frame = g_last_lobby_frame.load(std::memory_order_relaxed);
   const bool in_lobby_scene = (lobby_frame != 0u) && (frame >= lobby_frame) && ((frame - lobby_frame) <= 1u);
+  const uint64_t ready_frame = g_last_ready_frame.load(std::memory_order_relaxed);
+  const bool in_ready_screen = (ready_frame != 0u) && (frame >= ready_frame) && ((frame - ready_frame) <= 1u);
 
   const mt::NetmatchView nm = mt::ReadNetmatch(base + kNetmatchAddr);
   const uint64_t local_id = ReadLocalXuid(base);
   const bool is_fighter = (nm.state == 3u) && mt::FindLocal(nm, local_id).is_member;
   const bool in_active_fight =
       is_fighter && (base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight);
-  g_mask_guest_back.store(oc::ShouldMaskGuestBackButton(true, in_lobby_scene, is_fighter, in_active_fight),
-                          std::memory_order_relaxed);
+  g_mask_guest_back.store(
+      oc::ShouldMaskGuestBackButton(true, in_lobby_scene, is_fighter, in_active_fight, in_ready_screen),
+      std::memory_order_relaxed);
 
   std::vector<uint64_t> opp_xuids;
   std::vector<std::string> opp_names;

@@ -108,8 +108,18 @@ class Pipe {
       sockaddr_un addr{};
       addr.sun_family = AF_UNIX;
       std::snprintf(addr.sun_path, sizeof addr.sun_path, "%s/discord-ipc-%d", dir ? dir : "/tmp", n);
+#if defined(__APPLE__)
+      const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#else
       const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
       if (fd < 0) return false;
+#if defined(__APPLE__)
+      if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+        close(fd);
+        return false;
+      }
+#endif
       if (connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0) {
         fd_ = fd;
         index_ = n;

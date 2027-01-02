@@ -90,3 +90,16 @@ labels = [0x8251D408, 0x8251D418, 0x8251D428, 0x8251D438]
 address = 0x8251DC0C
 register = 11
 labels = [0x8251DC24, 0x8251DC38, 0x8251DC44, 0x8251DC50, 0x8251DC64]
+
+# Crossplay: emit calls to rex::ppc::[simd::]* helpers so the universal binary can switch
+# cleanly between fast (PC-PC rollback) and bit-exact Xbox 360 math (PC-360 crossplay) at runtime.
+[vector_math]
+vmaddfp = "exact"
+vnmsubfp = "exact"
+vmsum3fp128 = "exact"
+vmsum4fp128 = "exact"
+vrefp = "exact"
+vrsqrtefp = "exact"
+vexptefp = "exact"
+fres = "exact"
+frsqrte = "exact"

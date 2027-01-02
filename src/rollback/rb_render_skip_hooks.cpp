@@ -17,12 +17,13 @@
 #include <rex/savestate.h>
 
 #include "net/np_rollback_glue.h"
+#include "render/doa4_native_capture.h"
+#include "render/doa4_native_driver.h"
 #include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_824F0F78);
 REX_EXTERN(__imp__sub_823FBE18);
-REX_EXTERN(__imp__sub_823EACB8);
 REX_EXTERN(__imp__sub_82449EA8);
 REX_EXTERN(__imp__sub_82308A10);
 REX_EXTERN(__imp__sub_82566430);
@@ -206,6 +207,9 @@ constexpr uint32_t kFilterFadeCounterAddr = 0x830C5C44u;
 // Profile-only hook on gfx_BeginFrameTargets (not skipped because it manages tiling state).
 REX_HOOK_RAW(sub_824F0F78) {
   rsh::ScopedPhase prof(rs::Phase::kBeginTargets, rex::savestate::IsGpuDiscardActive());
+  if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CaptureBeginFrame(base);
+  }
   __imp__sub_824F0F78(ctx, base);
 }
 
@@ -214,10 +218,7 @@ REX_HOOK_RAW(sub_823FBE18) {
   rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
   __imp__sub_823FBE18(ctx, base);
 }
-REX_HOOK_RAW(sub_823EACB8) {
-  rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
-  __imp__sub_823EACB8(ctx, base);
-}
+// sub_823EACB8 is hooked (with ScopedPhase kResNet) in retail/rpo_match_hooks.cpp.
 REX_HOOK_RAW(sub_82449EA8) {
   rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
   __imp__sub_82449EA8(ctx, base);
@@ -328,13 +329,26 @@ REX_HOOK_RAW(sub_82451F20) {
   const bool discard = rex::savestate::IsGpuDiscardActive();
   rsh::ScopedPhase prof(rs::Phase::kPostProcess, discard);
   if (rs::ShouldSkip(rsh::ActiveSkipMask(), rs::kPostProcess, discard)) return;
-  __imp__sub_82451F20(ctx, base);
+  auto* const native_drv = doa4::native_render::ActiveNativeDriver();
+  const bool suppress_dof =
+      !discard && native_drv != nullptr && !native_drv->IsGpuDiscardActive() &&
+      !doa4::native_render::CaptureGetLowSpecOptions().dof;
+  {
+    doa4::native_render::ScopedCaptureSuppress suppress(suppress_dof, true);
+    __imp__sub_82451F20(ctx, base);
+  }
+  if (suppress_dof) {
+    doa4::native_render::CaptureEnsurePostDofTargetPopulated(base);
+  }
 }
 
 REX_HOOK_RAW(sub_824524A8) {
   const bool discard = rex::savestate::IsGpuDiscardActive();
   rsh::ScopedPhase prof(rs::Phase::kPostProcess, discard);
   if (rs::ShouldSkip(rsh::ActiveSkipMask(), rs::kPostProcess, discard)) return;
+  if (!discard && doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CapturePhotoFocusDepthReadback(base);
+  }
   __imp__sub_824524A8(ctx, base);
 }
 

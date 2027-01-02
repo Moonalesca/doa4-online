@@ -15,7 +15,9 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_stage_seam_weld.h"
+#include "doa4_suits_material_fix.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_8277E648);
@@ -58,4 +60,18 @@ REX_HOOK_RAW(sub_8277E648) {
     }
   }
   __imp__sub_8277E648(ctx, base);
+  if (stage_slot < 0 && xpr2_ptr != 0u && (ctx.r3.u32 & 0xFFu) != 0u) {
+#if defined(DOA4_ROLLBACK)
+    const uint32_t patched = doa4::suits_material_fix::FixRelocatedXpr2InPlace(
+        base, xpr2_ptr, [base](uint32_t addr, uint32_t sz) {
+          DOA4_RB_ANNOUNCE(rex::memory::GuestPtr(base, addr), sz);
+        });
+#else
+    const uint32_t patched = doa4::suits_material_fix::FixRelocatedXpr2InPlace(base, xpr2_ptr);
+#endif
+    if (patched > 0u) {
+      REXLOG_INFO("[doa4][SUITS] attenuated vay_sk_d panty material on xpr2={:#x} ({} submesh(es))", xpr2_ptr,
+                  patched);
+    }
+  }
 }

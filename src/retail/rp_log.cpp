@@ -49,12 +49,16 @@
 #include <rex/xam/live_hooks.h>
 
 #include "../doa4_intro_skip.h"
+#include "../doa4_mod_signal.h"
 #include "../doa4_sdk.h"
+#include "../doa4_unlocked_fps.h"
 #include "rp_fold.h"
 #include "rp_hash.h"
 #include "rp_live.h"
 #include "rpo_config.h"
+#include "rpo_costume_gate.h"
 #include "rpo_live.h"
+#include "rpo_lobby_rules.h"
 
 namespace doa4::rp {
 namespace {
@@ -79,6 +83,8 @@ struct CallLog {
   FILE* file = nullptr;
   uint64_t seq = 0;
   Fold fold;
+  bool batch_flush = false;      // kOnline rpo.log without DOA4_NP_DIR: batch frequent guest-call flushes
+  uint32_t unflushed_lines = 0;  // lines written since the last fflush() when batch_flush is true
 };
 CallLog& Calls() {
   static CallLog* log = new CallLog;
@@ -88,15 +94,29 @@ CallLog& Calls() {
 // The call log is open and the stand-in installed (every mode that opens one). Under kLog and kOn this alone lifts the
 // DOA ONLINE block; under kOnline the start must answer too (Lifted, rpo_live.h LiftedFor).
 std::atomic<bool> g_lifted{false};
+std::atomic<bool> g_session_process{false};
 
 // Under the lock.
-void Put(CallLog& log, const std::vector<FoldLine>& lines) {
+void Put(CallLog& log, const std::vector<FoldLine>& lines, bool force_flush = false) {
+  bool important = false;
   for (const FoldLine& l : lines) {
     ++log.seq;
     std::fprintf(log.file, "%llu f=%u %.*s\n", static_cast<unsigned long long>(log.seq), l.frame, int(l.text.size()),
                  l.text.data());
+    ++log.unflushed_lines;
+    if (log.batch_flush && !important &&
+        (l.text.rfind("rpo ", 0) == 0 || l.text.rfind("rpo.log:", 0) == 0)) {
+      important = true;
+    }
   }
-  if (!lines.empty()) std::fflush(log.file);  // a crash or exit(1) keeps every line written so far
+  constexpr uint32_t kBatchFlushLines = 32;
+  const bool need_flush = force_flush ? (log.unflushed_lines > 0 || !lines.empty())
+                                      : (!lines.empty() &&
+                                         (!log.batch_flush || important || log.unflushed_lines >= kBatchFlushLines));
+  if (need_flush) {
+    std::fflush(log.file);  // a crash or exit(1) keeps important/harness lines and bounds online log buffering
+    log.unflushed_lines = 0;
+  }
 }
 
 void WriteLine(std::string_view line) {
@@ -210,6 +230,7 @@ void OnlineStart(const std::filesystem::path& user_data, bool session_process) {
     LogLine("rpo " + line);
   };
   rpo::live::AtPostSetup(s, user_data, log);
+  doa4::mod_signal::UpdateRuntimeFlags(session_process, rpo::live::Online(), false, false, session_process);
   if (Lifted()) REXLOG_INFO("[doa4][RP] the DOA ONLINE block is lifted");
 }
 
@@ -218,7 +239,7 @@ void FlushLog() {
     CallLog& log = Calls();
     std::lock_guard<std::mutex> lock(log.mutex);
     if (!log.file) return;
-    Put(log, log.fold.Flush(doa4::intro_skip::Frames()));
+    Put(log, log.fold.Flush(doa4::intro_skip::Frames()), /*force_flush=*/true);
   }
   live::GapCounts();  // round 5, --diag only: the gap functions' entry counts (rp_gap.cpp), with the log's lock released
 }
@@ -229,6 +250,23 @@ void OnFrame(uint8_t* base) {
   // The fight hash's end step (rp_hash.h), before the log's gate: the equality control runs without DOA4_RP. Without a
   // writer (both switches unset) it returns at once and reads nothing.
   hash::OnFrame(base);
+  {
+    const bool session_process = g_session_process.load(std::memory_order_relaxed);
+    const bool online_started = rpo::live::Online();
+    const bool in_room = online_started && rpo::gate::InRoom();
+    const bool netmatch_active =
+        online_started && base != nullptr &&
+        (base[hash::kNetmatch] | base[hash::kNetmatch + 1] | base[hash::kNetmatch + 2] | base[hash::kNetmatch + 3]) != 0;
+    const bool retail_online_word =
+        online_started && base != nullptr &&
+        (base[doa4::unlocked_fps::kRetailOnlineFlagAddr] | base[doa4::unlocked_fps::kRetailOnlineFlagAddr + 1] |
+         base[doa4::unlocked_fps::kRetailOnlineFlagAddr + 2] | base[doa4::unlocked_fps::kRetailOnlineFlagAddr + 3]) != 0;
+    const bool lobby_page =
+        online_started && base != nullptr && base[rpo::lobby_rules::kLobbyActiveFlagAddr] != 0;
+    const bool in_online_match = session_process || netmatch_active;
+    const bool in_online_menu = in_room || netmatch_active || lobby_page || retail_online_word;
+    doa4::mod_signal::UpdateRuntimeFlags(session_process, online_started, in_online_menu, in_room, in_online_match);
+  }
   if (!Lifted()) return;  // no log open: nothing to write, nothing installed
   const uint32_t frame = doa4::intro_skip::Frames();
   if (frame != 0 && frame % Fold::kPeriod == 0) FlushLog();  // N3: counts reach the file in every process
@@ -236,6 +274,8 @@ void OnFrame(uint8_t* base) {
 }
 
 void AtStart(const std::filesystem::path& user_data, bool session_process) {
+  g_session_process.store(session_process, std::memory_order_release);
+  doa4::mod_signal::UpdateRuntimeFlags(session_process, false, false, false, session_process);
 #ifdef DOA4_RPO_TEST_BUILD
   // Plan Task 22 (R282, R283): the two-PC test build says so itself, once, in every mode (DOA4_RP=off included); a run
   // judges the variant by this line, never by the build command. The same text is what release_stage.py refuses.
@@ -287,6 +327,7 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
       CallLog& log = Calls();
       std::lock_guard<std::mutex> lock(log.mutex);
       log.file = f;
+      log.batch_flush = np_dir.empty();  // real online play: batch frequent XNet/XAM line flushes; harness flushes every line
     }
     LogLine(OnlineStartLine());
 #ifdef DOA4_RPO_TEST_BUILD

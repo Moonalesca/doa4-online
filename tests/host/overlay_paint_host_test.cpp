@@ -77,6 +77,7 @@ static void TestEveryField() {
   base.fps = "FPS 60";
   base.match_box = "Ping 17 ms   Delay 2 frames";
   base.notice = "Update available: 0.3.2";
+  base.import_notice = "Re-import available: DOAX2 swimsuits";
   base.friend_toast = "Alice is now online";
   Gate g;
   for (int i = 0; i < kSettleDraws; ++i) g.Drew(base);
@@ -95,6 +96,12 @@ static void TestEveryField() {
   CHECK(g.NeedsPaint(c));
   c = base;
   c.notice = "";
+  CHECK(g.NeedsPaint(c));
+  c = base;
+  c.import_notice = "";
+  CHECK(g.NeedsPaint(c));
+  c = base;
+  c.import_notice = "Re-import available: DOA2U stages";
   CHECK(g.NeedsPaint(c));
   c = base;
   c.friend_toast = "";

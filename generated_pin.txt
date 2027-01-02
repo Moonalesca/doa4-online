@@ -1,2 +1,2 @@
 repo=https://github.com/dwreckgg/doa4-generated
-commit=4c8c28585ec1b30ae4d102270d13e10cd9c157f8
+commit=7b33083b68412176dfef98e4c6c488705cd95c96

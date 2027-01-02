@@ -277,7 +277,8 @@ int main() {
     }
     for (uint32_t c = 0; c < 12; ++c) CHECK(hits[c] > 120u && hits[c] < 280u);
 
-    // 5b. Kasumi DOA2U outfit rolls all 0..3 hairstyles and honors underwear button (0..3, fallback 0 when >= U).
+    // 5b. Kasumi DOA2U outfit: with random_accessories_and_hair=true rolls all 0..3 hairstyles and honors underwear
+    // button (0..3); with random_accessories_and_hair=false stays on default_row (0) + underwear button.
     for (uint8_t btn = 0; btn < 4; ++btn) {
       SplitMix31 krng;
       RollInput kin;
@@ -285,6 +286,7 @@ int main() {
       kin.actual_count = 1;
       kin.retail_max = 0;
       kin.underwear_button = btn;
+      kin.random_accessories_and_hair = true;
       std::array<uint32_t, 4> rows{};
       for (int i = 0; i < 400; ++i) {
         const RollResult r = RollRandomCostumeAndVariant(
@@ -300,6 +302,45 @@ int main() {
         ++rows[r.variant / 4u];
       }
       for (uint32_t row = 0; row < 4; ++row) CHECK(rows[row] > 50u);
+
+      // When random_accessories_and_hair == false, hairstyle stays on default row 0 with 0 RNG draws!
+      kin.random_accessories_and_hair = false;
+      uint32_t off_draws = 0;
+      const RollResult off_r = RollRandomCostumeAndVariant(
+          kin,
+          [](uint8_t) {
+            CostumeMeta m;
+            m.doa2u = PartsPolicy{PartsKind::kHairstyle, 4, 4, 0};
+            return m;
+          },
+          [&]() {
+            ++off_draws;
+            return 3u;
+          });
+      CHECK(off_r.costume == 0u && off_r.variant == btn && off_draws == 0u);
+    }
+    // PartsKind::kColor (DOAX2 swimsuit colour rows) ALWAYS rolls colourways even when random_accessories_and_hair=false.
+    {
+      SplitMix31 crng;
+      RollInput cin;
+      cin.character = 5;
+      cin.actual_count = 1;
+      cin.retail_max = 0;
+      cin.random_accessories_and_hair = false;
+      std::array<uint32_t, 5> hits{};
+      for (int i = 0; i < 500; ++i) {
+        const RollResult r = RollRandomCostumeAndVariant(
+            cin,
+            [](uint8_t) {
+              CostumeMeta m;
+              m.doa2u = PartsPolicy{PartsKind::kColor, 5, 1, 0};
+              return m;
+            },
+            std::ref(crng));
+        CHECK(r.costume == 0u && r.variant < 5u);
+        ++hits[r.variant];
+      }
+      for (uint32_t row = 0; row < 5; ++row) CHECK(hits[row] > 50u);
     }
     // Underwear button >= U falls back to 0 (e.g., U=2, btn=3 -> u=0).
     {
@@ -343,15 +384,46 @@ int main() {
       CHECK(all_match);
       CHECK(lrng.draws == 0u);
     }
-
-    // 5d. Retail DOA4 hairstyle costumes roll all verified variants; retail accessory costumes stay on variant 0.
+    // 5c-2. Leon DOA2U with random_accessories_and_hair=true rolls all 4 glasses rows (0..3).
     {
-      // Lei Fang cos 0 (var=10) -> all 9 distinct variants seen, never duplicate 3.
+      const PartsPolicy pol = PolicyFromOutfit(MakeLeonOutfit("leo03"));
       SplitMix31 lrng;
+      RollInput lin;
+      lin.character = lib::kLeon;
+      lin.actual_count = 1;
+      lin.retail_max = 0;
+      lin.random_accessories_and_hair = true;
+      std::array<uint32_t, 4> hits{};
+      for (int i = 0; i < 400; ++i) {
+        const RollResult r = RollRandomCostumeAndVariant(
+            lin, [pol](uint8_t) { return CostumeMeta{pol, 1}; }, std::ref(lrng));
+        CHECK(r.costume == 0u && r.variant < 4u);
+        ++hits[r.variant];
+      }
+      for (uint32_t row = 0; row < 4; ++row) CHECK(hits[row] > 50u);
+    }
+
+    // 5d. Retail DOA4 variants:
+    // - When random_accessories_and_hair=false: ALWAYS variant 0 (retail defaults only) with 0 RNG draws.
+    // - When random_accessories_and_hair=true: rolls verified hairstyles (Kasumi/Lei Fang) AND masks/glasses (Lisa/Hitomi).
+    {
+      // Lei Fang cos 0 (var=10) with option OFF -> always 0, 0 draws.
+      SplitMix31 off_rng;
       RollInput lin;
       lin.character = 12;
       lin.actual_count = 1;
       lin.retail_max = 7;
+      lin.random_accessories_and_hair = false;
+      for (int i = 0; i < 100; ++i) {
+        const RollResult r = RollRandomCostumeAndVariant(
+            lin, [](uint8_t) { return CostumeMeta{std::nullopt, 10}; }, std::ref(off_rng));
+        CHECK(r.costume == 0u && r.variant == 0u);
+      }
+      CHECK(off_rng.draws == 0u);
+
+      // Lei Fang cos 0 (var=10) with option ON -> all 9 distinct variants seen, never duplicate 3.
+      SplitMix31 lrng;
+      lin.random_accessories_and_hair = true;
       std::set<uint8_t> seen;
       for (int i = 0; i < 600; ++i) {
         const RollResult r = RollRandomCostumeAndVariant(
@@ -362,18 +434,60 @@ int main() {
       CHECK(seen.size() == 9u);
     }
     {
-      // Lisa cos 0 (var=4, mask) -> ALWAYS variant 0, 0 extra RNG draws.
-      SplitMix31 lrng;
+      // Lisa cos 0 (var=4, mask): option OFF -> always 0; option ON -> all 4 variants seen.
+      SplitMix31 off_rng;
       RollInput lin;
       lin.character = 15;
       lin.actual_count = 1;
       lin.retail_max = 5;
+      lin.random_accessories_and_hair = false;
       for (int i = 0; i < 100; ++i) {
         const RollResult r = RollRandomCostumeAndVariant(
-            lin, [](uint8_t) { return CostumeMeta{std::nullopt, 4}; }, std::ref(lrng));
+            lin, [](uint8_t) { return CostumeMeta{std::nullopt, 4}; }, std::ref(off_rng));
         CHECK(r.costume == 0u && r.variant == 0u);
       }
-      CHECK(lrng.draws == 0u);
+      CHECK(off_rng.draws == 0u);
+
+      SplitMix31 on_rng;
+      lin.random_accessories_and_hair = true;
+      std::set<uint8_t> seen;
+      for (int i = 0; i < 200; ++i) {
+        const RollResult r = RollRandomCostumeAndVariant(
+            lin, [](uint8_t) { return CostumeMeta{std::nullopt, 4}; }, std::ref(on_rng));
+        CHECK(r.costume == 0u && r.variant < 4u);
+        seen.insert(r.variant);
+      }
+      CHECK(seen.size() == 4u);
+    }
+    {
+      // Hitomi cos 7 (var=4, glasses/variant) with runtime-deduplicated distinct_retail_variants {0, 2}:
+      // option ON rolls exclusively {0, 2}.
+      SplitMix31 rng;
+      RollInput hin;
+      hin.character = 21;
+      hin.actual_count = 1;
+      hin.retail_max = 8;
+      hin.allowed_costumes = {7};
+      hin.random_accessories_and_hair = true;
+      std::set<uint8_t> seen;
+      for (int i = 0; i < 200; ++i) {
+        const RollResult r = RollRandomCostumeAndVariant(
+            hin,
+            [](uint8_t) {
+              CostumeMeta m;
+              m.retail_var_count = 4;
+              RetailHairstyles d;
+              d.variants[0] = 0;
+              d.variants[1] = 2;
+              d.count = 2;
+              m.distinct_retail_variants = d;
+              return m;
+            },
+            std::ref(rng));
+        CHECK(r.costume == 7u && (r.variant == 0u || r.variant == 2u));
+        seen.insert(r.variant);
+      }
+      CHECK(seen.size() == 2u);
     }
 
     // 5e. Mirror-match avoid_costume bumps deterministically (+1 mod actual_count) with ZERO extra RNG draws.
@@ -506,9 +620,12 @@ int main() {
           {1, 1, 12, kRandomCostumeSentinel, 0},  // Team 1 partner: RANDOM Lei Fang (mirror vs Team 0 rolled!)
       }};
       auto owner_for = [](const CommittedSlot& s) -> SlotOwnerInfo {
-        return {7u, 7u, [ch = s.character](uint8_t) -> CostumeMeta {
+        return {7u, 7u,
+                [ch = s.character](uint8_t) -> CostumeMeta {
                   return {std::nullopt, ch == 5 ? uint8_t(4) : uint8_t(10)};
-                }};
+                },
+                {},
+                /*random_accessories_and_hair=*/true};
       };
       // Deterministic draw31: always proposes costume 2 first (and variant 0) so mirror avoidance MUST bump!
       // Order of 0xFE slots: (0,1) Lei Fang -> rolls 2 (var 0); (1,0) Kasumi -> proposes 2 == Team 0 fixed 2 -> bumps to 3!
@@ -521,6 +638,25 @@ int main() {
       CHECK(res[0].team == 0u && res[0].idx == 1u && res[0].saved_button == 1u && res[0].rolled_costume == 2u);
       CHECK(res[1].team == 1u && res[1].idx == 0u && res[1].saved_button == 0u && res[1].rolled_costume == 3u);
       CHECK(res[2].team == 1u && res[2].idx == 1u && res[2].saved_button == 0u && res[2].rolled_costume == 3u);
+
+      // With random_accessories_and_hair=false: 0 variant draws (only 1 costume draw per 0xFE slot).
+      auto owner_off = [](const CommittedSlot& s) -> SlotOwnerInfo {
+        return {7u, 7u,
+                [ch = s.character](uint8_t) -> CostumeMeta {
+                  return {std::nullopt, ch == 5 ? uint8_t(4) : uint8_t(10)};
+                },
+                {},
+                /*random_accessories_and_hair=*/false};
+      };
+      uint32_t off_draws = 0;
+      const std::vector<ResolvedRandomSlot> res_off = ResolveCommittedRandomSlots(tag_slots, owner_off, [&]() {
+        ++off_draws;
+        return 2u;
+      });
+      CHECK(off_draws == 3u);
+      CHECK(res_off.size() == 3u && res_off[0].rolled_costume == 2u && res_off[0].rolled_variant == 0u);
+      CHECK(res_off[1].rolled_costume == 3u && res_off[1].rolled_variant == 0u);
+      CHECK(res_off[2].rolled_costume == 3u && res_off[2].rolled_variant == 0u);
     }
 
     // 6c. Non-DOA2U Host resolving DOA2U Joiner's 0xFE Leon slot via real rpo::catalog v2 Encode/Decode default_row
@@ -617,42 +753,132 @@ int main() {
     CHECK(!IsRandomCharacterLookupSite(0x82525914u));
     CHECK(!IsRandomCharacterLookupSite(0u));
 
-    // Uniform rolling across 0..R-1 for PartsKind::kHairstyle (rows = 5, underwear = 1).
+    // Uniform rolling across 0..R-1 for PartsKind::kColor (rows = 5, underwear = 1) even with option OFF.
     {
       SplitMix31 rng;
-      const std::optional<PartsPolicy> pol = PartsPolicy{PartsKind::kHairstyle, 5, 1, 0};
+      const std::optional<PartsPolicy> pol = PartsPolicy{PartsKind::kColor, 5, 1, 0};
       std::array<uint32_t, 5> hits{};
       for (int i = 0; i < 500; ++i) {
-        const uint8_t v = RollRandomCharacterVariant(pol, std::ref(rng));
+        const uint8_t v = RollRandomCharacterVariant(pol, std::ref(rng), /*random_accessories_and_hair=*/false);
         CHECK(v < 5u);
         ++hits[v];
       }
       for (uint32_t r = 0; r < 5u; ++r) CHECK(hits[r] > 50u);
     }
-    // DOA2U outfit with underwear > 1 (rows = 4, underwear = 4) rolls hairstyle rows {0, 4, 8, 12}.
+    // DOA2U outfit with underwear > 1 (rows = 4, underwear = 4):
+    // - Option ON rolls hairstyle rows {0, 4, 8, 12}; Option OFF stays on default_row * 4 = 0.
     {
       SplitMix31 rng;
       const std::optional<PartsPolicy> pol = PartsPolicy{PartsKind::kHairstyle, 4, 4, 0};
       std::array<uint32_t, 4> hits{};
       for (int i = 0; i < 400; ++i) {
-        const uint8_t v = RollRandomCharacterVariant(pol, std::ref(rng));
+        const uint8_t v = RollRandomCharacterVariant(pol, std::ref(rng), /*random_accessories_and_hair=*/true);
         CHECK(v < 16u && v % 4u == 0u);
         ++hits[v / 4u];
       }
       for (uint32_t r = 0; r < 4u; ++r) CHECK(hits[r] > 50u);
+      uint32_t off_draws = 0;
+      CHECK(RollRandomCharacterVariant(pol, [&]() { ++off_draws; return 3u; }, false) == 0u);
+      CHECK(off_draws == 0u);
     }
-    // PartsKind::kAccessory (Leon glasses), rows == 1, kNone, and std::nullopt -> always 0 with 0 RNG draws.
+    // PartsKind::kAccessory (Leon glasses):
+    // - Option OFF returns default_row * underwear (preserving retail DOA2U default glasses on leo03/04/06!) with 0 draws.
+    // - Option ON rolls uniformly across 0..rows-1.
     {
       uint32_t draws = 0;
       auto draw = [&]() -> uint32_t {
         ++draws;
         return 3u;
       };
-      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kAccessory, 4, 1, 2}, draw) == 0u);
-      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kHairstyle, 1, 1, 0}, draw) == 0u);
-      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kNone, 5, 1, 0}, draw) == 0u);
-      CHECK(RollRandomCharacterVariant(std::nullopt, draw) == 0u);
+      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kAccessory, 4, 1, 2}, draw, false) == 2u);
+      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kHairstyle, 1, 1, 0}, draw, false) == 0u);
+      CHECK(RollRandomCharacterVariant(PartsPolicy{PartsKind::kNone, 5, 1, 0}, draw, true) == 0u);
+      CHECK(RollRandomCharacterVariant(std::nullopt, draw, true) == 0u);
       CHECK(draws == 0u);
+
+      SplitMix31 rng;
+      const std::optional<PartsPolicy> pol = PartsPolicy{PartsKind::kAccessory, 4, 1, 2};
+      std::array<uint32_t, 4> hits{};
+      for (int i = 0; i < 400; ++i) {
+        const uint8_t v = RollRandomCharacterVariant(pol, std::ref(rng), true);
+        CHECK(v < 4u);
+        ++hits[v];
+      }
+      for (uint32_t r = 0; r < 4u; ++r) CHECK(hits[r] > 50u);
+    }
+    // Full overload: retail DOA4 Kasumi / Lisa rolls distinct variants when ON, stays 0 when OFF.
+    {
+      SplitMix31 rng;
+      CostumeMeta kas_meta;
+      kas_meta.retail_var_count = 4;
+      CHECK(RollRandomCharacterVariant(5, 0, 7, kas_meta, false, std::ref(rng)) == 0u);
+      CHECK(rng.draws == 0u);
+      std::set<uint8_t> seen;
+      for (int i = 0; i < 200; ++i) {
+        seen.insert(RollRandomCharacterVariant(5, 0, 7, kas_meta, true, std::ref(rng)));
+      }
+      CHECK(seen.size() == 4u);
+    }
+    // PolicyFromOutfit with colour_rows=true yields PartsKind::kColor, and PolicyFromRemoteCatalogEntry(..., true) yields kColor.
+    {
+      lib::Outfit swim;
+      swim.character = 5;
+      swim.colour_rows = true;
+      swim.underwear = 1;
+      swim.parts.resize(4);
+      CHECK(PolicyFromOutfit(swim) == (PartsPolicy{PartsKind::kColor, 4, 1, 0}));
+      CHECK(PolicyFromRemoteCatalogEntry(5, 1, 4, 0, /*is_color_rows=*/true) == (PartsPolicy{PartsKind::kColor, 4, 1, 0}));
+    }
+    // Lisa (15) RollRandomCostumeAndVariant + ResolveCommittedRandomSlots with DOAX2 cap:
+    // - ALL pool (5 DOA4 + 13 DOAX2): exact 30% DOAX2 / 70% DOA4 across full period (total_w = 10 * 5 * 13 = 650).
+    // - DOAX2-only allowed_costumes: uniform 1/13 each.
+    // - Mirror-match avoidance against DOA4 slot 4 preserves exact 30% DOAX2 / 70% across remaining 4 DOA4 slots.
+    {
+      auto lisa_doax2 = [](uint8_t cos) { return cos >= 5u; };
+      RollInput in;
+      in.character = 15u;
+      in.actual_count = 18u;
+      in.retail_max = 5u;
+      in.is_doax2 = lisa_doax2;
+      const uint32_t total_w = 10u * 5u * 13u;
+      uint32_t doax2_hits = 0u;
+      for (uint32_t r = 0u; r < total_w; ++r) {
+        const RollResult res = RollRandomCostumeAndVariant(in, {}, [&] { return r; });
+        CHECK(res.costume < 18u);
+        if (res.costume >= 5u) ++doax2_hits;
+      }
+      CHECK(doax2_hits * 10u == total_w * 3u);
+
+      // Filtered DOAX2-only allowed_costumes -> uniform over 5..17.
+      in.allowed_costumes.clear();
+      for (uint8_t c = 5u; c < 18u; ++c) in.allowed_costumes.push_back(c);
+      std::array<uint32_t, 13> f_hits{};
+      for (uint32_t r = 0u; r < 13u; ++r) {
+        const RollResult res = RollRandomCostumeAndVariant(in, {}, [&] { return r; });
+        CHECK(res.costume >= 5u && res.costume < 18u);
+        ++f_hits[res.costume - 5u];
+      }
+      for (uint32_t h : f_hits) CHECK(h == 1u);
+
+      // ResolveCommittedRandomSlots propagates SlotOwnerInfo::is_doax2 and respects mirror avoidance.
+      const std::array<CommittedSlot, 2> slots{
+          CommittedSlot{0, 0, 15u, 4u, 0u},
+          CommittedSlot{1, 0, 15u, kRandomCostumeSentinel, 0u},
+      };
+      const uint32_t mir_w = 10u * 4u * 13u;
+      uint32_t mir_doax2 = 0u;
+      for (uint32_t r = 0u; r < mir_w; ++r) {
+        const auto res = ResolveCommittedRandomSlots(
+            slots,
+            [&](const CommittedSlot&) -> SlotOwnerInfo {
+              return {18u, 5u, {}, {}, false, lisa_doax2};
+            },
+            [&] { return r; });
+        CHECK(res.size() == 1u);
+        CHECK(res[0].rolled_costume != 4u && res[0].rolled_costume < 18u);
+        if (res[0].rolled_costume >= 5u) ++mir_doax2;
+      }
+      CHECK(mir_doax2 * 10u == mir_w * 3u);
     }
   }
 

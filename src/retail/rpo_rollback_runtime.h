@@ -3,6 +3,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+
+#include "rpo_rollback.h"
 
 struct PPCContext;
 
@@ -20,10 +23,15 @@ struct HudState {
   uint8_t recent_depth = 0;
 };
 
+using PeekLocalPadFn = std::function<bool(uint32_t user, rb_core::RawPadSnapshot* out)>;
+
 #if defined(DOA4_ROLLBACK)
 
 bool Enabled();
 uint8_t ConfiguredWindow();
+bool SubframeSuggestionsEnabled();
+void SetPeekLocalPad(PeekLocalPadFn fn);
+void Shutdown();
 bool Active();
 bool ResimActive();
 bool GpuDiscardActive();
@@ -56,6 +64,9 @@ void OnMatchStepPost(uint8_t* base, bool is_resim);
 
 inline bool Enabled() { return false; }
 inline uint8_t ConfiguredWindow() { return 0; }
+inline bool SubframeSuggestionsEnabled() { return false; }
+inline void SetPeekLocalPad(PeekLocalPadFn) {}
+inline void Shutdown() {}
 inline bool Active() { return false; }
 inline bool ResimActive() { return false; }
 inline bool GpuDiscardActive() { return false; }

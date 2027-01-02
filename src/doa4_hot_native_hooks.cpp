@@ -31,6 +31,7 @@
 #include <rex/savestate.h>
 #endif
 
+#include "doa4_fpu_mode.h"
 #include "generated/default/dead_or_alive_4_pch.h"
 
 REX_EXTERN(__imp__sub_8275C7F8);
@@ -915,7 +916,7 @@ REX_HOOK_RAW(sub_827799E8) {
 }
 
 REX_HOOK_RAW(sub_82311FA8) {
-  if (__builtin_expect(!g_enabled, 0)) {
+  if (__builtin_expect(!g_enabled || doa4::fpu_mode::IsExact(), 0)) {
     __imp__sub_82311FA8(ctx, base);
     return;
   }
@@ -941,7 +942,7 @@ REX_HOOK_RAW(sub_82311FA8) {
 }
 
 REX_HOOK_RAW(sub_82627E08) {
-  if (__builtin_expect(!g_enabled, 0)) {
+  if (__builtin_expect(!g_enabled || doa4::fpu_mode::IsExact(), 0)) {
     __imp__sub_82627E08(ctx, base);
     return;
   }
@@ -1097,7 +1098,7 @@ REX_HOOK_RAW(sub_8296E4D0) {
 }
 
 REX_HOOK_RAW(sub_82339498) {
-  if (__builtin_expect(!g_enabled, 0)) {
+  if (__builtin_expect(!g_enabled || doa4::fpu_mode::IsExact(), 0)) {
     __imp__sub_82339498(ctx, base);
     return;
   }

@@ -62,6 +62,7 @@ struct CacheEntry {
   CacheKey key{};
   std::shared_ptr<const std::vector<uint8_t>> tpr;
   std::shared_ptr<const std::vector<uint8_t>> cat;
+  uint8_t spliced_loose_part_mask = 0;
 };
 
 struct SlotState {
@@ -91,6 +92,7 @@ struct GuestLoadedSlot {
   uint16_t base_tpr = 0;
   uint16_t base_cat = 0;
   AccessorySelection sel{};
+  uint8_t spliced_loose_part_mask = 0;
 };
 
 struct RuntimeState {
@@ -477,6 +479,14 @@ bool GuestSlotHasAccessories(int load_slot) {
   return cur.valid && !cur.sel.Empty();
 }
 
+uint8_t GuestSlotAccessoryLoosePartMask(int load_slot) {
+  if (load_slot < 0 || load_slot >= static_cast<int>(kMatchSlotCount)) return 0u;
+  RuntimeState& s = State();
+  std::lock_guard<std::mutex> lock(s.mu);
+  const GuestLoadedSlot& cur = s.guest_loaded[static_cast<size_t>(load_slot)];
+  return (cur.valid && !cur.sel.Empty()) ? cur.spliced_loose_part_mask : 0u;
+}
+
 void RecordGuestSlotPending(int load_slot, bool is_preview, int fighter_hint, uint8_t character,
                             MatchFallbackMode fallback, uint16_t base_tpr, uint16_t base_cat,
                             bool force_bare) {
@@ -519,12 +529,13 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
   EnsureDynamicSourcesLocked(s);
 
   const size_t out_idx = (is_preview ? 0u : kPreviewSlotCount) + static_cast<size_t>(slot);
-  auto record_loaded = [&](uint8_t ch, AccessorySelection sel) {
-    s.guest_loaded[static_cast<size_t>(slot)] = GuestLoadedSlot{true, ch, base_tpr, base_cat, sel};
+  auto record_loaded = [&](uint8_t ch, AccessorySelection sel, uint8_t spliced_loose_part_mask) {
+    s.guest_loaded[static_cast<size_t>(slot)] =
+        GuestLoadedSlot{true, ch, base_tpr, base_cat, sel, spliced_loose_part_mask};
   };
   auto fail_bare = [&](uint8_t ch, std::string msg) -> std::optional<std::pair<uint16_t, uint16_t>> {
     s.last_resolve_error = std::move(msg);
-    record_loaded(ch, {});
+    record_loaded(ch, {}, 0u);
     return std::nullopt;
   };
   auto passthrough = [&](bool count_stat, uint8_t ch) -> std::optional<std::pair<uint16_t, uint16_t>> {
@@ -534,7 +545,7 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
       out_slot.last_active_was_dynamic = false;
       ++out_slot.generation;
     }
-    record_loaded(ch, {});
+    record_loaded(ch, {}, 0u);
     return std::nullopt;
   };
 
@@ -559,7 +570,8 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
   };
 
   auto swap_and_record = [&](const std::shared_ptr<const std::vector<uint8_t>>& tpr_ptr,
-                             const std::shared_ptr<const std::vector<uint8_t>>& cat_ptr) {
+                             const std::shared_ptr<const std::vector<uint8_t>>& cat_ptr,
+                             uint8_t spliced_loose_part_mask) {
     s.dyn_sources[2u * out_idx]->SwapShared(tpr_ptr);
     s.dyn_sources[2u * out_idx + 1u]->SwapShared(cat_ptr);
     OutputSlotState& dst = s.out_slots[out_idx];
@@ -568,13 +580,13 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
       dst.last_swapped_key = key;
       ++dst.generation;
     }
-    record_loaded(st.character, st.sel);
+    record_loaded(st.character, st.sel, spliced_loose_part_mask);
   };
 
   if (const auto hit = s.lru_map.find(key); hit != s.lru_map.end()) {
     s.lru_list.splice(s.lru_list.begin(), s.lru_list, hit->second);
     ++s.stats.cache_hits;
-    swap_and_record(hit->second->tpr, hit->second->cat);
+    swap_and_record(hit->second->tpr, hit->second->cat, hit->second->spliced_loose_part_mask);
     return dyn_pair;
   }
 
@@ -639,6 +651,7 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
 
   auto tpr_sp = std::make_shared<const std::vector<uint8_t>>(std::move(out.tpr));
   auto cat_sp = std::make_shared<const std::vector<uint8_t>>(std::move(out.cat));
+  const uint8_t spliced_mask = out.spliced_loose_part_mask;
 
   lock.lock();
   if (!s.active || !s.enabled) return std::nullopt;
@@ -646,15 +659,17 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
 
   std::shared_ptr<const std::vector<uint8_t>> final_tpr = tpr_sp;
   std::shared_ptr<const std::vector<uint8_t>> final_cat = cat_sp;
+  uint8_t final_mask = spliced_mask;
   if (const auto race = s.lru_map.find(key); race != s.lru_map.end()) {
     s.lru_list.splice(s.lru_list.begin(), s.lru_list, race->second);
     ++s.stats.cache_hits;
     final_tpr = race->second->tpr;
     final_cat = race->second->cat;
+    final_mask = race->second->spliced_loose_part_mask;
   } else {
     ++s.stats.cache_misses;
     ++s.stats.splice_runs;
-    s.lru_list.push_front(CacheEntry{key, tpr_sp, cat_sp});
+    s.lru_list.push_front(CacheEntry{key, tpr_sp, cat_sp, spliced_mask});
     s.lru_map.emplace(key, s.lru_list.begin());
     while (s.lru_list.size() > kLruCacheCapacity) {
       const CacheKey evict_key = s.lru_list.back().key;
@@ -679,7 +694,7 @@ std::optional<std::pair<uint16_t, uint16_t>> ResolveDynamicPair(int slot, bool i
       static_cast<uint16_t>(s.dyn_first_file + 2u * out_idx),
       static_cast<uint16_t>(s.dyn_first_file + 2u * out_idx + 1u),
   };
-  swap_and_record(final_tpr, final_cat);
+  swap_and_record(final_tpr, final_cat, final_mask);
   return live_pair;
 }
 

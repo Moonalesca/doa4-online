@@ -1257,6 +1257,26 @@ static void TestRepoPageUrl() {
   }
 }
 
+static void TestDiscordInviteUrl() {
+  CHECK_EQ(DiscordInviteUrl(kDiscordInviteCode), "https://discord.gg/3VtKVreXww");
+  CHECK_EQ(DiscordInviteUrl("AZaz09-Zz9"), "https://discord.gg/AZaz09-Zz9");
+  for (const char* bad : {"", "abc/def", "abc?x=1", "abc&calc", "abc def", "abc\"def", "abc.def", "abc_def",
+                          "https://discord.gg/3VtKVreXww"}) {
+    CHECK_EQ(DiscordInviteUrl(bad), "");
+  }
+}
+
+static void TestInlineInstalledVersion() {
+  CHECK_EQ(InlineInstalledVersion(""), "");
+  CHECK_EQ(InlineInstalledVersion("alpha-v0.4.49"), "Installed: 0.4.49");
+  CHECK_EQ(InlineInstalledVersion("v0.4.49"), "Installed: 0.4.49");
+  CHECK_EQ(InlineInstalledVersion("V1.2.3"), "Installed: 1.2.3");
+  CHECK_EQ(InlineInstalledVersion("0.4.49"), "Installed: 0.4.49");
+  CHECK_EQ(InlineInstalledVersion("dev"), "Installed: dev");
+  CHECK_EQ(InlineInstalledVersion("alpha-v"), "");
+  CHECK_EQ(InlineInstalledVersion("v"), "");
+}
+
 // A code that arrives by the Paste buttons or Ctrl+V loses its whitespace (the user, 2026-11-11): spaces, tabs, line
 // breaks, other control characters, no-break space U+00A0, zero-width space U+200B, BOM U+FEFF; nothing else.
 static void TestCodeSpaces() {
@@ -1444,6 +1464,15 @@ static void TestClosesLobbyForRoom() {
     closes += r.want;
   }
   CHECK(n == 28 && closes == 4);
+}
+
+// The background upscaling of the DOA2U stages ends for a lobby with another player in it, and goes on while one is only open.
+static void TestLobbyPastHosting() {
+  CHECK(!LobbyPastHosting(State::kOffline));
+  CHECK(!LobbyPastHosting(State::kHosting));
+  for (const State s : {State::kConnecting, State::kConnected, State::kStarting, State::kRestarting, State::kInSession}) {
+    CHECK(LobbyPastHosting(s));
+  }
 }
 
 // Release plan 3, item 6 (RoomPingLines): one line per other member of the DOA ONLINE room. The delays come from calling
@@ -1826,6 +1855,7 @@ int main() {
   TestRetailRoomDisablesJoinHost();
   TestRetailRoomNoteFirst();
   TestClosesLobbyForRoom();
+  TestLobbyPastHosting();
   TestRetailRoomNoteWraps();
   TestCodeSpaces();
   TestOffline();
@@ -1866,6 +1896,8 @@ int main() {
   TestUnwrappedNotes();
   TestReleasesPageUrl();
   TestRepoPageUrl();
+  TestDiscordInviteUrl();
+  TestInlineInstalledVersion();
   TestQuitConfirmLines();
   TestDoa2uAndDoa3MutuallyExclusive();
   TestDualPendingOffersDoa2uFirst();

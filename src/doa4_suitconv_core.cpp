@@ -808,9 +808,10 @@ Vec3 RetargetMap::operator()(const Vec3& p) const {
       if (f.neck_clamp && p[1] > f.ys2) {
         // Above shoulder height (kX044): stop extrapolating hip-to-shoulder X/Y/Z into the neck.
         // Smoothly blend X scale from shoulder ratio f.xs to 1.0 (DOA4's native neck width) inside the neck column
-        // (|x| <= 65 mm -> 125 mm) while leaving the shoulder-cap/arm seam (|x| >= 125 mm) at f.xs and 1:1 Y, clamp Z
-        // to the shoulder shift (zs4 - zs2), and scale neck Y with a_neck so the neck top ring lands flush on DOA4's
-        // head-to-neck seam across all 9 characters.
+        // (|x| <= 65 mm -> 125 mm) while leaving the shoulder-cap/arm seam (|x| >= 125 mm) at f.xs and 1:1 Y, scale
+        // neck Y with a_neck so the neck top ring lands flush on DOA4's head-to-neck seam, and (when neck_z_clamp is
+        // enabled at kX046+) smoothly blend Z from the shoulder shift (zs4 - zs2) to dz_neck so the neck top ring also
+        // aligns in Z for girls whose shoulder and neck Z offsets differ (Lisa, Helena, Christie, Tina, Lei Fang).
         auto smoothstep = [](double u) {
           if (u <= 0.0) return 0.0;
           if (u >= 1.0) return 1.0;
@@ -824,7 +825,9 @@ Vec3 RetargetMap::operator()(const Vec3& p) const {
         const double y_out = p[1] <= f.yt2
                                  ? f.ys4 + a_eff * (p[1] - f.ys2)
                                  : f.ys4 + a_eff * (f.yt2 - f.ys2) + (p[1] - f.yt2);
-        return Vec3{p[0] * sx, y_out, p[2] + (f.zs4 - f.zs2)};
+        const double dz_sh = f.zs4 - f.zs2;
+        const double dz = f.neck_z_clamp ? dz_sh + (f.dz_neck - dz_sh) * w : dz_sh;
+        return Vec3{p[0] * sx, y_out, p[2] + dz};
       }
       if (f.leg_hang && p[1] < f.yh2) {
         const double y = p[1] >= f.yk2 ? f.yh4 + f.a_thigh * (p[1] - f.yh2) : f.yk4 + f.a_shin * (p[1] - f.yk2);
@@ -858,7 +861,7 @@ Vec3 RetargetMap::operator()(const Vec3& p) const {
 }
 
 Maps FitMaps(const Model& body, const Model& ref, const PyDict<int64_t, int64_t>& chan2id, bool leg_midline,
-             bool neck_clamp) {
+             bool neck_clamp, bool neck_z_clamp) {
   const auto& j2 = body.joint;
   PyDict<int64_t, Vec3> j4;
   for (const auto& [code, id] : chan2id.items()) j4.Set(code, ref.joint.At(id));
@@ -886,11 +889,13 @@ Maps FitMaps(const Model& body, const Model& ref, const PyDict<int64_t, int64_t>
   f.xs = PyDiv(sR4[0] - sL4[0], sR2[0] - sL2[0]);
   f.a = PyDiv(f.ys4 - f.yh4, f.ys2 - f.yh2);
   if (neck_clamp && body.joint.Contains(21) && chan2id.Contains(0x9101)) {
-    auto obj_y_span = [](const Model& mdl, int64_t oid, double max_cap, double& ymin, double& ymax) -> bool {
+    auto obj_y_span = [](const Model& mdl, int64_t oid, double max_cap, double& ymin, double& ymax,
+                         double& ztop_mid) -> bool {
       if (oid < 0 || static_cast<size_t>(oid) >= mdl.geo.size() || !mdl.joint.Contains(oid)) return false;
       const Vec3 own = mdl.joint.At(oid);
       const Reader rd(mdl.x.data);
       bool any = false;
+      std::vector<std::pair<double, double>> yz;
       for (const tpr::Decl& dc : mdl.geo[static_cast<size_t>(oid)].decls) {
         if (dc.head[5] == 0) continue;
         const tpr::DeclElem* pe = nullptr;
@@ -904,29 +909,51 @@ Maps FitMaps(const Model& body, const Model& ref, const PyDict<int64_t, int64_t>
         const auto [base, sz] = tpr::BufSpan(Idx(mdl.vbs, dc.Vb()));
         (void)sz;
         double dmin = 0.0, dmax = 0.0;
+        const size_t start = yz.size();
         for (uint32_t j = 0; j < dc.head[5]; ++j) {
           const int64_t at = static_cast<int64_t>(base) + static_cast<int64_t>(j) * dc.Stride() + pe->b;
           const double y = rd.F32(at + 4) + own[1];
+          const double z = rd.F32(at + 8) + own[2];
           if (j == 0 || y < dmin) dmin = y;
           if (j == 0 || y > dmax) dmax = y;
+          yz.emplace_back(y, z);
         }
-        if (max_cap > 0.0 && dmax > max_cap) continue;
+        if (max_cap > 0.0 && dmax > max_cap) {
+          yz.resize(start);
+          continue;
+        }
         if (!any || dmin < ymin) ymin = dmin;
         if (!any || dmax > ymax) ymax = dmax;
         any = true;
       }
-      return any;
+      if (!any) return false;
+      double zmin = 0.0, zmax = 0.0;
+      bool any_z = false;
+      for (const auto& [y, z] : yz) {
+        if (y >= ymax - 0.0015) {
+          if (!any_z || z < zmin) zmin = z;
+          if (!any_z || z > zmax) zmax = z;
+          any_z = true;
+        }
+      }
+      if (!any_z) return false;
+      ztop_mid = 0.5 * (zmin + zmax);
+      return true;
     };
     const int64_t nk4_oid = chan2id.At(0x9101);
-    double yb2 = 0.0, yt2 = 0.0, yb4 = 0.0, yt4 = 0.0;
-    const bool ok2 = obj_y_span(body, 21, 0.0, yb2, yt2);
-    const bool ok4 = obj_y_span(ref, nk4_oid, ref.joint.At(nk4_oid)[1] + 0.13, yb4, yt4);
+    double yb2 = 0.0, yt2 = 0.0, zt2 = 0.0, yb4 = 0.0, yt4 = 0.0, zt4 = 0.0;
+    const bool ok2 = obj_y_span(body, 21, 0.0, yb2, yt2, zt2);
+    const bool ok4 = obj_y_span(ref, nk4_oid, ref.joint.At(nk4_oid)[1] + 0.13, yb4, yt4, zt4);
     (void)yb4;
     if (ok2 && ok4 && yb2 > f.ys2 + 0.005 && yt2 > yb2 + 0.02 && yt4 > f.ys4 + 0.02) {
       f.neck_clamp = true;
       f.yb2 = yb2;
       f.yt2 = yt2;
       f.a_neck = PyDiv(yt4 - f.ys4, yt2 - f.ys2);
+      if (neck_z_clamp) {
+        f.neck_z_clamp = true;
+        f.dz_neck = zt4 - zt2;
+      }
     }
   }
   auto seg = [&](const std::string& n0, const std::string& n1) {
@@ -1033,8 +1060,10 @@ Part* DecodePart(const Context& ctx, PartArena& arena, const Model& model, int64
                  int64_t decl_index, const std::vector<size_t>& meshes, const IdMap* id_map, int64_t owner_doax2,
                  const Maps& base_maps, int64_t tex_offset, const PyDict<int64_t, int64_t>& chan2id,
                  const AttachInfo* attach) {
-  const Maps& maps =
-      ctx.hang_maps && ctx.hang_model == &model && ctx.hang_objs.count(obj_id) ? *ctx.hang_maps : base_maps;
+  const std::set<uint32_t>* hang_set = nullptr;
+  if (ctx.hang_maps && ctx.hang_model == &model) {
+    if (const auto it = ctx.hang_verts.find({obj_id, decl_index}); it != ctx.hang_verts.end()) hang_set = &it->second;
+  }
   Part* p = arena.New();
   p->has_srcv = true;
   const auto& pal16 = Idx(model.info, obj_id).palette;
@@ -1117,6 +1146,7 @@ Part* DecodePart(const Context& ctx, PartArena& arena, const Model& model, int64
     }
   };
   for (uint32_t j = 0; j < nverts; ++j) {
+    const Maps& maps = (hang_set && hang_set->count(j)) ? *ctx.hang_maps : base_maps;
     const int64_t o = static_cast<int64_t>(base) + static_cast<int64_t>(j) * stride;
     const Vec3 lp{rd.F32(o + pos_e[0].b), rd.F32(o + pos_e[0].b + 4), rd.F32(o + pos_e[0].b + 8)};
     Vec3 mp{lp[0] + own2[0], lp[1] + own2[1], lp[2] + own2[2]};

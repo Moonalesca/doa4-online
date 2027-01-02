@@ -10,7 +10,8 @@
 //   REFUSE always carries the zero mac and the next seq of its direction (ledger R11).
 //   DIFFERENT from Go: any build id is served (Go: REFUSE 1 for one not in its settings); the name is not checked
 //   (Go: REFUSE 2 for a refused name) unless refuse_signin_code is set; no 5 s handshake limit; one connection at a
-//   time (accepted in order; Go serves many and REPLACEs an older session of the same key).
+//   time (accepted in order, so a new one waits while Replace reads the old one away; Go serves many and REPLACEs an
+//   older session of the same key).
 // - Requests: by default each request type gets the reply type WIRE.md's table names (ACK status 0 for 16-20 and
 //   30, an empty ROOM_LIST, ROOM_CREATED/ROOM_JOINED status 0 with a fixed token, an empty STATS, a BOARD for the
 //   asked view), PING gets PONG, PONG and RTT_REPORT get nothing (as serve.go's dispatch). A test can replace the
@@ -20,7 +21,7 @@
 //   server PING of its own unless SendFrame is called, a request body is not decoded (Go closes the connection on a
 //   malformed body).
 // - Fault helpers (any thread): SendFrame (next server seq, key K), SendBadMac, SendRaw, CloseConn (a close without
-//   REPLACED), Replace (REPLACED then close, as Session.Replace).
+//   REPLACED), Replace (REPLACED, then the client's rest read away and close, as Session.Replace and Server.linger).
 // Windows only (Winsock), like every host runner (.bat).
 #pragma once
 
@@ -398,6 +399,7 @@ class FakeServer {
   }
   void PushMembers(const wire::Members& m) { SendFrame(wire::kTypeMembers, wire::Encode(m)); }
   void PushMemberCatalog(const wire::MemberCatalog& mc) { SendFrame(wire::kTypeMemberCatalog, wire::Encode(mc)); }
+  void PushMemberStages(const wire::MemberStages& ms) { SendFrame(wire::kTypeMemberStages, wire::Encode(ms)); }
   void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
     SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
   }
@@ -469,6 +471,7 @@ class FakeServer {
       case wire::kTypeRoomEnd:
       case wire::kTypeRoomHeartbeat:
       case wire::kTypeCatalogSet:
+      case wire::kTypeStagesSet:
       case wire::kTypeStatsWrite:
       case wire::kTypePromoClaim:
       case wire::kTypePromoPresentClaim:
@@ -635,10 +638,27 @@ class FakeServer {
         case Cmd::kBadMac: Out(s, c.type, c.body, false, true); break;
         case Cmd::kRaw: SendAll(s, c.body); break;
         case Cmd::kClose: return false;
-        case Cmd::kReplace: Out(s, wire::kTypeReplaced, {}); return false;
+        case Cmd::kReplace:
+          Out(s, wire::kTypeReplaced, {});
+          Linger(s);
+          return false;
       }
     }
     return true;
+  }
+
+  // Server.linger (serve.go): ends the sending side and reads the client's rest away until it closes, 5 s at most. A
+  // close with unread data resets the connection, and the client loses a REPLACED it has not read yet.
+  void Linger(SOCKET s) {
+    shutdown(s, SD_SEND);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    char b[4096];
+    while (!stop_ && std::chrono::steady_clock::now() < until) {
+      const int n = recv(s, b, sizeof b, 0);
+      if (n > 0) continue;
+      if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
 
   void SendDue(SOCKET s) {

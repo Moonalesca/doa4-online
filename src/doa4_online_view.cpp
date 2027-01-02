@@ -263,6 +263,8 @@ bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_sessi
          state == State::kStarting;
 }
 
+bool LobbyPastHosting(np::online::State state) { return state != State::kOffline && state != State::kHosting; }
+
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }
 
 bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
@@ -461,6 +463,29 @@ std::string ReleasesPageUrl(std::string_view repo) {
   std::string s = RepoPageUrl(repo);
   if (s.empty()) return "";
   s.append("/releases");
+  return s;
+}
+
+std::string DiscordInviteUrl(std::string_view code) {
+  if (code.empty()) return "";
+  for (const char c : code) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    if (!ok) return "";
+  }
+  std::string s = "https://discord.gg/";
+  s.append(code);
+  return s;
+}
+
+std::string InlineInstalledVersion(std::string_view release) {
+  if (release.rfind("alpha-v", 0) == 0) {
+    release.remove_prefix(7);
+  } else if (!release.empty() && (release.front() == 'v' || release.front() == 'V')) {
+    release.remove_prefix(1);
+  }
+  if (release.empty()) return "";
+  std::string s = "Installed: ";
+  s.append(release);
   return s;
 }
 

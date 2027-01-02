@@ -1055,6 +1055,25 @@ static void TestReapedCheck() {
   }
 }
 
+static void TestDepthResolveSortKeyRewind() {
+  const uint32_t before = 0x40500000u;
+  const uint32_t after = before + as::kDeferredDepthNodeBytes;
+  CHECK(as::ShouldRewindDepthResolveSortKey(before, after, as::kDepthResolveRetailSortKey,
+                                            as::kDepthResolveCallback));
+  CHECK(static_cast<int32_t>(as::kDepthResolveBeforeFadedWallsSortKey) == -1);
+  // Signed ascending order places the depth resolve strictly before occlusion-faded walls (sortKey 0).
+  CHECK(static_cast<int32_t>(as::kDepthResolveBeforeFadedWallsSortKey) < 0);
+  // Reject non-allocated, rolled-back, null, or mismatched callback / sort key nodes.
+  CHECK(!as::ShouldRewindDepthResolveSortKey(0u, as::kDeferredDepthNodeBytes, as::kDepthResolveRetailSortKey,
+                                             as::kDepthResolveCallback));
+  CHECK(!as::ShouldRewindDepthResolveSortKey(before, before, as::kDepthResolveRetailSortKey,
+                                             as::kDepthResolveCallback));
+  CHECK(!as::ShouldRewindDepthResolveSortKey(before, before + 32u, as::kDepthResolveRetailSortKey,
+                                             as::kDepthResolveCallback));
+  CHECK(!as::ShouldRewindDepthResolveSortKey(before, after, 0u, as::kDepthResolveCallback));
+  CHECK(!as::ShouldRewindDepthResolveSortKey(before, after, as::kDepthResolveRetailSortKey, 0x8245C864u));
+}
+
 int main() {
   TestReadCall();
   TestDecide();
@@ -1070,6 +1089,7 @@ int main() {
   TestPanelAura();
   TestTally();
   TestReapedCheck();
+  TestDepthResolveSortKeyRewind();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

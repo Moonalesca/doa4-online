@@ -16,13 +16,15 @@
 
 #include "doa4_heliport_danger_hooks.h"
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_stage_tiers.h"
 #include "doa4_stage_tiers_copies.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
+#include "retail/rpo_live.h"
 
 #if defined(_MSC_VER) || defined(__SSE__)
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 #endif
 
 extern "C" {
@@ -72,6 +74,7 @@ constexpr uint32_t kCarouselScrollXAddr = 0x8310B750u;       // f32 BE: smooth c
 constexpr uint32_t kCarouselVisibleSlotAddr = 0x8310B758u;   // u32 BE: highlighted slot index within visible strip
 constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
 constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0xFFFFFFFF active, 0x10 cancel, 0x20 confirm
+constexpr uint32_t kStageTitleRecPtrAddr = 0x82C78EB8u;    // u32 BE ptr -> 0x82C78DA0 -> 0x82C78258 (+23 = flags bit 0x08)
 
 constexpr uint32_t kPadConnectedAddr = 0x830B8C84u;        // u8[4]: 1 = connected
 constexpr uint32_t kPadSlotMapAddr = 0x82E76354u;          // stride 8: byte +0 = slot index (0..3)
@@ -168,14 +171,14 @@ struct SavedContext {
         saved(c)
 #if defined(_MSC_VER) || defined(__SSE__)
         ,
-        csr(_mm_getcsr())
+        csr(::rex::ppc::FPSCRPlatform::GetCSR())
 #endif
   {
   }
   ~SavedContext() {
     ctx = saved;
 #if defined(_MSC_VER) || defined(__SSE__)
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 #endif
   }
   SavedContext(const SavedContext&) = delete;
@@ -306,8 +309,12 @@ int PollUpDownDirectionForActivePicker(const uint8_t* base) {
 // Returns the Story spoof parameters when a Story-mode stage variant is active outside real Story Mode.
 // Purely read-only: never writes shared guest globals (DAT_83035CC0/DAT_82FCCC43/DAT_830ACFCD), so
 // parallel stage worker threads (sub_825689E8 -> sub_825FFB30) can never race with fight_FighterTask.
+bool StageTiersDisabled() noexcept {
+  return doa4::np::Online() || doa4::rpo::live::CurrentRoomCrossplay();
+}
+
 std::optional<st::StorySpoofParams> ActiveStorySpoof(const uint8_t* base, uint8_t expected_stage) {
-  if (!base || doa4::np::Online()) return std::nullopt;
+  if (!base || StageTiersDisabled()) return std::nullopt;
   if (base[kGameModeAddr] == 3u || base[kRtmActiveAddr] == 1u) return std::nullopt;
   const uint8_t slot = base[kActiveStageIdxAddr];
   if (slot >= 2u || base[kActiveStageSlotsAddr + slot] != expected_stage) return std::nullopt;
@@ -344,8 +351,9 @@ st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
 }
 
 void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st::TierBadge>& badge,
-                          const std::optional<st::ThumbnailArrowLayout>& arrows) {
-  if (!badge && !arrows) return;
+                          const std::optional<st::ThumbnailArrowLayout>& arrows,
+                          const char16_t* native_title_text = nullptr) {
+  if (!badge && !arrows && !native_title_text) return;
   SavedContext guard(ctx);
   const float prev_sx = LoadFloat(base, kUiScaleXAddr);
   const float prev_sy = LoadFloat(base, kUiScaleYAddr);
@@ -360,6 +368,12 @@ void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st
   }
   StoreFloat(base, kUiScaleXAddr, 1.0f);
   StoreFloat(base, kUiScaleYAddr, 1.0f);
+
+  if (native_title_text) {
+    // Fallback text title when Sheet 8 retail-font DOA2U title banner sprites are not installed (or for an
+    // online shared-select opponent still viewing Row 0).
+    DrawText16(ctx, base, native_title_text, 640.0f, 488.0f, 0xFFFFFFFFu, 0.68f, 560.0f);
+  }
 
   if (badge) {
     constexpr auto& l = st::kTierBadgeLayout;
@@ -409,13 +423,14 @@ REX_HOOK_RAW(sub_825379D0) {
   g_preview_tick.store(0u, std::memory_order_release);
   g_preview_stage.store(0xFFu, std::memory_order_release);
   g_story_variant.store(st::StoryVariant::kNone, std::memory_order_release);
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint32_t cur = Be32(base, kSelectedStageAddr);
     const uint32_t norm = st::NormalizeForStageList(cur);
     if (norm != cur) {
       StoreBe32(base, kSelectedStageAddr, norm);
     }
   }
+  doa4::doa2u_stages::OnStagePageOpen(ctx, base);
   __imp__sub_825379D0(ctx, base);
 }
 
@@ -428,7 +443,7 @@ REX_HOOK_RAW(sub_82538A88) {
 
   __imp__sub_82538A88(ctx, base);
 
-  if (doa4::np::Online()) return;
+  if (StageTiersDisabled()) return;
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) return;
 
   const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
@@ -443,6 +458,11 @@ REX_HOOK_RAW(sub_82538A88) {
   if (cur_stage >= 0x100u) return;
   const int dir = PollUpDownDirectionForActivePicker(base);
   if (dir == 0) return;
+
+  if (doa4::doa2u_stages::HandleStageSelectUpDown(ctx, base, dir)) {
+    PlaySfx(ctx, base, kSfxMove);
+    return;
+  }
 
   const auto next_stage = st::CycleStageVariant(static_cast<uint8_t>(cur_stage), dir);
   if (!next_stage) return;
@@ -463,7 +483,7 @@ REX_HOOK_RAW(sub_82538D50) {
   const uint32_t scene_obj = ctx.r3.u32;
   __imp__sub_82538D50(ctx, base);
 
-  if (doa4::np::Online()) return;
+  if (StageTiersDisabled()) return;
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) {
     g_preview_ttl.store(0u, std::memory_order_release);
     return;
@@ -482,14 +502,57 @@ REX_HOOK_RAW(sub_82538D50) {
 // ---- 3. Stage Select Banner Parent Lookup + Role-Aware Native Tier Badge ----
 
 REX_HOOK_RAW(sub_82538438) {
-  if (doa4::np::Online()) {
+  if (StageTiersDisabled()) {
     __imp__sub_82538438(ctx, base);
     return;
   }
 
   const uint32_t scene_obj = ctx.r3.u32;
   const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
-  const uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
+  uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
+  if (norm_stage < 0x100u) {
+    const uint8_t s = static_cast<uint8_t>(norm_stage);
+    if (doa4::doa2u_stages::IsDoa2uMatchStageId(s)) {
+      const uint8_t base_id = doa4::doa2u_stages::BaseDoa2uStageId(s);
+      bool found_in_list = false;
+      const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
+      const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
+      if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 48u &&
+          Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
+        for (uint32_t i = 0u; i < table_cnt; ++i) {
+          if (base[table_ptr + i * 16u] == base_id && Be32(base, table_ptr + i * 16u + 0xCu) != 0u) {
+            found_in_list = true;
+            break;
+          }
+        }
+      }
+      norm_stage = found_in_list ? base_id : doa4::doa2u_stages::StageSelectBannerProxy(s);
+    } else {
+      norm_stage = doa4::doa2u_stages::StageSelectBannerProxy(s);
+    }
+  }
+  const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
+  const char16_t* doa2u_title =
+      (!select_locked && raw_stage < 0x100u)
+          ? doa4::doa2u_stages::StageSelectTitleText(base, static_cast<uint8_t>(raw_stage))
+          : nullptr;
+
+  uint32_t title_flags_addr = 0u;
+  uint32_t saved_title_flags = 0u;
+  if (doa2u_title != nullptr && Mapped(kStageTitleRecPtrAddr, 4u, rex::memory::PageAccess::kReadOnly)) {
+    const uint32_t ptr1 = Be32(base, kStageTitleRecPtrAddr);
+    if (ptr1 != 0u && Mapped(ptr1, 4u, rex::memory::PageAccess::kReadOnly)) {
+      const uint32_t rec = Be32(base, ptr1);
+      if (rec != 0u && Mapped(rec + 20u, 4u, rex::memory::PageAccess::kReadWrite)) {
+        title_flags_addr = rec + 20u;
+        saved_title_flags = Be32(base, title_flags_addr);
+        // Clearing flags bit 0x08 (byte +23) makes ui_TryQueueSprite (0x823BB470) return immediately,
+        // suppressing the fallback TATAMI / plain RANDOM title sprite cleanly regardless of corner-color flags.
+        StoreBe32(base, title_flags_addr, saved_title_flags & ~0x00000008u);
+      }
+    }
+  }
+
   if (norm_stage != raw_stage) {
     StoreBe32(base, kSelectedStageAddr, norm_stage);
   }
@@ -497,41 +560,57 @@ REX_HOOK_RAW(sub_82538438) {
   if (norm_stage != raw_stage) {
     StoreBe32(base, kSelectedStageAddr, raw_stage);
   }
+  if (title_flags_addr != 0u) {
+    StoreBe32(base, title_flags_addr, saved_title_flags);
+  }
 
   if (raw_stage < 0x100u) {
     const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
-    const auto badge = st::BadgeForStage(stage_byte, role);
+    auto badge = st::BadgeForStage(stage_byte, role);
+    if (const char16_t* doa2u_label =
+            doa4::doa2u_stages::StageSelectPillLabel(base, stage_byte, role != st::SelectViewerRole::kSpectator)) {
+      badge = st::TierBadge{doa2u_label, stage_byte != 0xFFu};
+    }
     int32_t blink_frame = 0;
     if (Mapped(scene_obj + 0x30u, 4u, rex::memory::PageAccess::kReadOnly)) {
       blink_frame = static_cast<int32_t>(Be32(base, scene_obj + 0x30u));
     }
     std::optional<st::ThumbnailArrowLayout> arrows;
     if (st::ShouldBlinkArrowsVisible(blink_frame)) {
-      arrows = st::ComputeThumbnailArrows(stage_byte, role, base[kCarouselVisibleCountAddr],
+      const uint8_t arrow_stage =
+          doa4::doa2u_stages::StageSelectShowArrows(base, stage_byte) ? uint8_t(0x0Eu) : stage_byte;
+      arrows = st::ComputeThumbnailArrows(arrow_stage, role, base[kCarouselVisibleCountAddr],
                                           Be32(base, kCarouselVisibleSlotAddr),
                                           LoadFloat(base, kCarouselStrideXAddr),
                                           LoadFloat(base, kCarouselScrollXAddr));
     }
-    DrawStageTierOverlay(ctx, base, badge, arrows);
+    DrawStageTierOverlay(ctx, base, badge, arrows, doa2u_title);
   }
 }
 
 // ---- 4. Explicit Alternate Pass-Through & Story Variant Random Rolls in stage_PickRandomStage ----
 
 REX_HOOK_RAW(sub_825382A8) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
     const bool mode2_early = (Be32(base, kSelectOnlineAddr) != 0u && CallSelectMode(ctx, base) == 2u);
-    if (!mode2_early && raw_stage < 0x100u && st::IsAlternateStage(static_cast<uint8_t>(raw_stage))) {
-      const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
-      const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
-      if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 32u &&
-          Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
-        const std::span<const uint8_t> table(base + table_ptr, table_cnt * 16u);
-        if (st::StageTableHasEnabledParent(table, static_cast<uint8_t>(raw_stage))) {
-          ctx.r3.u64 = raw_stage;
-          return;
+    if (!mode2_early && raw_stage < 0x100u) {
+      const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
+      if (const auto resolved = doa4::doa2u_stages::ResolveStageSelectConfirm(ctx, base, stage_byte)) {
+        ctx.r3.u64 = *resolved;
+        return;
+      }
+      if (st::IsAlternateStage(stage_byte)) {
+        const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
+        const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
+        if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 32u &&
+            Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
+          const std::span<const uint8_t> table(base + table_ptr, table_cnt * 16u);
+          if (st::StageTableHasEnabledParent(table, stage_byte)) {
+            ctx.r3.u64 = raw_stage;
+            return;
+          }
         }
       }
     }
@@ -563,7 +642,11 @@ REX_HOOK_RAW(sub_825382A8) {
 // ---- 4b. Live 3D Stage Select Preview Resolution & Instant Variant Reset ----
 
 REX_HOOK_RAW(sub_8252C2A8) {
-  if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
+  if (doa4::doa2u_stages::OnStagePreview(ctx, base)) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  if (!StageTiersDisabled() && ctx.r3.u32 < 0x100u) {
     const uint8_t req = static_cast<uint8_t>(ctx.r3.u32);
     const auto new_var = st::StoryVariantForStage(req);
     const uint8_t real = st::RealStageId(req);
@@ -581,7 +664,9 @@ REX_HOOK_RAW(sub_8252C2A8) {
 // ---- 4c. Match Stage Load Resolution (Offline, Fight Again, Online Fighter & Spectator) ----
 
 REX_HOOK_RAW(sub_823E45F8) {
-  if (!doa4::np::Online()) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
+  doa4::doa2u_stages::OnFightStageLoad(base);  // online too: Tatami is Tatami before a match's stage is asked for
+  if (!StageTiersDisabled()) {
     const uint8_t req = base[kLoadStagePrimaryAddr];
     if (req != 0xFFu) {
       const auto variant = st::StoryVariantForStage(req);
@@ -610,7 +695,7 @@ REX_HOOK_RAW(sub_823E45F8) {
 // ---- 4d. Story Stage Variant Hooks: DOATEC Great Hall (0x0D) ----
 
 REX_HOOK_RAW(sub_826CB9C8) {
-  if (!doa4::np::Online() && base[kRtmActiveAddr] != 1u) {
+  if (!StageTiersDisabled() && base[kRtmActiveAddr] != 1u) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u && base[kActiveStageSlotsAddr + slot] == st::kStageGreatHallNormal &&
         g_story_variant.load(std::memory_order_acquire) == st::StoryVariant::kGreatHallBurning) {
@@ -635,7 +720,7 @@ DOA4_STORY_COPY_HOOK(sub_826D4530, st::kStageGreatHallNormal)
 // ---- 4e. Story Stage Variant Hooks: Tritower Heliport (0x25) ----
 
 REX_HOOK_RAW(sub_825F9290) {
-  if (!doa4::np::Online() && base[kRtmActiveAddr] != 1u) {
+  if (!StageTiersDisabled() && base[kRtmActiveAddr] != 1u) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u && base[kActiveStageSlotsAddr + slot] == st::kStageHeliportNormal) {
       const auto variant = g_story_variant.load(std::memory_order_acquire);
@@ -676,7 +761,8 @@ DOA4_STORY_COPY_HOOK(sub_82606440, st::kStageHeliportNormal)
 // ---- 5. Sparring Reset Lower-Tier Preservation (Retail Upper->Drop->Reset Untouched) ----
 
 REX_HOOK_RAW(sub_8272FC68) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
+    doa4::doa2u_stages::OnSparringReset(ctx, base);
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u) {
       const uint8_t match_start = base[kMatchChosenStageAddr];
@@ -697,7 +783,7 @@ REX_HOOK_RAW(sub_8272FC68) {
 // ---- 6. Optional Deterministic Lower-Tier Spawn & Preview Camera Overrides ----
 
 REX_HOOK_RAW(sub_823E20E0) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u) {
       const uint8_t active_stage = base[kActiveStageSlotsAddr + slot];
@@ -709,6 +795,18 @@ REX_HOOK_RAW(sub_823E20E0) {
           StoreFloat(base, buf + 12u, sp->dist);
           ctx.r3.u64 = buf;
         }
+      } else if (doa4::doa2u_stages::IsCustomStageActive(base)) {
+        if (const uint32_t buf = CustomSpawnGuestBuf(); buf != 0u) {
+          // Center custom DOA2U stages deterministically at (0, 0) instead of Tatami's randomized spawn points
+          const uint32_t src = (ctx.r3.u32 != 0u) ? ctx.r3.u32 : 0x82C657A4u;
+          const float orig_dist = rex::memory::load_and_swap<float>(base + src + 12u);
+          const float dist = (orig_dist > 1.0f && orig_dist < 8.0f) ? orig_dist : 2.6f;
+          StoreFloat(base, buf + 0u, 0.0f);
+          StoreFloat(base, buf + 4u, 0.0f);
+          rex::memory::store_and_swap<uint32_t>(base + buf + 8u, 0u);
+          StoreFloat(base, buf + 12u, dist);
+          ctx.r3.u64 = buf;
+        }
       }
     }
   }
@@ -716,7 +814,7 @@ REX_HOOK_RAW(sub_823E20E0) {
 }
 
 REX_HOOK_RAW(sub_8231F140) {
-  if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
+  if (!StageTiersDisabled() && ctx.r3.u32 < 0x100u) {
     const uint8_t stage_id = static_cast<uint8_t>(ctx.r3.u32);
     g_preview_stage.store(stage_id, std::memory_order_release);
     g_preview_tick.store(0u, std::memory_order_release);
@@ -730,8 +828,13 @@ REX_HOOK_RAW(sub_8231F140) {
 
 namespace doa4::stage_tiers::hooks {
 
+void ClearStageSelectPreviewCamera() {
+  g_preview_ttl.store(0u, std::memory_order_release);
+  g_preview_stage.store(0xFFu, std::memory_order_release);
+}
+
 void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
-  if (!base || doa4::np::Online()) return;
+  if (!base || StageTiersDisabled()) return;
   uint32_t ttl = g_preview_ttl.load(std::memory_order_acquire);
   if (ttl == 0u) return;
 
@@ -746,6 +849,21 @@ void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
 
   const uint8_t active_stage = g_preview_stage.load(std::memory_order_acquire);
   const uint8_t camera_mode = base[kCameraModeAddr];
+  if (camera_mode == 2u) {
+    float c_eye[3] = {}, c_tgt[3] = {}, c_fov = 0.68f;
+    const uint32_t tick = g_preview_tick.load(std::memory_order_acquire);
+    if (doa4::doa2u_stages::ComputeCustomPreviewCamera(base, tick, c_eye, c_tgt, c_fov)) {
+      StoreFloat(base, view_ptr + kCameraEyeOffset, c_eye[0]);
+      StoreFloat(base, view_ptr + kCameraEyeOffset + 4u, c_eye[1]);
+      StoreFloat(base, view_ptr + kCameraEyeOffset + 8u, c_eye[2]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset, c_tgt[0]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset + 4u, c_tgt[1]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset + 8u, c_tgt[2]);
+      StoreFloat(base, view_ptr + kCameraFovOffset, c_fov);
+      StoreFloat(base, view_ptr + kCameraRollOffset, 0.0f);
+      return;
+    }
+  }
   if (!st::ShouldApplyLowerTierPreviewCamera(ttl, camera_mode, active_stage)) return;
 
   const uint32_t tick = g_preview_tick.load(std::memory_order_acquire);

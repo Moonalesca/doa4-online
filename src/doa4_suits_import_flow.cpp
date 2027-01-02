@@ -187,6 +187,18 @@ void Flow::ChooseFolder() {
   last_dir_ = *picked;
 }
 
+void Flow::SetSource(const fs::path& source) {
+  if (stage_ != Stage::kChoose) return;
+  source_ = source;
+  std::error_code ec;
+  last_dir_ = fs::is_directory(source, ec) ? source : source.parent_path();
+}
+
+void Flow::SetLastDir(const fs::path& dir) {
+  if (stage_ != Stage::kChoose) return;
+  last_dir_ = dir;
+}
+
 void Flow::Clear() {
   if (stage_ != Stage::kChoose) return;
   source_.clear();

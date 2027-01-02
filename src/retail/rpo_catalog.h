@@ -19,7 +19,8 @@
 
 namespace doa4::rpo::catalog {
 
-inline constexpr uint8_t kCatalogVersion = 2;
+inline constexpr uint8_t kCatalogVersion = 3;
+inline constexpr uint8_t kFlagRandomSelectAccessories = 0x01u;
 inline constexpr size_t kMaxCatalogBytes = 32768;
 inline constexpr uint8_t kCharCount = 25;
 inline constexpr size_t kMaxRetailCostumes = 32;
@@ -35,6 +36,14 @@ enum class EntryKind : uint8_t {
   kCustomReplaced = 2,
 };
 
+// Source game set for custom entries (packed into bits 2..3 of packed_kind in v3; kRetailAddition always uses 0 = DOA4).
+enum class EntryCategory : uint8_t {
+  kDoa2u = 0,
+  kDoa3 = 1,
+  kDoax2 = 2,
+  kCustom = 3,
+};
+
 struct CatalogEntry {
   uint8_t character = 0;
   EntryKind kind = EntryKind::kCustomAppended;
@@ -45,23 +54,26 @@ struct CatalogEntry {
   std::array<uint8_t, 20> identity{};
   uint8_t retail_model = 0;
   uint8_t default_row = 0;
+  EntryCategory category = EntryCategory::kDoa2u;
 
   bool operator==(const CatalogEntry&) const = default;
 };
 
 struct Catalog {
   std::vector<CatalogEntry> entries;
+  bool random_select_accessories = false;
 
   bool operator==(const Catalog&) const = default;
 };
 
-// Encodes `cat` into binary v2 format (charId groups sorted ascending; intra-character entry order preserved;
-// `default_row` packed into bits 4..7 of the entry kind byte with bits 2..3 reserved 0).
-// Returns an empty vector if any entry violates format invariants or if the encoded size exceeds kMaxCatalogBytes.
+// Encodes `cat` into binary v3 format (3-byte header: version=3, flags, char_count; charId groups sorted ascending;
+// intra-character entry order preserved; `category` packed into bits 2..3 and `default_row` into bits 4..7 of
+// packed_kind). Returns an empty vector if any entry violates format invariants or size exceeds kMaxCatalogBytes.
 std::vector<uint8_t> Encode(const Catalog& cat);
 
-// Decodes and strictly validates a binary v2 catalog payload. Returns std::nullopt on any malformed, truncated,
-// stale v1, out-of-range, non-zero reserved-bit, unsorted, overlapping, oversized (> kMaxCatalogBytes), or trailing-byte input.
+// Decodes and strictly validates a binary v3 catalog payload. Returns std::nullopt on any malformed, truncated,
+// stale v1/v2, unknown flag bit, out-of-range, non-zero retail category bits, unsorted, overlapping, oversized, or
+// trailing-byte input.
 std::optional<Catalog> Decode(std::span<const uint8_t> bytes);
 
 struct LocalStartupFacts {
@@ -130,6 +142,9 @@ uint8_t TotalCountFor(const Catalog* cat, uint8_t character, uint8_t retail_max)
 
 // Returns true iff any entry in `cat` has DOA2U multi-variant dimensions (rows > 1 || underwear > 1).
 bool HasAnyOutfits(const Catalog& cat);
+
+// Returns true iff any character has at least two distinct source categories (DOA4 / DOA2U / DOA3 / DOAX2 / CUSTOM).
+bool HasAnyMultiCategory(const Catalog& cat, std::span<const uint8_t> retail_max);
 
 // Returns true iff any active fighter in the match wears a non-retail costume (independent of spectators).
 bool MatchNeedsCustomSync(std::span<const ResolvedPick> active_fighters);

@@ -16,6 +16,8 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #else
 #include <fstream>
 #include <set>
@@ -99,6 +101,26 @@ inline Info Read() {
   MEMORYSTATUSEX memory{};
   memory.dwLength = sizeof memory;
   if (GlobalMemoryStatusEx(&memory)) info.ram_mb = memory.ullTotalPhys / (1024ull * 1024ull);
+  return info;
+}
+#elif defined(__APPLE__)
+inline Info Read() {
+  Info info;
+  char brand[128] = {};
+  size_t size = sizeof brand;
+  if (sysctlbyname("machdep.cpu.brand_string", brand, &size, nullptr, 0) == 0)
+    info.brand.assign(brand, size);
+  auto read_count = [](const char* name) {
+    uint32_t result = 0;
+    size_t size = sizeof result;
+    return sysctlbyname(name, &result, &size, nullptr, 0) == 0 ? result : uint32_t{0};
+  };
+  info.cores = read_count("hw.physicalcpu");
+  info.logical = read_count("hw.logicalcpu");
+  uint64_t memory = 0;
+  size = sizeof memory;
+  if (sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0)
+    info.ram_mb = memory / (1024ull * 1024ull);
   return info;
 }
 #else
