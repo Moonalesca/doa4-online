@@ -65,6 +65,116 @@ jobs:
           # so tagged releases like alpha-v0.4.53 build unmodified with identical cross-play BuildId.
           git config --global url."https://github.com/xenios-jp/DirectXShaderCompiler.git".insteadOf \
             "https://github.com/bourbonicfisky/DirectXShaderCompiler.git"
+          # Apple libc++ gates floating-point std::from_chars to macOS 26.0+, which fails when
+          # CMakeLists.txt targets macOS 13.3 on Xcode 26. Patch the 4 float/double from_chars
+          # call sites on macOS to use C-locale strtof_l/strtod_l (keeping git HEAD unchanged).
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def patch_file(path_str, edits):
+              p = Path(path_str)
+              if not p.is_file():
+                  return
+              txt = p.read_text(encoding="utf-8")
+              orig = txt
+              for old, new in edits:
+                  if old in txt:
+                      txt = txt.replace(old, new, 1)
+              if txt != orig:
+                  p.write_text(txt, encoding="utf-8")
+                  print(f"Patched macOS 13.3 float from_chars in {path_str}")
+
+          patch_file("src/doa4_suits_bust.h", [
+              ("#include <charconv>\n", "#include <cerrno>\n#include <charconv>\n#include <cstdlib>\n#if defined(__APPLE__)\n#include <xlocale.h>\n#endif\n"),
+              (
+                  "  float v = 0.0f;\n"
+                  "  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);\n"
+                  "  if (ec != std::errc() || end != text.data() + text.size() || !std::isfinite(v) || !(v >= kMinStrongest)) {\n",
+                  "  float v = 0.0f;\n"
+                  "#if defined(__APPLE__)\n"
+                  "  if (text.front() == '+' || (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ||\n"
+                  "      (text.size() >= 3 && text[0] == '-' && text[1] == '0' && (text[2] == 'x' || text[2] == 'X'))) {\n"
+                  "    out.dropped = 1;\n"
+                  "    return out;\n"
+                  "  }\n"
+                  "  std::string tmp_s(text);\n"
+                  "  char* end = nullptr;\n"
+                  "  errno = 0;\n"
+                  "  v = strtof_l(tmp_s.c_str(), &end, nullptr);\n"
+                  "  if (errno == ERANGE || end != tmp_s.c_str() + tmp_s.size() || !std::isfinite(v) || !(v >= kMinStrongest)) {\n"
+                  "#else\n"
+                  "  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);\n"
+                  "  if (ec != std::errc() || end != text.data() + text.size() || !std::isfinite(v) || !(v >= kMinStrongest)) {\n"
+                  "#endif\n",
+              ),
+          ])
+
+          patch_file("src/doa4_jukebox_json.h", [
+              ("#include <charconv>\n", "#include <cerrno>\n#include <charconv>\n#include <cstdlib>\n#if defined(__APPLE__)\n#include <xlocale.h>\n#endif\n"),
+              (
+                  "    double dv = 0.0;\n"
+                  "    const auto res = std::from_chars(tok.data(), tok.data() + tok.size(), dv);\n"
+                  "    if (res.ec != std::errc{} || res.ptr != tok.data() + tok.size() || !std::isfinite(dv)) {\n",
+                  "    double dv = 0.0;\n"
+                  "#if defined(__APPLE__)\n"
+                  "    std::string tmp_s(tok);\n"
+                  "    char* end = nullptr;\n"
+                  "    errno = 0;\n"
+                  "    dv = strtod_l(tmp_s.c_str(), &end, nullptr);\n"
+                  "    if (errno == ERANGE || end != tmp_s.c_str() + tmp_s.size() || !std::isfinite(dv)) {\n"
+                  "#else\n"
+                  "    const auto res = std::from_chars(tok.data(), tok.data() + tok.size(), dv);\n"
+                  "    if (res.ec != std::errc{} || res.ptr != tok.data() + tok.size() || !std::isfinite(dv)) {\n"
+                  "#endif\n",
+              ),
+          ])
+
+          patch_file("src/doa4_doa2u_portrait.cpp", [
+              ("#include <charconv>\n", "#include <cerrno>\n#include <charconv>\n#include <cstdlib>\n#include <string>\n#if defined(__APPLE__)\n#include <xlocale.h>\n#endif\n"),
+              (
+                  "  float r = 0.0f;  // an empty rhs is refused by from_chars (invalid_argument)\n"
+                  "  const auto [end, ec] = std::from_chars(rhs.data(), rhs.data() + rhs.size(), r);\n"
+                  "  if (ec != std::errc() || end != rhs.data() + rhs.size()) return std::nullopt;\n",
+                  "  float r = 0.0f;  // an empty rhs is refused by from_chars (invalid_argument)\n"
+                  "#if defined(__APPLE__)\n"
+                  "  if (rhs.empty() || rhs.front() == '+' || static_cast<unsigned char>(rhs.front()) <= ' ' ||\n"
+                  "      (rhs.size() >= 2 && rhs[0] == '0' && (rhs[1] == 'x' || rhs[1] == 'X')) ||\n"
+                  "      (rhs.size() >= 3 && rhs[0] == '-' && rhs[1] == '0' && (rhs[2] == 'x' || rhs[2] == 'X'))) {\n"
+                  "    return std::nullopt;\n"
+                  "  }\n"
+                  "  std::string tmp_s(rhs);\n"
+                  "  char* end = nullptr;\n"
+                  "  errno = 0;\n"
+                  "  r = strtof_l(tmp_s.c_str(), &end, nullptr);\n"
+                  "  if (errno == ERANGE || end != tmp_s.c_str() + tmp_s.size()) return std::nullopt;\n"
+                  "#else\n"
+                  "  const auto [end, ec] = std::from_chars(rhs.data(), rhs.data() + rhs.size(), r);\n"
+                  "  if (ec != std::errc() || end != rhs.data() + rhs.size()) return std::nullopt;\n"
+                  "#endif\n",
+              ),
+          ])
+
+          patch_file("src/doa4_suitconv_num.cpp", [
+              ("#include <charconv>\n", "#include <cerrno>\n#include <charconv>\n#include <cstdlib>\n#if defined(__APPLE__)\n#include <xlocale.h>\n#endif\n"),
+              (
+                  "  double rounded = 0.0;\n"
+                  "  const std::from_chars_result r = std::from_chars(buf, w.ptr, rounded);\n"
+                  "  if (r.ec != std::errc() || r.ptr != w.ptr) throw ConvertError(\"PyRoundDigits: from_chars failed\");\n",
+                  "  double rounded = 0.0;\n"
+                  "#if defined(__APPLE__)\n"
+                  "  if (w.ptr >= buf + sizeof buf) throw ConvertError(\"PyRoundDigits: buffer full\");\n"
+                  "  *w.ptr = '\\0';\n"
+                  "  char* end = nullptr;\n"
+                  "  errno = 0;\n"
+                  "  rounded = strtod_l(buf, &end, nullptr);\n"
+                  "  if (errno == ERANGE || end != w.ptr) throw ConvertError(\"PyRoundDigits: strtod_l failed\");\n"
+                  "#else\n"
+                  "  const std::from_chars_result r = std::from_chars(buf, w.ptr, rounded);\n"
+                  "  if (r.ec != std::errc() || r.ptr != w.ptr) throw ConvertError(\"PyRoundDigits: from_chars failed\");\n"
+                  "#endif\n",
+              ),
+          ])
+          PY
           PORT_COMMIT="$(git rev-parse HEAD)"
           GITHUB_SHA="$PORT_COMMIT" bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
       - name: Stage verified release
