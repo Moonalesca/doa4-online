@@ -795,16 +795,15 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
   }
 
   // Textures 24 and 26: the dots (palette only). DualShock 4 recolours them to DS4 hues; DualSense white, Switch and
-  // Steam keep the game's retail green/red/blue/yellow dots to match their retail-coloured balls above.
+  // Steam make them white like their buttons (each dot's own lightness, no colour).
   std::optional<Indexed> dots[2];
   for (int k = 0; k < 2; ++k) {
     dots[k] = ReadIndexed(b, 24 + 2 * uint32_t(k), 64, 64, &why);
     if (!dots[k]) return why;
-    if (style != Style::kPlayStation) continue;
     for (Rgba& e : dots[k]->palette) {
       const int button = ButtonOfHue(e);
       if (button < 0) continue;
-      e = Rehue(e, kPsColour[button]);
+      e = Rehue(e, style == Style::kPlayStation ? kPsColour[button] : Rgba{255, 255, 255, 255});
     }
   }
 

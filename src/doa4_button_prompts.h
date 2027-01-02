@@ -27,7 +27,7 @@
 // kept at the game's retail green/red/blue/yellow colours for DualSense, Switch and Steam) so the game's default F/P/K
 // notation draws cleanly over them without showing controller letters underneath; textures 6, 8 and 10's A/B/X/Y cells
 // carry the controller button icons (with solid backing behind each icon's cutout and the chevrons composited on top)
-// for Controller Button notation, and textures 24/26's dots match (DS4 colours for DS4, retail colours otherwise). The
+// for Controller Button notation, and textures 24/26's dots take DS4 colours for DS4 and are white otherwise. The
 // controller pictures of the Button Config screen (spOptkey.xpr) stay the Xbox pad.
 //
 // Only pictures change: no sprite record, no table in .data, nothing the netplay check hashes (the textures sit in the

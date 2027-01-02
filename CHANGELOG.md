@@ -6,7 +6,7 @@
 - **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U and DOA3 outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's added costumes (the extra colours and the Christmas costumes) are earned the same way, from Time Attack, since those two have no Story Mode. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
 - **PC SETTINGS in OPTIONS and QUIT GAME on the main menu:** The game's OPTIONS screen gets a **PC SETTINGS** row
   between WARNING and EXIT, labelled in the game's own lettering. It opens a native settings page (Display, Graphics,
-  Audio and Game, plus a More Settings row that opens the Esc menu for everything else). MODE SELECT gets a
+  Audio, Game and Controls, plus a More Settings row that opens the Esc menu for everything else). MODE SELECT gets a
   **QUIT GAME** item between DOA ONLINE and STORY, with its own label, picture and help line in every game language; it
   asks with the game's own Yes / No prompt before it closes the game, and does nothing during an online match or a
   replay. Adapted from the PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
@@ -24,6 +24,8 @@
   `tools/alpha152_dimensions.py` makes the file for them, to be put beside the game's exe. The in-game Command List still
   shows her DOA4 moves.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
+- **White Command List dots:** The DualSense, Switch and Steam button prompts draw the Command List's dots white, like
+  their buttons. DualShock 4 keeps its own colours.
 
 ### Fixed
 - **Alpha-152's preview in 21:9 and 32:9:** She was squashed on the character select screen (three quarters of her width in 21:9, half in 32:9). She now has the same proportions as the other fighters.
