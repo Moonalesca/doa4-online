@@ -32,6 +32,11 @@ src/doa4_afs_overlay.cpp|if (n) std::memcpy(dst, bytes_.data() + offset, n);|1|h
 src/doa4_afs_overlay.cpp|std::memcpy(out, s->bytes->data() + within, take);|1|helper|Overlay::Read fills a ReadSync buffer: the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
 src/doa4_afs_overlay.cpp|std::memset(out, 0, take);|1|helper|Overlay::Read zero-fills a ReadSync buffer: the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
 src/doa4_colour_costumes_internal.h|std::memset(static_cast<uint8_t*>(dst) + held, 0, n - held);|1|helper|FilledSource::Read zero-fills a ReadSync buffer (Overlay::Read passes it on): the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
+src/doa4_alpha_balance_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next two rows
+src/doa4_alpha_balance_hooks.cpp|DOA4_RB_ANNOUNCE(base + address, 1);|1|not-a-write|announce of the next line
+src/doa4_alpha_balance_hooks.cpp|base[address] = value;|1|announced|GuestBytes backing write lambda (the alpha_balance writes: her pack's bytes, in fights): 1 byte
+src/doa4_alpha_balance_hooks.cpp|base[ab::kGameModeAddr]);|1|read|the log line's game mode
+src/doa4_alpha_balance_hooks.cpp|base[ab::kGameModeAddr]);|2|read|the log line's game mode
 src/doa4_alpha_colours_hooks.cpp|return doa4::GuestBytes{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next row
 src/doa4_alpha_colours_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|1|announced|GuestBytes backing write lambda (Guest(base), the alpha_colours writes): 1 byte
 src/doa4_alpha_select_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|1|read|GuestMem read functor
@@ -41,14 +46,10 @@ src/doa4_alpha_select_hooks.cpp|base[a] = uint8_t(v >> 24), base[a + 1] = uint8_
 src/doa4_alpha_select_hooks.cpp|std::memcpy(&out[i], &u, 4);|1|host-buffer|GetFloats: a u32 local into the caller's float array
 src/doa4_alpha_select_hooks.cpp|std::memcpy(&u, &in[i], 4);|1|host-buffer|PutFloats: the caller's float into a u32 local (the guest write is Put32)
 src/doa4_alpha_select_hooks.cpp|const uint8_t* p = base + address;|1|read|Committed: a VirtualQuery walk, no write
-src/doa4_alpha_select_hooks.cpp|ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection);|1|read|SetProjection's argument words
-src/doa4_alpha_select_hooks.cpp|ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 8);|1|read|SetProjection's argument words
-src/doa4_alpha_select_hooks.cpp|ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 16);|1|read|SetProjection's argument words
-src/doa4_alpha_select_hooks.cpp|ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);|1|read|SetProjection's argument words
-src/doa4_alpha_select_hooks.cpp|ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);|1|read|SetProjection's argument words
-src/doa4_alpha_select_hooks.cpp|ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);|1|read|SetProjection's argument words
 src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);|1|not-a-write|announce of the next line
-src/doa4_alpha_select_hooks.cpp|std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);|1|announced|SetProjection: the last 16 bytes of the matrix into the guest stack frame (+80)
+src/doa4_alpha_select_hooks.cpp|std::memcpy(base + frame.sp + 80, matrix + 48, 16);|1|announced|SetProjection: the last 16 bytes of the matrix into the guest stack frame (+80)
+src/doa4_alpha_select_hooks.cpp|std::memcpy(store_projection, base + as::kMatrixStore + 64, 64);|1|read|RunPass: saved store projection into a host local
+src/doa4_alpha_select_hooks.cpp|SetProjection(ctx, base, base + as::kProjection);|1|read|RunPass: passes guest projection pointer to SetProjection
 src/doa4_alpha_select_hooks.cpp|std::memcpy(f.viewport, base + as::kViewport, sizeof(f.viewport));|1|read|ReadFields: guest into the host Fields
 src/doa4_alpha_select_hooks.cpp|std::memcpy(f.projection, base + as::kProjection, 64);|1|read|ReadFields: guest into the host Fields
 src/doa4_alpha_select_hooks.cpp|std::memcpy(f.view_projection, base + as::kViewProjection, 64);|1|read|ReadFields: guest into the host Fields
@@ -659,6 +660,15 @@ src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutl
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 5; ++i) detail::Put32(g, kRefract + 4 * i, s.refract[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutline + 4 * i, s.outline[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
 src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kTrailWords[i], t.w[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_command_list.h|inline void Put32(std::vector<uint8_t>& out, uint32_t at, uint32_t v) {|1|not-a-write|Put32 into the host's vector
+src/doa4_alpha_command_list.h|const uint32_t address = base + uint32_t(out.size());|1|host-buffer|an address, no access
+src/doa4_alpha_command_list.h|const uint32_t address = base + uint32_t(out.size()) - 2;|1|host-buffer|an address, no access
+src/doa4_alpha_command_list.h|Put32(b.out, at, name);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 4, name);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 8, row.note);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 0xC, command);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, at + 0x14 + 4 * s, sequence);|1|host-buffer|Put32 into the host's vector
+src/doa4_alpha_command_list.h|Put32(b.out, BlockOffset(list) + 4 * tab, base + table);|1|host-buffer|Put32 into the host's vector
 src/doa4_alpha_select.h|void Put32(Mem& mem, uint32_t a, uint32_t v) {|1|not-a-write|helper definition; writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
 src/doa4_alpha_select.h|detail::Put32(mem, h, a.object);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
 src/doa4_alpha_select.h|detail::Put32(mem, h + 4, a.node);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)

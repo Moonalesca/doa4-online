@@ -277,6 +277,10 @@ constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Sto
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
     "cutscenes. Applies on the next Story run.";
+constexpr const char* kAlphaBalanceLabel = "Alpha-152: Dimensions moveset";
+constexpr const char* kAlphaBalanceNote =
+    "Playing as Alpha-152 uses her full Dead or Alive Dimensions moveset and animations. The CPU's Alpha-152 in Story "
+    "Mode and Time Attack keeps her vanilla DOA4 boss moveset. Offline only.";
 constexpr const char* kRandomSelectAccessoriesLabel = "Random accessories & hairstyles on random select";
 constexpr const char* kRandomSelectAccessoriesNote =
     "When picking Random Character or Random Costume, characters may load with random hairstyles and accessories "
@@ -1507,6 +1511,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
   w.push_back(toggle(kStreamerModeLabel));  // kStreamerModeNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
+  w.push_back(toggle(kAlphaBalanceLabel));  // kAlphaBalanceNote below it is wrapped: not measured
   w.push_back(toggle(kRandomSelectAccessoriesLabel));  // kRandomSelectAccessoriesNote below it is wrapped: not measured
   w.push_back(row({text(kMottoLabel), display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()),
                    button("Save##stage_motto"), button("Clear##stage_motto")}));
@@ -3075,6 +3080,21 @@ void MenuDialog::DrawExtrasTab() {
         if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
           ImGui::TextColored(kErrorColor, "%s", warning);
         }
+      }
+      if (i == tweaks::kAlpha152) {
+        bool balance = rex::cvar::Query<bool>("doa4_alpha152_balance");
+        ImGui::BeginDisabled(extras_locked || rpo_room_locked || vanilla_running);
+        if (ImGui::Checkbox(kAlphaBalanceLabel, &balance)) {
+          if (SetPresentationSetting("doa4_alpha152_balance", balance ? "true" : "false", false)) {
+            REXLOG_INFO("[doa4][ALPHA152] doa4_alpha152_balance = {}", balance);
+          }
+        }
+        ImGui::EndDisabled();
+        ImGui::Indent();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", kAlphaBalanceNote);
+        ImGui::PopStyleColor();
+        ImGui::Unindent();
       }
     }
     // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
